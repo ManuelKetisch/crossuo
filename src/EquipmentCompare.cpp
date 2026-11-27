@@ -18,7 +18,1674 @@ const wchar_t *const kColorRed = L"<basefont color=\"#FF5555\">";
 const wchar_t *const kColorGold = L"<basefont color=\"#FFD700\">";
 const wchar_t *const kColorBlue = L"<basefont color=\"#66CCFF\">";
 const wchar_t *const kColorGray = L"<basefont color=\"#CCCCCC\">";
+const wchar_t *const kColorMuted = L"<basefont color=\"#999999\">";
 const wchar_t *const kColorWhite = L"<basefont color=\"#FFFFFF\">";
+
+wstr_t FormatFloat1(double val, bool withSign);
+wstr_t FormatInt(int val, bool withSign);
+
+enum SkillIndex
+{
+    kSkillAlchemy = 0,
+    kSkillAnatomy = 1,
+    kSkillAnimalLore = 2,
+    kSkillParry = 5,
+    kSkillPeacemaking = 9,
+    kSkillDiscordance = 15,
+    kSkillEvalInt = 16,
+    kSkillHealing = 17,
+    kSkillHiding = 21,
+    kSkillProvocation = 22,
+    kSkillInscribe = 23,
+    kSkillMagery = 25,
+    kSkillMagicResist = 26,
+    kSkillTactics = 27,
+    kSkillMusicianship = 29,
+    kSkillPoisoning = 30,
+    kSkillArchery = 31,
+    kSkillSpiritSpeak = 32,
+    kSkillAnimalTaming = 35,
+    kSkillVeterinary = 39,
+    kSkillSwords = 40,
+    kSkillMacing = 41,
+    kSkillFencing = 42,
+    kSkillWrestling = 43,
+    kSkillLumberjacking = 44,
+    kSkillMeditation = 46,
+    kSkillStealth = 47,
+    kSkillNecromancy = 49,
+    kSkillFocus = 50,
+    kSkillChivalry = 51,
+    kSkillBushido = 52,
+    kSkillNinjitsu = 53,
+    kSkillSpellweaving = 54,
+    kSkillMysticism = 55,
+    kSkillThrowing = 57
+};
+
+constexpr double kOvercapBufferFactor = 0.10;
+constexpr double kIrrelevantSkillFactor = 0.15;
+
+struct BuildStatWeights
+{
+    wstr_t Label = L"Balanced";
+    CompareBuildProfile EffectiveArchetype = CompareBuildProfile::Hybrid;
+    bool IsPaladin = false;
+    bool IsReagentCaster = true;
+
+    // Weapon-specific weights
+    double WeaponDps = 6.5;
+    double WeaponDi = 0.35;
+    double WeaponSsi = 0.50;
+    double WeaponHci = 1.15;
+    double WeaponDci = 0.75;
+    double WeaponVelocity = 0.65;
+    double WeaponBalanced = 10.0;
+    double WeaponLeech = 0.90;
+    double WeaponStamLeech = 0.60;
+    double WeaponHld = 0.80;
+    double WeaponHla = 0.55;
+    double WeaponSpellProc = 0.65;
+    double WeaponMinorProc = 0.45;
+    double WeaponHitArea = 0.55;
+    double WeaponSpellChanneling = 10.0;
+    double WeaponUseBestSkill = 8.0;
+    double WeaponSlayer = 13.0;
+    double WeaponSdi = 0.45;
+    double WeaponLmc = 0.70;
+    double WeaponLrc = 0.25;
+    double WeaponFc = 7.0;
+    double WeaponFcr = 3.0;
+    double WeaponResist = 0.55;
+    double WeaponStr = 0.85;
+    double WeaponDex = 0.85;
+    double WeaponInt = 0.55;
+    double WeaponHits = 0.70;
+    double WeaponStam = 0.60;
+    double WeaponMana = 0.55;
+    double WeaponRegenHits = 2.6;
+    double WeaponRegenMana = 2.5;
+    double WeaponRegenStam = 2.4;
+    double WeaponLuck = 0.08;
+    double WeaponSelfRepair = 1.5;
+    double WeaponSkill = 1.4;
+    double WeaponLevel = 0.5;
+    double WeaponReflect = 0.30;
+    double WeaponEnhancePotions = 0.25;
+    double WeaponCastingFocus = 1.80;
+    double WeaponDamageEater = 3.20;
+    double WeaponElementalEater = 0.70;
+    double WeaponSoulCharge = 0.55;
+    double WeaponReactiveParalyze = 8.0;
+    double WeaponManaPhase = 10.0;
+    double WeaponResonance = 0.25;
+    double WeaponBattleLust = 20.0;
+    double WeaponSplintering = 0.95;
+    double WeaponHitCurse = 0.70;
+    double WeaponHitFatigue = 0.50;
+    double WeaponHitManaDrain = 0.50;
+    double WeaponBloodDrinker = 16.0;
+    double WeaponBane = 22.0;
+
+    // Armor/Shield weights
+    double ArmorResist = 1.65;
+    double ArmorLmc = 2.20;
+    double ArmorLrc = 0.65;
+    double ArmorRegenHits = 4.5;
+    double ArmorRegenMana = 4.8;
+    double ArmorRegenStam = 3.2;
+    double ArmorDci = 1.65;
+    double ArmorHci = 1.65;
+    double ArmorDi = 1.45;
+    double ArmorSsi = 1.90;
+    double ArmorSdi = 1.35;
+    double ArmorFc = 11.0;
+    double ArmorFcr = 5.0;
+    double ArmorStr = 1.4;
+    double ArmorDex = 1.3;
+    double ArmorInt = 1.4;
+    double ArmorHits = 1.5;
+    double ArmorStam = 1.1;
+    double ArmorMana = 1.2;
+    double ArmorReflect = 0.50;
+    double ArmorLuck = 0.10;
+    double ArmorSkill = 1.8;
+    double ArmorMageArmor = 6.5;
+    double ArmorSpellChanneling = 10.0;
+    double ArmorSelfRepair = 1.5;
+    double ArmorEnhancePotions = 0.35;
+    double ArmorNightSight = 1.0;
+    double ArmorSlayer = 10.0;
+    double ArmorCastingFocus = 2.40;
+    double ArmorDamageEater = 4.50;
+    double ArmorElementalEater = 1.00;
+    double ArmorSoulCharge = 0.85;
+    double ArmorReactiveParalyze = 14.0;
+    double ArmorManaPhase = 14.0;
+    double ArmorResonance = 0.40;
+
+    // Jewelry/Utility weights
+    double JewelDi = 1.70;
+    double JewelSdi = 1.65;
+    double JewelHci = 1.90;
+    double JewelDci = 1.75;
+    double JewelSsi = 2.20;
+    double JewelFc = 13.0;
+    double JewelFcr = 5.8;
+    double JewelLmc = 2.30;
+    double JewelLrc = 0.75;
+    double JewelResist = 1.10;
+    double JewelStr = 1.5;
+    double JewelDex = 1.4;
+    double JewelInt = 1.5;
+    double JewelHits = 1.5;
+    double JewelStam = 1.1;
+    double JewelMana = 1.3;
+    double JewelRegenHits = 4.2;
+    double JewelRegenMana = 4.5;
+    double JewelRegenStam = 3.2;
+    double JewelSkill = 2.0;
+    double JewelLuck = 0.10;
+    double JewelEnhancePotions = 0.50;
+    double JewelReflect = 0.50;
+    double JewelSpellChanneling = 10.0;
+    double JewelSlayer = 10.0;
+    double JewelTalismanCombat = 0.85;
+    double JewelTalismanCraft = 0.40;
+    double JewelQuiverDmg = 1.60;
+    double JewelNightSight = 1.0;
+    double JewelSelfRepair = 1.0;
+    double JewelCastingFocus = 2.60;
+    double JewelDamageEater = 4.80;
+    double JewelElementalEater = 1.05;
+    double JewelSoulCharge = 0.85;
+    double JewelReactiveParalyze = 12.0;
+    double JewelManaPhase = 14.0;
+    double JewelResonance = 0.40;
+};
+
+struct OtherGearBaseline
+{
+    bool Active = false;
+    int Phys = 0;
+    int Fire = 0;
+    int Cold = 0;
+    int Poison = 0;
+    int Energy = 0;
+    int MaxPhys = 70;
+    int MaxFire = 70;
+    int MaxCold = 70;
+    int MaxPoison = 70;
+    int MaxEnergy = 70;
+
+    int Dci = 0;
+    int MaxDci = 45;
+    int Hci = 0;
+    int MaxHci = 45;
+    int Ssi = 0;
+    int MaxSsi = 60;
+    int Di = 0;
+    int MaxDi = 100;
+    int Lrc = 0;
+    int MaxLrc = 100;
+    int Lmc = 0;
+    int MaxLmc = 40;
+    int Fc = 0;
+    int MaxFc = 2;
+    int Fcr = 0;
+    int MaxFcr = 6;
+
+    // SA/HS/ToL suit cap baselines (populated from loaded worn paperdoll pieces)
+    bool SAActive = false;
+    int CastingFocus = 0;
+    int MaxCastingFocus = 12;
+    int DamageEater = 0;
+    int MaxDamageEater = 18;
+    int MaxTotalEater = 30;
+    int KineticEater = 0;
+    int FireEater = 0;
+    int ColdEater = 0;
+    int PoisonEater = 0;
+    int EnergyEater = 0;
+    int SoulCharge = 0;
+    int MaxSoulCharge = 30;
+    int KineticResonance = 0;
+    int FireResonance = 0;
+    int ColdResonance = 0;
+    int PoisonResonance = 0;
+    int EnergyResonance = 0;
+    int MaxResonance = 20;
+    bool ReactiveParalyze = false;
+    bool ManaPhase = false;
+    int EnhancePotions = 0;
+    int MaxEnhancePotions = 50;
+    int SplinteringWeapon = 0;
+    int MaxSplinteringWeapon = 35;
+};
+
+struct CapImpact
+{
+    int RawDelta = 0;
+    int EffBefore = 0;
+    int EffAfter = 0;
+    int EffDelta = 0;
+    int Cap = 0;
+};
+
+double ClampDouble(double v, double lo, double hi)
+{
+    return std::max(lo, std::min(hi, v));
+}
+
+double SkillVal(const CharacterCompareContext *ctx, int idx)
+{
+    if (ctx == nullptr || !ctx->HasSkills || idx < 0 || idx >= kCompareSkillCount)
+    {
+        return 0.0;
+    }
+    return std::max(0.0, ctx->Skills[idx]);
+}
+
+double BestWeaponSkillValue(const CharacterCompareContext *ctx)
+{
+    if (ctx == nullptr || !ctx->HasSkills)
+    {
+        return 0.0;
+    }
+    return std::max(
+        { SkillVal(ctx, kSkillSwords),
+          SkillVal(ctx, kSkillMacing),
+          SkillVal(ctx, kSkillFencing),
+          SkillVal(ctx, kSkillArchery),
+          SkillVal(ctx, kSkillThrowing) });
+}
+
+int WeaponSkillClilocToIndex(uint32_t cliloc)
+{
+    switch (cliloc)
+    {
+        case 1061172u:
+            return kSkillSwords;
+        case 1061173u:
+            return kSkillMacing;
+        case 1061174u:
+            return kSkillFencing;
+        case 1061175u:
+            return kSkillArchery;
+        case 1112075u:
+            return kSkillThrowing;
+        default:
+            return -1;
+    }
+}
+
+const wchar_t *WeaponSkillDisplayName(uint32_t cliloc)
+{
+    switch (cliloc)
+    {
+        case 1061172u:
+            return L"Swordsmanship";
+        case 1061173u:
+            return L"Mace Fighting";
+        case 1061174u:
+            return L"Fencing";
+        case 1061175u:
+            return L"Archery";
+        case 1112075u:
+            return L"Throwing";
+        default:
+            return L"Weapon Skill";
+    }
+}
+
+BuildStatWeights MakeProfilePreset(CompareBuildProfile profile, bool paladin = false, bool reagentCaster = true)
+{
+    BuildStatWeights w;
+    w.EffectiveArchetype = profile;
+    w.IsPaladin = paladin;
+    w.IsReagentCaster = reagentCaster;
+
+    switch (profile)
+    {
+        case CompareBuildProfile::Melee:
+        {
+            w.Label = paladin ? L"Paladin" : L"Melee";
+            w.WeaponDps = 7.5;
+            w.WeaponDi = 0.45;
+            w.WeaponSsi = 0.60;
+            w.WeaponHci = 1.25;
+            w.WeaponDci = 0.80;
+            w.WeaponVelocity = 0.75;
+            w.WeaponBalanced = paladin ? 12.0 : 10.0;
+            w.WeaponLeech = 1.00;
+            w.WeaponStamLeech = 0.65;
+            w.WeaponHld = 0.85;
+            w.WeaponHla = 0.60;
+            w.WeaponSpellChanneling = paladin ? 10.0 : 3.0;
+            w.WeaponSlayer = 14.0;
+            w.WeaponSdi = 0.05;
+            w.WeaponLmc = paladin ? 0.85 : 0.70;
+            w.WeaponLrc = 0.05;
+            w.WeaponFc = paladin ? 7.0 : 1.5;
+            w.WeaponFcr = paladin ? 3.0 : 0.8;
+            w.WeaponStr = 1.0;
+            w.WeaponDex = 1.0;
+            w.WeaponInt = paladin ? 0.45 : 0.20;
+            w.WeaponHits = 0.85;
+            w.WeaponStam = 0.80;
+            w.WeaponMana = paladin ? 0.45 : 0.25;
+            w.WeaponRegenStam = 3.0;
+            w.WeaponRegenMana = paladin ? 2.5 : 1.6;
+            w.WeaponCastingFocus = paladin ? 0.80 : 0.15;
+            w.WeaponDamageEater = 3.40;
+            w.WeaponElementalEater = 0.75;
+            w.WeaponSoulCharge = paladin ? 0.60 : 0.35;
+            w.WeaponReactiveParalyze = 10.0;
+            w.WeaponManaPhase = paladin ? 10.0 : 6.0;
+            w.WeaponResonance = paladin ? 0.15 : 0.03;
+            w.WeaponBattleLust = 24.0;
+            w.WeaponSplintering = 1.15;
+            w.WeaponHitCurse = 0.75;
+            w.WeaponHitFatigue = 0.55;
+            w.WeaponHitManaDrain = 0.50;
+            w.WeaponBloodDrinker = 19.0;
+            w.WeaponBane = 26.0;
+
+            w.ArmorResist = 1.70;
+            w.ArmorDi = 1.80;
+            w.ArmorSsi = 2.40;
+            w.ArmorHci = 2.10;
+            w.ArmorDci = 1.75;
+            w.ArmorSdi = 0.10;
+            w.ArmorLmc = paladin ? 2.20 : 2.00;
+            w.ArmorLrc = paladin ? 0.15 : 0.10;
+            w.ArmorFc = paladin ? 9.0 : 2.5;
+            w.ArmorFcr = paladin ? 4.0 : 1.5;
+            w.ArmorRegenHits = 5.0;
+            w.ArmorRegenStam = 4.5;
+            w.ArmorRegenMana = paladin ? 4.5 : 3.5;
+            w.ArmorStr = 1.8;
+            w.ArmorDex = 1.8;
+            w.ArmorInt = paladin ? 0.6 : 0.35;
+            w.ArmorHits = 1.6;
+            w.ArmorStam = 1.5;
+            w.ArmorMana = paladin ? 0.8 : 0.5;
+            w.ArmorMageArmor = paladin ? 3.5 : 1.5;
+            w.ArmorSpellChanneling = paladin ? 10.0 : 3.0;
+            w.ArmorLuck = 0.08;
+            w.ArmorSkill = 2.0;
+            w.ArmorCastingFocus = paladin ? 1.00 : 0.20;
+            w.ArmorDamageEater = 4.60;
+            w.ArmorElementalEater = 1.05;
+            w.ArmorSoulCharge = paladin ? 0.90 : 0.55;
+            w.ArmorReactiveParalyze = 16.0;
+            w.ArmorManaPhase = paladin ? 14.0 : 8.0;
+            w.ArmorResonance = paladin ? 0.25 : 0.05;
+
+            w.JewelDi = 2.10;
+            w.JewelSsi = 2.80;
+            w.JewelHci = 2.40;
+            w.JewelDci = 1.85;
+            w.JewelSdi = 0.10;
+            w.JewelLmc = paladin ? 2.30 : 2.10;
+            w.JewelLrc = paladin ? 0.15 : 0.10;
+            w.JewelFc = paladin ? 10.0 : 2.5;
+            w.JewelFcr = paladin ? 4.5 : 1.5;
+            w.JewelResist = 1.15;
+            w.JewelStr = 1.9;
+            w.JewelDex = 1.9;
+            w.JewelInt = paladin ? 0.6 : 0.35;
+            w.JewelHits = 1.7;
+            w.JewelStam = 1.6;
+            w.JewelMana = paladin ? 0.8 : 0.5;
+            w.JewelRegenHits = 4.8;
+            w.JewelRegenStam = 4.2;
+            w.JewelRegenMana = paladin ? 4.2 : 3.0;
+            w.JewelSkill = 2.1;
+            w.JewelLuck = 0.08;
+            w.JewelSpellChanneling = paladin ? 10.0 : 3.0;
+            w.JewelCastingFocus = paladin ? 1.10 : 0.20;
+            w.JewelDamageEater = 4.80;
+            w.JewelElementalEater = 1.05;
+            w.JewelSoulCharge = paladin ? 0.90 : 0.55;
+            w.JewelReactiveParalyze = 14.0;
+            w.JewelManaPhase = paladin ? 14.0 : 8.0;
+            w.JewelResonance = paladin ? 0.25 : 0.05;
+            break;
+        }
+        case CompareBuildProfile::Caster:
+        {
+            w.Label = L"Caster";
+            w.WeaponDps = 2.0;
+            w.WeaponDi = 0.08;
+            w.WeaponSsi = 0.10;
+            w.WeaponHci = 0.20;
+            w.WeaponDci = 0.80;
+            w.WeaponVelocity = 0.15;
+            w.WeaponBalanced = 6.0;
+            w.WeaponLeech = 0.25;
+            w.WeaponStamLeech = 0.10;
+            w.WeaponHld = 0.20;
+            w.WeaponHla = 0.20;
+            w.WeaponSpellChanneling = 16.0;
+            w.WeaponSlayer = 14.0;
+            w.WeaponSdi = 1.60;
+            w.WeaponLmc = 1.60;
+            w.WeaponLrc = reagentCaster ? 0.80 : 0.15;
+            w.WeaponFc = 14.0;
+            w.WeaponFcr = 6.0;
+            w.WeaponResist = 1.00;
+            w.WeaponStr = 0.50;
+            w.WeaponDex = 0.30;
+            w.WeaponInt = 1.50;
+            w.WeaponHits = 0.80;
+            w.WeaponStam = 0.25;
+            w.WeaponMana = 1.20;
+            w.WeaponRegenMana = 4.5;
+            w.WeaponRegenHits = 2.8;
+            w.WeaponRegenStam = 0.8;
+            w.WeaponCastingFocus = 3.20;
+            w.WeaponDamageEater = 3.50;
+            w.WeaponElementalEater = 0.75;
+            w.WeaponSoulCharge = 0.75;
+            w.WeaponReactiveParalyze = 5.0;
+            w.WeaponManaPhase = 14.0;
+            w.WeaponResonance = 0.50;
+            w.WeaponBattleLust = 3.0;
+            w.WeaponSplintering = 0.20;
+            w.WeaponHitCurse = 0.30;
+            w.WeaponHitFatigue = 0.15;
+            w.WeaponHitManaDrain = 0.25;
+            w.WeaponBloodDrinker = 3.0;
+            w.WeaponBane = 4.0;
+
+            w.ArmorResist = 1.70;
+            w.ArmorDi = 0.15;
+            w.ArmorSsi = 0.15;
+            w.ArmorHci = 0.25;
+            w.ArmorDci = 1.50;
+            w.ArmorSdi = 2.20;
+            w.ArmorLmc = 2.60;
+            w.ArmorLrc = reagentCaster ? 1.10 : 0.20;
+            w.ArmorFc = 15.0;
+            w.ArmorFcr = 6.5;
+            w.ArmorRegenHits = 4.0;
+            w.ArmorRegenMana = 6.0;
+            w.ArmorRegenStam = 1.2;
+            w.ArmorStr = 0.8;
+            w.ArmorDex = 0.5;
+            w.ArmorInt = 2.0;
+            w.ArmorHits = 1.4;
+            w.ArmorStam = 0.4;
+            w.ArmorMana = 1.6;
+            w.ArmorMageArmor = 10.0;
+            w.ArmorSpellChanneling = 14.0;
+            w.ArmorLuck = 0.08;
+            w.ArmorSkill = 2.0;
+            w.ArmorCastingFocus = 4.00;
+            w.ArmorDamageEater = 4.20;
+            w.ArmorElementalEater = 0.95;
+            w.ArmorSoulCharge = 1.15;
+            w.ArmorReactiveParalyze = 8.0;
+            w.ArmorManaPhase = 18.0;
+            w.ArmorResonance = 0.75;
+
+            w.JewelDi = 0.15;
+            w.JewelSsi = 0.15;
+            w.JewelHci = 0.25;
+            w.JewelDci = 1.60;
+            w.JewelSdi = 2.40;
+            w.JewelLmc = 2.70;
+            w.JewelLrc = reagentCaster ? 1.20 : 0.20;
+            w.JewelFc = 16.0;
+            w.JewelFcr = 7.0;
+            w.JewelResist = 1.15;
+            w.JewelStr = 0.8;
+            w.JewelDex = 0.5;
+            w.JewelInt = 2.1;
+            w.JewelHits = 1.4;
+            w.JewelStam = 0.4;
+            w.JewelMana = 1.7;
+            w.JewelRegenHits = 3.8;
+            w.JewelRegenMana = 6.0;
+            w.JewelRegenStam = 1.0;
+            w.JewelSkill = 2.1;
+            w.JewelLuck = 0.08;
+            w.JewelSpellChanneling = 14.0;
+            w.JewelCastingFocus = 4.20;
+            w.JewelDamageEater = 4.40;
+            w.JewelElementalEater = 1.00;
+            w.JewelSoulCharge = 1.15;
+            w.JewelReactiveParalyze = 7.0;
+            w.JewelManaPhase = 18.0;
+            w.JewelResonance = 0.75;
+            break;
+        }
+        case CompareBuildProfile::Tank:
+        {
+            w.Label = L"Tank";
+            w.WeaponDps = 5.0;
+            w.WeaponDci = 1.40;
+            w.WeaponVelocity = 0.40;
+            w.WeaponBalanced = 10.0;
+            w.WeaponLeech = 1.10;
+            w.WeaponHla = 0.85;
+            w.WeaponResist = 1.10;
+            w.WeaponRegenHits = 4.0;
+            w.WeaponHits = 1.2;
+            w.WeaponStr = 1.0;
+            w.WeaponLrc = 0.15;
+            w.WeaponCastingFocus = 0.40;
+            w.WeaponDamageEater = 5.00;
+            w.WeaponElementalEater = 1.10;
+            w.WeaponSoulCharge = 0.65;
+            w.WeaponReactiveParalyze = 14.0;
+            w.WeaponManaPhase = 6.0;
+            w.WeaponResonance = 0.08;
+            w.WeaponBattleLust = 18.0;
+            w.WeaponSplintering = 0.85;
+            w.WeaponHitCurse = 0.75;
+            w.WeaponHitFatigue = 0.65;
+            w.WeaponHitManaDrain = 0.55;
+            w.WeaponBloodDrinker = 22.0;
+            w.WeaponBane = 18.0;
+
+            w.ArmorResist = 2.60;
+            w.ArmorDci = 2.60;
+            w.ArmorRegenHits = 7.5;
+            w.ArmorRegenMana = 4.0;
+            w.ArmorRegenStam = 3.5;
+            w.ArmorLmc = 2.00;
+            w.ArmorLrc = 0.25;
+            w.ArmorDi = 0.70;
+            w.ArmorSsi = 0.90;
+            w.ArmorHci = 0.90;
+            w.ArmorSdi = 0.35;
+            w.ArmorFc = 5.0;
+            w.ArmorFcr = 2.5;
+            w.ArmorStr = 2.2;
+            w.ArmorDex = 1.2;
+            w.ArmorInt = 0.6;
+            w.ArmorHits = 2.4;
+            w.ArmorStam = 1.2;
+            w.ArmorMana = 0.7;
+            w.ArmorReflect = 1.10;
+            w.ArmorSelfRepair = 2.5;
+            w.ArmorMageArmor = 3.0;
+            w.ArmorSpellChanneling = 5.0;
+            w.ArmorLuck = 0.08;
+            w.ArmorCastingFocus = 0.60;
+            w.ArmorDamageEater = 6.50;
+            w.ArmorElementalEater = 1.45;
+            w.ArmorSoulCharge = 1.05;
+            w.ArmorReactiveParalyze = 22.0;
+            w.ArmorManaPhase = 9.0;
+            w.ArmorResonance = 0.12;
+
+            w.JewelResist = 1.80;
+            w.JewelDci = 2.60;
+            w.JewelRegenHits = 7.0;
+            w.JewelRegenMana = 3.8;
+            w.JewelRegenStam = 3.0;
+            w.JewelLmc = 2.00;
+            w.JewelLrc = 0.25;
+            w.JewelDi = 0.80;
+            w.JewelSsi = 1.00;
+            w.JewelHci = 1.00;
+            w.JewelSdi = 0.40;
+            w.JewelFc = 5.5;
+            w.JewelFcr = 2.8;
+            w.JewelStr = 2.2;
+            w.JewelDex = 1.2;
+            w.JewelInt = 0.6;
+            w.JewelHits = 2.4;
+            w.JewelStam = 1.2;
+            w.JewelMana = 0.7;
+            w.JewelReflect = 1.10;
+            w.JewelLuck = 0.08;
+            w.JewelCastingFocus = 0.60;
+            w.JewelDamageEater = 6.80;
+            w.JewelElementalEater = 1.50;
+            w.JewelSoulCharge = 1.00;
+            w.JewelReactiveParalyze = 18.0;
+            w.JewelManaPhase = 9.0;
+            w.JewelResonance = 0.12;
+            break;
+        }
+        case CompareBuildProfile::Luck:
+        {
+            w.Label = L"Luck";
+            w.WeaponLuck = 0.40;
+            w.WeaponVelocity = 0.50;
+            w.WeaponBalanced = 8.0;
+            w.WeaponCastingFocus = 1.20;
+            w.WeaponDamageEater = 2.60;
+            w.WeaponElementalEater = 0.55;
+            w.WeaponSoulCharge = 0.40;
+            w.WeaponReactiveParalyze = 7.0;
+            w.WeaponManaPhase = 7.0;
+            w.WeaponResonance = 0.20;
+            w.WeaponBattleLust = 16.0;
+            w.WeaponSplintering = 0.80;
+            w.WeaponHitCurse = 0.60;
+            w.WeaponHitFatigue = 0.45;
+            w.WeaponHitManaDrain = 0.45;
+            w.WeaponBloodDrinker = 14.0;
+            w.WeaponBane = 18.0;
+
+            w.ArmorLuck = 0.55;
+            w.JewelLuck = 0.55;
+            w.ArmorResist = 1.45;
+            w.ArmorDci = 1.40;
+            w.ArmorDi = 1.10;
+            w.ArmorSsi = 1.30;
+            w.ArmorHci = 1.20;
+            w.ArmorSdi = 0.90;
+            w.ArmorLmc = 1.50;
+            w.ArmorLrc = 0.50;
+            w.ArmorFc = 7.0;
+            w.ArmorFcr = 3.5;
+            w.ArmorRegenHits = 3.5;
+            w.ArmorRegenMana = 3.5;
+            w.ArmorRegenStam = 2.5;
+            w.ArmorStr = 1.0;
+            w.ArmorDex = 1.0;
+            w.ArmorInt = 1.0;
+            w.ArmorHits = 1.0;
+            w.ArmorStam = 1.0;
+            w.ArmorMana = 1.0;
+            w.ArmorMageArmor = 3.5;
+            w.ArmorSpellChanneling = 6.0;
+            w.ArmorSkill = 1.4;
+            w.ArmorCastingFocus = 1.60;
+            w.ArmorDamageEater = 3.60;
+            w.ArmorElementalEater = 0.80;
+            w.ArmorSoulCharge = 0.65;
+            w.ArmorReactiveParalyze = 11.0;
+            w.ArmorManaPhase = 10.0;
+            w.ArmorResonance = 0.30;
+
+            w.JewelResist = 1.00;
+            w.JewelDci = 1.40;
+            w.JewelDi = 1.20;
+            w.JewelSsi = 1.40;
+            w.JewelHci = 1.30;
+            w.JewelSdi = 1.00;
+            w.JewelLmc = 1.50;
+            w.JewelLrc = 0.55;
+            w.JewelFc = 8.0;
+            w.JewelFcr = 4.0;
+            w.JewelSkill = 1.5;
+            w.JewelCastingFocus = 1.70;
+            w.JewelDamageEater = 3.80;
+            w.JewelElementalEater = 0.85;
+            w.JewelSoulCharge = 0.65;
+            w.JewelReactiveParalyze = 10.0;
+            w.JewelManaPhase = 10.0;
+            w.JewelResonance = 0.30;
+            break;
+        }
+        case CompareBuildProfile::Hybrid:
+        case CompareBuildProfile::Auto:
+        default:
+        {
+            w.Label = L"Hybrid";
+            w.EffectiveArchetype = CompareBuildProfile::Hybrid;
+            break;
+        }
+    }
+
+    return w;
+}
+
+BuildStatWeights ResolveBuildWeights(const CharacterCompareContext *ctx)
+{
+    if (ctx == nullptr || !ctx->Valid)
+    {
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Hybrid);
+        w.Label = L"Balanced";
+        return w;
+    }
+
+    if (ctx->Profile != CompareBuildProfile::Auto)
+    {
+        return MakeProfilePreset(ctx->Profile);
+    }
+
+    if (!ctx->HasSkills)
+    {
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Hybrid);
+        w.Label = L"Auto: Balanced";
+        return w;
+    }
+
+    const double bestWeapon = std::min(100.0, BestWeaponSkillValue(ctx));
+    const double wrestling = std::min(100.0, SkillVal(ctx, kSkillWrestling));
+    const double martialCore = std::max(bestWeapon, wrestling * 0.5);
+    const double martialSupport = std::min(100.0, std::max(SkillVal(ctx, kSkillTactics), SkillVal(ctx, kSkillAnatomy)));
+    const double martialStyle = std::min(
+        100.0,
+        std::max(
+            { SkillVal(ctx, kSkillBushido),
+              SkillVal(ctx, kSkillChivalry),
+              SkillVal(ctx, kSkillParry),
+              SkillVal(ctx, kSkillNinjitsu) }));
+    const double martial = ClampDouble(
+        (martialCore * 0.55 + martialSupport * 0.25 + martialStyle * 0.20) / 100.0, 0.0, 1.0);
+
+    const double magery = std::min(100.0, SkillVal(ctx, kSkillMagery));
+    const double necro = std::min(100.0, SkillVal(ctx, kSkillNecromancy));
+    const double myst = std::min(100.0, SkillVal(ctx, kSkillMysticism));
+    const double sw = std::min(100.0, SkillVal(ctx, kSkillSpellweaving));
+    const double bestCaster = std::max({ magery, necro, myst, sw });
+    const double casterSupport =
+        std::min(100.0, std::max(SkillVal(ctx, kSkillEvalInt), SkillVal(ctx, kSkillSpiritSpeak)));
+    const double med = std::min(100.0, SkillVal(ctx, kSkillMeditation));
+    const double caster =
+        ClampDouble((bestCaster * 0.60 + casterSupport * 0.25 + med * 0.15) / 100.0, 0.0, 1.0);
+
+    const double chiv = std::min(100.0, SkillVal(ctx, kSkillChivalry));
+    const bool reagentCaster = std::max({ magery, necro, myst }) >= 25.0;
+
+    if (martial < 0.25 && caster < 0.25)
+    {
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Hybrid, false, reagentCaster);
+        w.Label = L"Auto: Balanced";
+        return w;
+    }
+
+    if (martial >= 0.40 && caster < 0.30)
+    {
+        const bool paladin = (chiv >= 35.0);
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Melee, paladin, false);
+        w.Label = paladin ? L"Auto: Paladin" : L"Auto: Melee";
+        return w;
+    }
+
+    if (caster >= 0.40 && martial < 0.30)
+    {
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Caster, false, reagentCaster);
+        w.Label = L"Auto: Caster";
+        return w;
+    }
+
+    if (martial >= 0.30 && caster >= 0.30)
+    {
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Hybrid, chiv >= 35.0, reagentCaster);
+        if (!reagentCaster)
+        {
+            w.ArmorLrc = 0.20;
+            w.JewelLrc = 0.20;
+            w.WeaponLrc = 0.10;
+        }
+        w.Label = L"Auto: Hybrid";
+        return w;
+    }
+
+    if (martial >= caster)
+    {
+        const bool paladin = (chiv >= 35.0);
+        BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Melee, paladin, false);
+        w.Label = paladin ? L"Auto: Paladin" : L"Auto: Melee";
+        return w;
+    }
+
+    BuildStatWeights w = MakeProfilePreset(CompareBuildProfile::Caster, false, reagentCaster);
+    w.Label = L"Auto: Caster";
+    return w;
+}
+
+bool IsSkillRelevantToArchetype(int skillIdx, CompareBuildProfile archetype, bool isPaladin)
+{
+    if (skillIdx < 0)
+    {
+        return true;
+    }
+    switch (skillIdx)
+    {
+        case kSkillMagicResist:
+        case kSkillHealing:
+        case kSkillFocus:
+        case kSkillParry:
+            return true;
+        case kSkillSwords:
+        case kSkillMacing:
+        case kSkillFencing:
+        case kSkillArchery:
+        case kSkillThrowing:
+        case kSkillTactics:
+        case kSkillAnatomy:
+        case kSkillBushido:
+        case kSkillNinjitsu:
+        case kSkillLumberjacking:
+            return archetype != CompareBuildProfile::Caster;
+        case kSkillChivalry:
+            return archetype != CompareBuildProfile::Caster || isPaladin;
+        case kSkillMagery:
+        case kSkillEvalInt:
+        case kSkillMeditation:
+        case kSkillNecromancy:
+        case kSkillSpiritSpeak:
+        case kSkillSpellweaving:
+        case kSkillMysticism:
+        case kSkillInscribe:
+            return archetype == CompareBuildProfile::Caster ||
+                   archetype == CompareBuildProfile::Hybrid;
+        case kSkillAnimalTaming:
+        case kSkillAnimalLore:
+        case kSkillVeterinary:
+        case kSkillMusicianship:
+        case kSkillProvocation:
+        case kSkillPeacemaking:
+        case kSkillDiscordance:
+            return archetype == CompareBuildProfile::Hybrid ||
+                   archetype == CompareBuildProfile::Caster;
+        default:
+            return false;
+    }
+}
+
+double EffectiveSkillBonusSum(
+    const ParsedEquipmentStats &stats,
+    const BuildStatWeights &weights,
+    const CharacterCompareContext *ctx)
+{
+    if (stats.SkillBonuses.empty())
+    {
+        return 0.0;
+    }
+
+    const bool useCharacterSkills = (ctx != nullptr && ctx->Valid && ctx->HasSkills);
+    const bool useArchetypeFilter = (ctx != nullptr && ctx->Valid);
+
+    double total = 0.0;
+    for (const auto &entry : stats.SkillBonuses)
+    {
+        const int idx = SkillClilocToIndex(entry.SkillCliloc);
+        if (!useArchetypeFilter || idx < 0)
+        {
+            total += entry.Value;
+            continue;
+        }
+
+        if (useCharacterSkills)
+        {
+            const double playerSkill = SkillVal(ctx, idx);
+            if (playerSkill >= 30.0)
+            {
+                total += entry.Value;
+            }
+            else if (IsSkillRelevantToArchetype(idx, weights.EffectiveArchetype, weights.IsPaladin))
+            {
+                total += entry.Value * 0.50;
+            }
+            else
+            {
+                total += entry.Value * kIrrelevantSkillFactor;
+            }
+        }
+        else
+        {
+            if (IsSkillRelevantToArchetype(idx, weights.EffectiveArchetype, weights.IsPaladin))
+            {
+                total += entry.Value;
+            }
+            else
+            {
+                total += entry.Value * kIrrelevantSkillFactor;
+            }
+        }
+    }
+    return total;
+}
+
+int ResolveEffectiveMaxFc(const CharacterCompareContext *ctx, const BuildStatWeights &weights)
+{
+    if (ctx == nullptr || !ctx->Valid)
+    {
+        return 2;
+    }
+    if (ctx->MaxCastSpeed > 2)
+    {
+        return ctx->MaxCastSpeed;
+    }
+    if (ctx->HasSkills)
+    {
+        const double magery = SkillVal(ctx, kSkillMagery);
+        const double necro = SkillVal(ctx, kSkillNecromancy);
+        const double chiv = SkillVal(ctx, kSkillChivalry);
+        const double sw = SkillVal(ctx, kSkillSpellweaving);
+        const double myst = SkillVal(ctx, kSkillMysticism);
+        const double bushido = SkillVal(ctx, kSkillBushido);
+        const double ninjitsu = SkillVal(ctx, kSkillNinjitsu);
+
+        // ModernUO Spell.cs: Chivalry caps at FC 4 only while Magery < 70;
+        // Spellweaving / Mysticism / Bushido / Ninjitsu cap at FC 4 when not bound by Magery/Necro.
+        const bool fc4School =
+            (chiv >= 35.0 && magery < 70.0) ||
+            (std::max({ sw, myst, bushido, ninjitsu }) >= 35.0 && magery < 70.0 && necro < 70.0);
+        if (fc4School)
+        {
+            return 4;
+        }
+        return ctx->MaxCastSpeed > 0 ? ctx->MaxCastSpeed : 2;
+    }
+    if (weights.IsPaladin)
+    {
+        return 4;
+    }
+    return ctx->MaxCastSpeed > 0 ? ctx->MaxCastSpeed : 2;
+}
+
+OtherGearBaseline MakeBaselineWithout(
+    const CharacterCompareContext *ctx,
+    const ParsedEquipmentStats &removed,
+    const BuildStatWeights &weights)
+{
+    OtherGearBaseline b;
+    if (ctx == nullptr || !ctx->Valid)
+    {
+        return b;
+    }
+
+    b.MaxCastingFocus = ctx->MaxCastingFocus > 0 ? ctx->MaxCastingFocus : 12;
+    b.MaxDamageEater = ctx->MaxDamageEater > 0 ? ctx->MaxDamageEater : 18;
+    b.MaxTotalEater = ctx->MaxTotalEater > 0 ? ctx->MaxTotalEater : 30;
+    b.MaxSoulCharge = ctx->MaxSoulCharge > 0 ? ctx->MaxSoulCharge : 30;
+    b.MaxResonance = ctx->MaxResonance > 0 ? ctx->MaxResonance : 20;
+    b.MaxEnhancePotions = ctx->MaxEnhancePotions > 0 ? ctx->MaxEnhancePotions : 50;
+    b.MaxSplinteringWeapon = ctx->MaxSplinteringWeapon > 0 ? ctx->MaxSplinteringWeapon : 35;
+
+    if (ctx->HasOtherEquippedSAStats)
+    {
+        b.SAActive = true;
+        b.CastingFocus = std::max(0, ctx->OtherEquippedCastingFocus);
+        b.DamageEater = std::max(0, ctx->OtherEquippedDamageEater);
+        b.KineticEater = std::max(0, ctx->OtherEquippedKineticEater);
+        b.FireEater = std::max(0, ctx->OtherEquippedFireEater);
+        b.ColdEater = std::max(0, ctx->OtherEquippedColdEater);
+        b.PoisonEater = std::max(0, ctx->OtherEquippedPoisonEater);
+        b.EnergyEater = std::max(0, ctx->OtherEquippedEnergyEater);
+        b.SoulCharge = std::max(0, ctx->OtherEquippedSoulCharge);
+        b.KineticResonance = std::max(0, ctx->OtherEquippedKineticResonance);
+        b.FireResonance = std::max(0, ctx->OtherEquippedFireResonance);
+        b.ColdResonance = std::max(0, ctx->OtherEquippedColdResonance);
+        b.PoisonResonance = std::max(0, ctx->OtherEquippedPoisonResonance);
+        b.EnergyResonance = std::max(0, ctx->OtherEquippedEnergyResonance);
+        b.ReactiveParalyze = ctx->OtherEquippedReactiveParalyze;
+        b.ManaPhase = ctx->OtherEquippedManaPhase;
+        b.EnhancePotions = std::max(0, ctx->OtherEquippedEnhancePotions);
+        b.SplinteringWeapon = std::max(0, ctx->OtherEquippedSplinteringWeapon);
+    }
+
+    if (!ctx->HasStatusTotals)
+    {
+        return b;
+    }
+
+    b.Active = true;
+    b.MaxPhys = ctx->MaxPhysicalResist > 0 ? ctx->MaxPhysicalResist : 70;
+    b.MaxFire = ctx->MaxFireResist > 0 ? ctx->MaxFireResist : 70;
+    b.MaxCold = ctx->MaxColdResist > 0 ? ctx->MaxColdResist : 70;
+    b.MaxPoison = ctx->MaxPoisonResist > 0 ? ctx->MaxPoisonResist : 70;
+    b.MaxEnergy = ctx->MaxEnergyResist > 0 ? ctx->MaxEnergyResist : 70;
+
+    auto resolveOtherResist = [](int statusTotal, int removedVal, bool hasOther, int otherScanned) {
+        const int fromStatus = std::max(0, statusTotal - removedVal);
+        return hasOther ? std::max(fromStatus, std::max(0, otherScanned)) : fromStatus;
+    };
+
+    b.Phys = resolveOtherResist(
+        ctx->PhysicalResist, removed.PhysicalResist, ctx->HasOtherEquippedResists,
+        ctx->OtherEquippedPhysicalResist);
+    b.Fire = resolveOtherResist(
+        ctx->FireResist, removed.FireResist, ctx->HasOtherEquippedResists,
+        ctx->OtherEquippedFireResist);
+    b.Cold = resolveOtherResist(
+        ctx->ColdResist, removed.ColdResist, ctx->HasOtherEquippedResists,
+        ctx->OtherEquippedColdResist);
+    b.Poison = resolveOtherResist(
+        ctx->PoisonResist, removed.PoisonResist, ctx->HasOtherEquippedResists,
+        ctx->OtherEquippedPoisonResist);
+    b.Energy = resolveOtherResist(
+        ctx->EnergyResist, removed.EnergyResist, ctx->HasOtherEquippedResists,
+        ctx->OtherEquippedEnergyResist);
+
+    b.MaxDci = ctx->MaxDefenseChance > 0 ? ctx->MaxDefenseChance : 45;
+    b.MaxHci = ctx->MaxAttackChance > 0 ? ctx->MaxAttackChance : 45;
+    b.MaxSsi = ctx->MaxWeaponSpeed > 0 ? ctx->MaxWeaponSpeed : 60;
+    b.MaxDi = ctx->MaxWeaponDamage > 0 ? ctx->MaxWeaponDamage : 100;
+    b.MaxLrc = ctx->MaxLowerReagentCost > 0 ? ctx->MaxLowerReagentCost : 100;
+    b.MaxLmc = ctx->MaxLowerManaCost > 0 ? ctx->MaxLowerManaCost : 40;
+    b.MaxFc = ResolveEffectiveMaxFc(ctx, weights);
+    b.MaxFcr = ctx->MaxCastRecovery > 0 ? ctx->MaxCastRecovery : 6;
+
+    b.Dci = std::max(0, ctx->DefenseChance - removed.DefenseChanceIncrease);
+    b.Hci = std::max(0, ctx->AttackChance - removed.HitChanceIncrease);
+    b.Ssi = std::max(0, ctx->WeaponSpeed - removed.SwingSpeedIncrease);
+    b.Di = std::max(0, ctx->WeaponDamage - removed.DamageIncrease);
+    b.Lrc = std::max(0, ctx->LowerReagentCost - removed.LowerReagentCost);
+    b.Lmc = std::max(0, ctx->LowerManaCost - removed.LowerManaCost);
+    // Preserve negative CastSpeed (e.g. -1 FC from Spell Channeling applies in full in ModernUO).
+    b.Fc = ctx->CastSpeed - removed.FasterCasting;
+    b.Fcr = std::max(0, ctx->CastRecovery - removed.FasterCastRecovery);
+    return b;
+}
+
+OtherGearBaseline AdvanceBaseline(const OtherGearBaseline &base, const ParsedEquipmentStats &added)
+{
+    OtherGearBaseline next = base;
+    if (next.Active)
+    {
+        next.Phys += added.PhysicalResist;
+        next.Fire += added.FireResist;
+        next.Cold += added.ColdResist;
+        next.Poison += added.PoisonResist;
+        next.Energy += added.EnergyResist;
+        next.Dci += added.DefenseChanceIncrease;
+        next.Hci += added.HitChanceIncrease;
+        next.Ssi += added.SwingSpeedIncrease;
+        next.Di += added.DamageIncrease;
+        next.Lrc += added.LowerReagentCost;
+        next.Lmc += added.LowerManaCost;
+        next.Fc += added.FasterCasting;
+        next.Fcr += added.FasterCastRecovery;
+    }
+    next.CastingFocus += added.CastingFocus;
+    next.DamageEater += added.DamageEater;
+    next.KineticEater += added.KineticEater;
+    next.FireEater += added.FireEater;
+    next.ColdEater += added.ColdEater;
+    next.PoisonEater += added.PoisonEater;
+    next.EnergyEater += added.EnergyEater;
+    next.SoulCharge += added.SoulCharge;
+    next.KineticResonance += added.KineticResonance;
+    next.FireResonance += added.FireResonance;
+    next.ColdResonance += added.ColdResonance;
+    next.PoisonResonance += added.PoisonResonance;
+    next.EnergyResonance += added.EnergyResonance;
+    next.ReactiveParalyze = next.ReactiveParalyze || added.ReactiveParalyze;
+    next.ManaPhase = next.ManaPhase || added.ManaPhase;
+    next.EnhancePotions += added.EnhancePotions;
+    next.SplinteringWeapon += added.SplinteringWeapon;
+    return next;
+}
+
+double ScoreCappedAttr(int otherVal, int itemVal, int cap, double weight, bool baselineActive)
+{
+    if (itemVal == 0 || weight == 0.0)
+    {
+        return 0.0;
+    }
+    if (!baselineActive || cap <= 0)
+    {
+        return static_cast<double>(itemVal) * weight;
+    }
+
+    // Clamp only at the upper cap so signed stats (e.g. -1 Faster Casting from Spell Channeling)
+    // retain full penalty below 0 rather than being muted as overcap.
+    const int effBase = std::min(otherVal, cap);
+    const int effWith = std::min(otherVal + itemVal, cap);
+    const int effContrib = effWith - effBase;
+    const int overcapContrib = itemVal - effContrib;
+    return static_cast<double>(effContrib) * weight +
+           static_cast<double>(overcapContrib) * (weight * kOvercapBufferFactor);
+}
+
+// Cumulative EHP-aware resistance value curve V(x, cap):
+// Marginal slope rises smoothly from 1.0x at 0% to 1.55x at cap, then drops to 0.10x overcap.
+double ResistCurveValue(int level, int cap)
+{
+    if (level <= 0 || cap <= 0)
+    {
+        return static_cast<double>(level);
+    }
+    const double c = static_cast<double>(cap);
+    if (level <= cap)
+    {
+        const double x = static_cast<double>(level);
+        return x + 0.55 * (x * x) / (2.0 * c);
+    }
+    const double atCap = c + 0.55 * c * 0.5;
+    return atCap + kOvercapBufferFactor * static_cast<double>(level - cap);
+}
+
+double ScoreResistsOnBaseline(
+    const ParsedEquipmentStats &stats,
+    const OtherGearBaseline &base,
+    double resistWeight)
+{
+    if (!base.Active)
+    {
+        return static_cast<double>(stats.TotalResists()) * resistWeight;
+    }
+
+    const double avgOther =
+        static_cast<double>(base.Phys + base.Fire + base.Cold + base.Poison + base.Energy) / 5.0;
+    auto scoreOne = [&](int other, int itemVal, int cap) -> double {
+        if (itemVal == 0)
+        {
+            return 0.0;
+        }
+        double holeMult = 1.0;
+        if (avgOther >= 20.0 && static_cast<double>(other) < avgOther - 10.0)
+        {
+            const double deficit =
+                ClampDouble((avgOther - static_cast<double>(other)) / std::max(20.0, avgOther), 0.0, 1.0);
+            holeMult = 1.0 + 0.35 * deficit;
+        }
+        const double deltaV = ResistCurveValue(other + itemVal, cap) - ResistCurveValue(other, cap);
+        return deltaV * resistWeight * holeMult;
+    };
+
+    return scoreOne(base.Phys, stats.PhysicalResist, base.MaxPhys) +
+           scoreOne(base.Fire, stats.FireResist, base.MaxFire) +
+           scoreOne(base.Cold, stats.ColdResist, base.MaxCold) +
+           scoreOne(base.Poison, stats.PoisonResist, base.MaxPoison) +
+           scoreOne(base.Energy, stats.EnergyResist, base.MaxEnergy);
+}
+
+double EffectiveSecondsOnBaseline(
+    const ParsedEquipmentStats &weapon,
+    const OtherGearBaseline &base,
+    const CharacterCompareContext *ctx)
+{
+    if (!weapon.HasWeaponSpeed || weapon.WeaponSpeed <= 0.0)
+    {
+        return 0.0;
+    }
+
+    const int maxSsi = base.Active ? base.MaxSsi : 60;
+    const int totalSsi = std::max(
+        -50, std::min(maxSsi, (base.Active ? base.Ssi : 0) + weapon.SwingSpeedIncrease));
+
+    if (weapon.SpeedIsMlSeconds)
+    {
+        if (ctx != nullptr && ctx->Valid && (ctx->Stam > 0 || ctx->Dex > 0))
+        {
+            const int stam = ctx->Stam > 0 ? ctx->Stam : ctx->Dex;
+            const int stamTicks = std::max(0, stam / 30);
+            const double baseTicks = weapon.WeaponSpeed * 4.0;
+            const double scaledTicks =
+                std::floor((baseTicks - static_cast<double>(stamTicks)) * (100.0 / (100.0 + totalSsi)));
+            return std::max(5.0, scaledTicks) * 0.25;
+        }
+        return std::max(1.25, weapon.WeaponSpeed * (100.0 / (100.0 + static_cast<double>(totalSsi))));
+    }
+
+    const double baseSec = std::max(1.25, 400.0 / std::max(1.0, weapon.WeaponSpeed));
+    return std::max(1.25, baseSec * (100.0 / (100.0 + static_cast<double>(totalSsi))));
+}
+
+double EffectiveDpsOnBaseline(
+    const ParsedEquipmentStats &weapon,
+    const OtherGearBaseline &base,
+    const CharacterCompareContext *ctx)
+{
+    if (!weapon.HasWeaponDamage)
+    {
+        return 0.0;
+    }
+    const double effSec = EffectiveSecondsOnBaseline(weapon, base, ctx);
+    if (effSec <= 0.0)
+    {
+        return 0.0;
+    }
+    const int maxDi = base.Active ? base.MaxDi : 100;
+    const int totalDi =
+        std::max(0, std::min(maxDi, (base.Active ? base.Di : 0) + weapon.DamageIncrease));
+    const double diMult = 1.0 + static_cast<double>(totalDi) / 100.0;
+    return (weapon.AverageDamage() * diMult) / effSec;
+}
+
+double WeaponSkillUsabilityFactor(
+    const ParsedEquipmentStats &weapon,
+    const CharacterCompareContext *ctx,
+    wstr_t *warningOut = nullptr)
+{
+    if (ctx == nullptr || !ctx->Valid || !ctx->HasSkills || !weapon.HasWeaponDamage)
+    {
+        return 1.0;
+    }
+    if (weapon.UseBestSkill || weapon.WeaponSkillCliloc == 0u)
+    {
+        return 1.0;
+    }
+    if (weapon.HasMageWeapon && SkillVal(ctx, kSkillMagery) >= 50.0)
+    {
+        return 1.0;
+    }
+    const int reqIdx = WeaponSkillClilocToIndex(weapon.WeaponSkillCliloc);
+    if (reqIdx < 0)
+    {
+        return 1.0;
+    }
+
+    const double reqSkill = SkillVal(ctx, reqIdx);
+    const double bestSkill = BestWeaponSkillValue(ctx);
+    if (bestSkill >= 50.0 && reqSkill < 20.0)
+    {
+        if (warningOut != nullptr)
+        {
+            *warningOut = L"Low skill: " + wstr_t(WeaponSkillDisplayName(weapon.WeaponSkillCliloc)) +
+                          L" (" + FormatFloat1(reqSkill, false) + L")";
+        }
+        return 0.45;
+    }
+    return 1.0;
+}
+
+CapImpact EvaluateCappedSwap(int otherVal, int cap, int equippedVal, int hoveredVal)
+{
+    CapImpact c;
+    c.RawDelta = hoveredVal - equippedVal;
+    c.Cap = cap;
+    // Clamp only at upper cap so signed stats (e.g. -1 FC) do not falsely mute below 0.
+    c.EffBefore = std::min(otherVal + equippedVal, cap);
+    c.EffAfter = std::min(otherVal + hoveredVal, cap);
+    c.EffDelta = c.EffAfter - c.EffBefore;
+    return c;
+}
+
+void AnnotateCappedDeltas(
+    std::vector<EquipmentStatDelta> &deltas,
+    const ParsedEquipmentStats &hovered,
+    const ParsedEquipmentStats &equipped,
+    const OtherGearBaseline &base)
+{
+    auto applyCap = [&](const wchar_t *label, int otherVal, int cap, int eqVal, int hovVal, bool isPct) {
+        if (cap <= 0 || eqVal == hovVal)
+        {
+            return;
+        }
+        const CapImpact imp = EvaluateCappedSwap(otherVal, cap, eqVal, hovVal);
+        if (imp.EffDelta == imp.RawDelta)
+        {
+            return; // Completely uncapped: no annotation needed
+        }
+
+        for (auto &d : deltas)
+        {
+            if (d.Label != label)
+            {
+                continue;
+            }
+            if (imp.EffDelta == 0)
+            {
+                d.MutedByCap = true;
+                d.CapNote = (imp.RawDelta > 0) ? L"(capped)" : L"(still capped)";
+            }
+            else
+            {
+                d.CapNote = L"(" + FormatInt(imp.EffDelta, true) + (isPct ? L"% eff)" : L" eff)");
+            }
+            break;
+        }
+    };
+
+    if (base.Active)
+    {
+        applyCap(L"Phys Resist", base.Phys, base.MaxPhys, equipped.PhysicalResist, hovered.PhysicalResist, true);
+        applyCap(L"Fire Resist", base.Fire, base.MaxFire, equipped.FireResist, hovered.FireResist, true);
+        applyCap(L"Cold Resist", base.Cold, base.MaxCold, equipped.ColdResist, hovered.ColdResist, true);
+        applyCap(L"Poison Resist", base.Poison, base.MaxPoison, equipped.PoisonResist, hovered.PoisonResist, true);
+        applyCap(L"Energy Resist", base.Energy, base.MaxEnergy, equipped.EnergyResist, hovered.EnergyResist, true);
+
+        applyCap(L"Def Chance", base.Dci, base.MaxDci, equipped.DefenseChanceIncrease, hovered.DefenseChanceIncrease, true);
+        applyCap(L"Hit Chance", base.Hci, base.MaxHci, equipped.HitChanceIncrease, hovered.HitChanceIncrease, true);
+        applyCap(L"Swing Speed", base.Ssi, base.MaxSsi, equipped.SwingSpeedIncrease, hovered.SwingSpeedIncrease, true);
+        applyCap(L"Damage Inc", base.Di, base.MaxDi, equipped.DamageIncrease, hovered.DamageIncrease, true);
+        applyCap(L"Lower Reag", base.Lrc, base.MaxLrc, equipped.LowerReagentCost, hovered.LowerReagentCost, true);
+        applyCap(L"Lower Mana", base.Lmc, base.MaxLmc, equipped.LowerManaCost, hovered.LowerManaCost, true);
+        applyCap(L"Faster Cast", base.Fc, base.MaxFc, equipped.FasterCasting, hovered.FasterCasting, false);
+        applyCap(L"Cast Recovery", base.Fcr, base.MaxFcr, equipped.FasterCastRecovery, hovered.FasterCastRecovery, false);
+
+        // Also annotate Total Resists when effective resist change differs from raw sum
+        const int rawResDelta = hovered.TotalResists() - equipped.TotalResists();
+        if (rawResDelta != 0)
+        {
+            const int effResDelta =
+                EvaluateCappedSwap(base.Phys, base.MaxPhys, equipped.PhysicalResist, hovered.PhysicalResist).EffDelta +
+                EvaluateCappedSwap(base.Fire, base.MaxFire, equipped.FireResist, hovered.FireResist).EffDelta +
+                EvaluateCappedSwap(base.Cold, base.MaxCold, equipped.ColdResist, hovered.ColdResist).EffDelta +
+                EvaluateCappedSwap(base.Poison, base.MaxPoison, equipped.PoisonResist, hovered.PoisonResist).EffDelta +
+                EvaluateCappedSwap(base.Energy, base.MaxEnergy, equipped.EnergyResist, hovered.EnergyResist).EffDelta;
+            if (effResDelta != rawResDelta)
+            {
+                for (auto &d : deltas)
+                {
+                    if (d.Label == L"Total Resists")
+                    {
+                        if (effResDelta == 0)
+                        {
+                            d.MutedByCap = true;
+                            d.CapNote = (rawResDelta > 0) ? L"(capped)" : L"(still capped)";
+                        }
+                        else
+                        {
+                            d.CapNote = L"(" + FormatInt(effResDelta, true) + L"% eff)";
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // SA/HS/ToL & non-0x11 cap annotations (Casting Focus 12%, Damage Eater 18%, Elemental Eaters 30% combined,
+    // Soul Charge 30%, Elemental Resonances 20%, Enhance Potions 50%, Splintering 35%, non-stacking boolean procs)
+    applyCap(L"Casting Focus", base.CastingFocus, base.MaxCastingFocus, equipped.CastingFocus, hovered.CastingFocus, true);
+    applyCap(L"Damage Eater", base.DamageEater, base.MaxDamageEater, equipped.DamageEater, hovered.DamageEater, true);
+    applyCap(L"Soul Charge", base.SoulCharge, base.MaxSoulCharge, equipped.SoulCharge, hovered.SoulCharge, true);
+    applyCap(L"Kinetic Resonance", base.KineticResonance, base.MaxResonance, equipped.KineticResonance, hovered.KineticResonance, true);
+    applyCap(L"Fire Resonance", base.FireResonance, base.MaxResonance, equipped.FireResonance, hovered.FireResonance, true);
+    applyCap(L"Cold Resonance", base.ColdResonance, base.MaxResonance, equipped.ColdResonance, hovered.ColdResonance, true);
+    applyCap(L"Poison Resonance", base.PoisonResonance, base.MaxResonance, equipped.PoisonResonance, hovered.PoisonResonance, true);
+    applyCap(L"Energy Resonance", base.EnergyResonance, base.MaxResonance, equipped.EnergyResonance, hovered.EnergyResonance, true);
+    applyCap(L"Enhance Potions", base.EnhancePotions, base.MaxEnhancePotions, equipped.EnhancePotions, hovered.EnhancePotions, true);
+    applyCap(L"Splintering", base.SplinteringWeapon, base.MaxSplinteringWeapon, equipped.SplinteringWeapon, hovered.SplinteringWeapon, true);
+
+    // Evaluate elemental eater headroom against post-swap effective Damage Eater so effDelta
+    // always shares rawDelta's sign (never inverting sign when Damage Eater also changes).
+    const int effDeAfter =
+        std::max(0, std::min(base.MaxDamageEater, base.DamageEater + hovered.DamageEater));
+    auto applyElemEaterCap = [&](const wchar_t *label, int otherElem, int eqElem, int hovElem) {
+        if (base.MaxTotalEater <= 0 || eqElem == hovElem)
+        {
+            return;
+        }
+        const CapImpact imp =
+            EvaluateCappedSwap(effDeAfter + otherElem, base.MaxTotalEater, eqElem, hovElem);
+        if (imp.EffDelta == imp.RawDelta)
+        {
+            return;
+        }
+        for (auto &d : deltas)
+        {
+            if (d.Label != label)
+            {
+                continue;
+            }
+            if (imp.EffDelta == 0)
+            {
+                d.MutedByCap = true;
+                d.CapNote = (imp.RawDelta > 0) ? L"(capped)" : L"(still capped)";
+            }
+            else
+            {
+                d.CapNote = L"(" + FormatInt(imp.EffDelta, true) + L"% eff)";
+            }
+            break;
+        }
+    };
+    applyElemEaterCap(L"Kinetic Eater", base.KineticEater, equipped.KineticEater, hovered.KineticEater);
+    applyElemEaterCap(L"Fire Eater", base.FireEater, equipped.FireEater, hovered.FireEater);
+    applyElemEaterCap(L"Cold Eater", base.ColdEater, equipped.ColdEater, hovered.ColdEater);
+    applyElemEaterCap(L"Poison Eater", base.PoisonEater, equipped.PoisonEater, hovered.PoisonEater);
+    applyElemEaterCap(L"Energy Eater", base.EnergyEater, equipped.EnergyEater, hovered.EnergyEater);
+
+    auto applyBoolCap = [&](const wchar_t *label, bool otherHas, bool eqHas, bool hovHas) {
+        if (!otherHas || eqHas == hovHas)
+        {
+            return;
+        }
+        for (auto &d : deltas)
+        {
+            if (d.Label == label)
+            {
+                d.MutedByCap = true;
+                d.CapNote = hovHas ? L"(capped)" : L"(still capped)";
+                break;
+            }
+        }
+    };
+    applyBoolCap(L"Reactive Paralyze", base.ReactiveParalyze, equipped.ReactiveParalyze, hovered.ReactiveParalyze);
+    applyBoolCap(L"Mana Phase", base.ManaPhase, equipped.ManaPhase, hovered.ManaPhase);
+}
+
+void CollectUsabilityWarnings(
+    std::vector<wstr_t> &warnings,
+    const ParsedEquipmentStats &hovered,
+    const CharacterCompareContext *ctx)
+{
+    if (ctx != nullptr && ctx->Valid)
+    {
+        if (ctx->Str > 0 && hovered.StrengthReq > ctx->Str)
+        {
+            warnings.push_back(
+                L"Needs " + FormatInt(hovered.StrengthReq, false) + L" Str (have " +
+                FormatInt(ctx->Str, false) + L")");
+        }
+
+        wstr_t skillWarn;
+        WeaponSkillUsabilityFactor(hovered, ctx, &skillWarn);
+        if (!skillWarn.empty())
+        {
+            warnings.push_back(std::move(skillWarn));
+        }
+    }
+
+    if (hovered.HasDurability && hovered.DurabilityMax > 0 &&
+        hovered.DurabilityCur * 4 < hovered.DurabilityMax)
+    {
+        warnings.push_back(
+            L"Low durability (" + FormatInt(hovered.DurabilityCur, false) + L"/" +
+            FormatInt(hovered.DurabilityMax, false) + L")");
+    }
+}
+
+double ScoreEquipmentOnBaseline(
+    const ParsedEquipmentStats &stats,
+    EquipCategory category,
+    const BuildStatWeights &w,
+    const OtherGearBaseline &base,
+    const CharacterCompareContext *ctx)
+{
+    EquipCategory effectiveCat = category;
+    if (effectiveCat == EquipCategory::Unknown)
+    {
+        effectiveCat = stats.HasWeaponIdentity() ? EquipCategory::Weapon : EquipCategory::JewelryOrUtility;
+    }
+
+    double score = 0.0;
+    const double skillSum = EffectiveSkillBonusSum(stats, w, ctx);
+    const bool capActive = base.Active;
+
+    const int effDmgEaterWith =
+        std::max(0, std::min(base.MaxDamageEater, base.DamageEater + stats.DamageEater));
+    const int elemEaterRoom = std::max(0, base.MaxTotalEater - effDmgEaterWith);
+    auto scoreSharedSA = [&](double cfW,
+                             double deW,
+                             double eeW,
+                             double scW,
+                             double rpW,
+                             double mpW,
+                             double resW) -> double {
+        double s = 0.0;
+        s += ScoreCappedAttr(base.CastingFocus, stats.CastingFocus, base.MaxCastingFocus, cfW, true);
+        s += ScoreCappedAttr(base.DamageEater, stats.DamageEater, base.MaxDamageEater, deW, true);
+        s += ScoreCappedAttr(base.KineticEater, stats.KineticEater, elemEaterRoom, eeW, true);
+        s += ScoreCappedAttr(base.FireEater, stats.FireEater, elemEaterRoom, eeW, true);
+        s += ScoreCappedAttr(base.ColdEater, stats.ColdEater, elemEaterRoom, eeW, true);
+        s += ScoreCappedAttr(base.PoisonEater, stats.PoisonEater, elemEaterRoom, eeW, true);
+        s += ScoreCappedAttr(base.EnergyEater, stats.EnergyEater, elemEaterRoom, eeW, true);
+        s += ScoreCappedAttr(base.SoulCharge, stats.SoulCharge, base.MaxSoulCharge, scW, true);
+        if (stats.ReactiveParalyze)
+        {
+            s += base.ReactiveParalyze ? (rpW * kOvercapBufferFactor) : rpW;
+        }
+        if (stats.ManaPhase)
+        {
+            s += base.ManaPhase ? (mpW * kOvercapBufferFactor) : mpW;
+        }
+        s += ScoreCappedAttr(base.KineticResonance, stats.KineticResonance, base.MaxResonance, resW, true);
+        s += ScoreCappedAttr(base.FireResonance, stats.FireResonance, base.MaxResonance, resW, true);
+        s += ScoreCappedAttr(base.ColdResonance, stats.ColdResonance, base.MaxResonance, resW, true);
+        s += ScoreCappedAttr(base.PoisonResonance, stats.PoisonResonance, base.MaxResonance, resW, true);
+        s += ScoreCappedAttr(base.EnergyResonance, stats.EnergyResonance, base.MaxResonance, resW, true);
+        return s;
+    };
+
+    if (effectiveCat == EquipCategory::Weapon)
+    {
+        const double usability = WeaponSkillUsabilityFactor(stats, ctx);
+        const double effDps = EffectiveDpsOnBaseline(stats, base, ctx);
+        score += effDps * w.WeaponDps * usability;
+        score += ScoreCappedAttr(base.Di, stats.DamageIncrease, base.MaxDi, w.WeaponDi, capActive);
+        score += ScoreCappedAttr(base.Ssi, stats.SwingSpeedIncrease, base.MaxSsi, w.WeaponSsi, capActive);
+        score += ScoreCappedAttr(base.Hci, stats.HitChanceIncrease, base.MaxHci, w.WeaponHci, capActive);
+        score += ScoreCappedAttr(base.Dci, stats.DefenseChanceIncrease, base.MaxDci, w.WeaponDci, capActive);
+        score += static_cast<double>(stats.Velocity) * w.WeaponVelocity;
+        score += stats.Balanced ? w.WeaponBalanced : 0.0;
+
+        score += static_cast<double>(stats.HitLifeLeech + stats.HitManaLeech) * w.WeaponLeech;
+        score += static_cast<double>(stats.HitStamLeech) * w.WeaponStamLeech;
+        score += static_cast<double>(stats.HitLowerDefense) * w.WeaponHld;
+        score += static_cast<double>(stats.HitLowerAttack) * w.WeaponHla;
+        score += static_cast<double>(stats.HitLightning + stats.HitFireball) * w.WeaponSpellProc;
+        score += static_cast<double>(stats.HitHarm + stats.HitMagicArrow + stats.HitDispel) * w.WeaponMinorProc;
+        score += static_cast<double>(stats.TotalHitArea()) * w.WeaponHitArea;
+        score += stats.BattleLust ? w.WeaponBattleLust : 0.0;
+        score += ScoreCappedAttr(
+            base.SplinteringWeapon, stats.SplinteringWeapon, base.MaxSplinteringWeapon,
+            w.WeaponSplintering, true);
+        score += static_cast<double>(stats.HitCurse) * w.WeaponHitCurse;
+        score += static_cast<double>(stats.HitFatigue) * w.WeaponHitFatigue;
+        score += static_cast<double>(stats.HitManaDrain) * w.WeaponHitManaDrain;
+        score += stats.BloodDrinker ? w.WeaponBloodDrinker : 0.0;
+        score += stats.Bane ? w.WeaponBane : 0.0;
+
+        score += stats.SpellChanneling ? w.WeaponSpellChanneling : 0.0;
+        score += stats.UseBestSkill ? w.WeaponUseBestSkill : 0.0;
+        score += static_cast<double>(stats.SlayerCount()) * w.WeaponSlayer;
+        score += static_cast<double>(stats.SpellDamageIncrease) * w.WeaponSdi;
+        score += ScoreCappedAttr(base.Lmc, stats.LowerManaCost, base.MaxLmc, w.WeaponLmc, capActive);
+        score += ScoreCappedAttr(base.Lrc, stats.LowerReagentCost, base.MaxLrc, w.WeaponLrc, capActive);
+        score += ScoreCappedAttr(base.Fc, stats.FasterCasting, base.MaxFc, w.WeaponFc, capActive);
+        score += ScoreCappedAttr(base.Fcr, stats.FasterCastRecovery, base.MaxFcr, w.WeaponFcr, capActive);
+        score += ScoreResistsOnBaseline(stats, base, w.WeaponResist);
+        score += static_cast<double>(stats.BonusStr) * w.WeaponStr +
+                 static_cast<double>(stats.BonusDex) * w.WeaponDex +
+                 static_cast<double>(stats.BonusInt) * w.WeaponInt;
+        score += static_cast<double>(stats.BonusHits) * w.WeaponHits +
+                 static_cast<double>(stats.BonusStam) * w.WeaponStam +
+                 static_cast<double>(stats.BonusMana) * w.WeaponMana;
+        score += static_cast<double>(stats.RegenHits) * w.WeaponRegenHits +
+                 static_cast<double>(stats.RegenMana) * w.WeaponRegenMana +
+                 static_cast<double>(stats.RegenStam) * w.WeaponRegenStam;
+        score += static_cast<double>(stats.Luck) * w.WeaponLuck;
+        score += static_cast<double>(stats.SelfRepair) * w.WeaponSelfRepair;
+        score += skillSum * w.WeaponSkill;
+        score += static_cast<double>(stats.WeaponLevel) * w.WeaponLevel;
+        if (stats.HasMageWeapon)
+        {
+            const double mageWepMult =
+                (w.EffectiveArchetype == CompareBuildProfile::Caster) ? 0.55 : 0.30;
+            score += static_cast<double>(std::max(0, 30 - stats.MageWeaponPenalty)) * mageWepMult;
+        }
+        score += static_cast<double>(stats.ReflectPhysical) * w.WeaponReflect;
+        score += ScoreCappedAttr(
+            base.EnhancePotions, stats.EnhancePotions, base.MaxEnhancePotions,
+            w.WeaponEnhancePotions, true);
+        score += scoreSharedSA(
+            w.WeaponCastingFocus,
+            w.WeaponDamageEater,
+            w.WeaponElementalEater,
+            w.WeaponSoulCharge,
+            w.WeaponReactiveParalyze,
+            w.WeaponManaPhase,
+            w.WeaponResonance);
+    }
+    else if (effectiveCat == EquipCategory::ArmorOrShield)
+    {
+        score += ScoreResistsOnBaseline(stats, base, w.ArmorResist);
+        score += ScoreCappedAttr(base.Lmc, stats.LowerManaCost, base.MaxLmc, w.ArmorLmc, capActive);
+        score += ScoreCappedAttr(base.Lrc, stats.LowerReagentCost, base.MaxLrc, w.ArmorLrc, capActive);
+        score += static_cast<double>(stats.RegenHits) * w.ArmorRegenHits;
+        score += static_cast<double>(stats.RegenMana) * w.ArmorRegenMana;
+        score += static_cast<double>(stats.RegenStam) * w.ArmorRegenStam;
+        score += ScoreCappedAttr(base.Dci, stats.DefenseChanceIncrease, base.MaxDci, w.ArmorDci, capActive);
+        score += ScoreCappedAttr(base.Hci, stats.HitChanceIncrease, base.MaxHci, w.ArmorHci, capActive);
+        score += ScoreCappedAttr(base.Di, stats.DamageIncrease, base.MaxDi, w.ArmorDi, capActive);
+        score += ScoreCappedAttr(base.Ssi, stats.SwingSpeedIncrease, base.MaxSsi, w.ArmorSsi, capActive);
+        score += static_cast<double>(stats.SpellDamageIncrease) * w.ArmorSdi;
+        score += ScoreCappedAttr(base.Fc, stats.FasterCasting, base.MaxFc, w.ArmorFc, capActive);
+        score += ScoreCappedAttr(base.Fcr, stats.FasterCastRecovery, base.MaxFcr, w.ArmorFcr, capActive);
+        score += static_cast<double>(stats.BonusStr) * w.ArmorStr +
+                 static_cast<double>(stats.BonusDex) * w.ArmorDex +
+                 static_cast<double>(stats.BonusInt) * w.ArmorInt;
+        score += static_cast<double>(stats.BonusHits) * w.ArmorHits +
+                 static_cast<double>(stats.BonusStam) * w.ArmorStam +
+                 static_cast<double>(stats.BonusMana) * w.ArmorMana;
+        score += static_cast<double>(stats.ReflectPhysical) * w.ArmorReflect;
+        score += static_cast<double>(stats.Luck) * w.ArmorLuck;
+        score += skillSum * w.ArmorSkill;
+        score += stats.MageArmor ? w.ArmorMageArmor : 0.0;
+        score += stats.SpellChanneling ? w.ArmorSpellChanneling : 0.0;
+        score += static_cast<double>(stats.SelfRepair) * w.ArmorSelfRepair;
+        score += ScoreCappedAttr(
+            base.EnhancePotions, stats.EnhancePotions, base.MaxEnhancePotions,
+            w.ArmorEnhancePotions, true);
+        score += stats.NightSight ? w.ArmorNightSight : 0.0;
+        score += static_cast<double>(stats.SlayerCount()) * w.ArmorSlayer;
+        score += scoreSharedSA(
+            w.ArmorCastingFocus,
+            w.ArmorDamageEater,
+            w.ArmorElementalEater,
+            w.ArmorSoulCharge,
+            w.ArmorReactiveParalyze,
+            w.ArmorManaPhase,
+            w.ArmorResonance);
+    }
+    else
+    {
+        // JewelryOrUtility
+        score += ScoreCappedAttr(base.Di, stats.DamageIncrease, base.MaxDi, w.JewelDi, capActive);
+        score += static_cast<double>(stats.SpellDamageIncrease) * w.JewelSdi;
+        score += ScoreCappedAttr(base.Hci, stats.HitChanceIncrease, base.MaxHci, w.JewelHci, capActive);
+        score += ScoreCappedAttr(base.Dci, stats.DefenseChanceIncrease, base.MaxDci, w.JewelDci, capActive);
+        score += ScoreCappedAttr(base.Ssi, stats.SwingSpeedIncrease, base.MaxSsi, w.JewelSsi, capActive);
+        score += ScoreCappedAttr(base.Fc, stats.FasterCasting, base.MaxFc, w.JewelFc, capActive);
+        score += ScoreCappedAttr(base.Fcr, stats.FasterCastRecovery, base.MaxFcr, w.JewelFcr, capActive);
+        score += ScoreCappedAttr(base.Lmc, stats.LowerManaCost, base.MaxLmc, w.JewelLmc, capActive);
+        score += ScoreCappedAttr(base.Lrc, stats.LowerReagentCost, base.MaxLrc, w.JewelLrc, capActive);
+        score += ScoreResistsOnBaseline(stats, base, w.JewelResist);
+        score += static_cast<double>(stats.BonusStr) * w.JewelStr +
+                 static_cast<double>(stats.BonusDex) * w.JewelDex +
+                 static_cast<double>(stats.BonusInt) * w.JewelInt;
+        score += static_cast<double>(stats.BonusHits) * w.JewelHits +
+                 static_cast<double>(stats.BonusStam) * w.JewelStam +
+                 static_cast<double>(stats.BonusMana) * w.JewelMana;
+        score += static_cast<double>(stats.RegenHits) * w.JewelRegenHits +
+                 static_cast<double>(stats.RegenMana) * w.JewelRegenMana +
+                 static_cast<double>(stats.RegenStam) * w.JewelRegenStam;
+        score += skillSum * w.JewelSkill;
+        score += static_cast<double>(stats.Luck) * w.JewelLuck;
+        score += ScoreCappedAttr(
+            base.EnhancePotions, stats.EnhancePotions, base.MaxEnhancePotions,
+            w.JewelEnhancePotions, true);
+        score += static_cast<double>(stats.ReflectPhysical) * w.JewelReflect;
+        score += stats.SpellChanneling ? w.JewelSpellChanneling : 0.0;
+        score += static_cast<double>(stats.SlayerCount()) * w.JewelSlayer;
+        score += static_cast<double>(stats.TalismanKiller + stats.TalismanProtection) * w.JewelTalismanCombat;
+        score += static_cast<double>(stats.TalismanExceptional + stats.TalismanSuccess) * w.JewelTalismanCraft;
+        score += static_cast<double>(stats.QuiverDamageMod) * w.JewelQuiverDmg;
+        score += static_cast<double>(stats.QuiverLowerAmmoCost) * 0.25;
+        score += stats.NightSight ? w.JewelNightSight : 0.0;
+        score += static_cast<double>(stats.SelfRepair) * w.JewelSelfRepair;
+        score += scoreSharedSA(
+            w.JewelCastingFocus,
+            w.JewelDamageEater,
+            w.JewelElementalEater,
+            w.JewelSoulCharge,
+            w.JewelReactiveParalyze,
+            w.JewelManaPhase,
+            w.JewelResonance);
+    }
+
+    score -= static_cast<double>(stats.IncreasedKarmaLoss) * 0.5;
+    return score;
+}
 
 bool IsAsciiSpace(wchar_t ch)
 {
@@ -262,6 +1929,188 @@ bool IsPassthroughCliloc(uint32_t cliloc)
            cliloc == 1114779u;
 }
 
+bool IsIgnoredMetadataText(const wstr_t &text)
+{
+    return EqualsIgnoreCaseAscii(text, L"Minor Magic Item") ||
+           EqualsIgnoreCaseAscii(text, L"Lesser Magic Item") ||
+           EqualsIgnoreCaseAscii(text, L"Greater Magic Item") ||
+           EqualsIgnoreCaseAscii(text, L"Major Magic Item") ||
+           EqualsIgnoreCaseAscii(text, L"Lesser Artifact") ||
+           EqualsIgnoreCaseAscii(text, L"Greater Artifact") ||
+           EqualsIgnoreCaseAscii(text, L"Major Artifact") ||
+           EqualsIgnoreCaseAscii(text, L"Legendary Artifact") ||
+           EqualsIgnoreCaseAscii(text, L"Imbued") ||
+           EqualsIgnoreCaseAscii(text, L"(Imbued)");
+}
+
+bool TryParsePrefixInt(const wstr_t &text, const wchar_t *prefix, int &out)
+{
+    size_t i = 0;
+    while (prefix[i] != L'\0')
+    {
+        if (i >= text.size() || ToLowerAscii(text[i]) != ToLowerAscii(prefix[i]))
+        {
+            return false;
+        }
+        ++i;
+    }
+    if (i >= text.size() || !IsAsciiSpace(text[i]))
+    {
+        return false;
+    }
+    return ParseIntSafe(text.substr(i), out);
+}
+
+void ParsePassthroughPropertyText(const wstr_t &arg, ParsedEquipmentStats &stats)
+{
+    const wstr_t trimmed = TrimWide(arg);
+    if (trimmed.empty() || IsIgnoredMetadataText(trimmed))
+    {
+        return;
+    }
+
+    const auto parts = SplitTabs(arg);
+    if (parts.size() >= 2)
+    {
+        const wstr_t key = TrimWide(parts[0]);
+        const wstr_t val = TrimWide(parts[1]);
+        if (EqualsIgnoreCaseAscii(key, L"Material") && !val.empty())
+        {
+            stats.MaterialGrade = val;
+            return;
+        }
+        if (EqualsIgnoreCaseAscii(key, L"Weapon level"))
+        {
+            int lvl = 0;
+            if (ParseIntSafe(val, lvl) && lvl >= 0)
+            {
+                stats.WeaponLevel = lvl;
+            }
+            return;
+        }
+        if (EqualsIgnoreCaseAscii(key, L"Min Throw Range"))
+        {
+            int rng = 0;
+            if (ParseIntSafe(val, rng) && rng >= 0)
+            {
+                stats.MinThrowRange = rng;
+            }
+            return;
+        }
+    }
+
+    // Boolean SA/HS/ToL & ranged property text lines (case-insensitive)
+    if (EqualsIgnoreCaseAscii(trimmed, L"Reactive Paralyze"))
+    {
+        stats.ReactiveParalyze = true;
+        return;
+    }
+    if (EqualsIgnoreCaseAscii(trimmed, L"Mana Phase"))
+    {
+        stats.ManaPhase = true;
+        return;
+    }
+    if (EqualsIgnoreCaseAscii(trimmed, L"Battle Lust"))
+    {
+        stats.BattleLust = true;
+        return;
+    }
+    if (EqualsIgnoreCaseAscii(trimmed, L"Blood Drinker"))
+    {
+        stats.BloodDrinker = true;
+        return;
+    }
+    if (EqualsIgnoreCaseAscii(trimmed, L"Bane"))
+    {
+        stats.Bane = true;
+        return;
+    }
+    if (EqualsIgnoreCaseAscii(trimmed, L"Balanced"))
+    {
+        stats.Balanced = true;
+        return;
+    }
+
+    // Numeric SA/HS/ToL & ranged property text lines (e.g. "Casting Focus 6%", "splintering weapon 25%")
+    int intVal = 0;
+    if (TryParsePrefixInt(trimmed, L"Casting Focus", intVal))
+    {
+        stats.CastingFocus = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Damage Eater", intVal))
+    {
+        stats.DamageEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Kinetic Eater", intVal))
+    {
+        stats.KineticEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Fire Eater", intVal))
+    {
+        stats.FireEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Cold Eater", intVal))
+    {
+        stats.ColdEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Poison Eater", intVal))
+    {
+        stats.PoisonEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Energy Eater", intVal))
+    {
+        stats.EnergyEater = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Soul Charge", intVal))
+    {
+        stats.SoulCharge = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Kinetic Resonance", intVal))
+    {
+        stats.KineticResonance = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Fire Resonance", intVal))
+    {
+        stats.FireResonance = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Cold Resonance", intVal))
+    {
+        stats.ColdResonance = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Poison Resonance", intVal))
+    {
+        stats.PoisonResonance = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Energy Resonance", intVal))
+    {
+        stats.EnergyResonance = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Splintering Weapon", intVal))
+    {
+        stats.SplinteringWeapon = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Hit Curse", intVal))
+    {
+        stats.HitCurse = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Hit Fatigue", intVal))
+    {
+        stats.HitFatigue = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Hit Mana Drain", intVal))
+    {
+        stats.HitManaDrain = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Velocity", intVal))
+    {
+        stats.Velocity = intVal;
+    }
+    else if (TryParsePrefixInt(trimmed, L"Min Throw Range", intVal) && intVal >= 0)
+    {
+        stats.MinThrowRange = intVal;
+    }
+}
+
 bool IsRingFamilyLayer(int layer)
 {
     return layer == OL_RING || layer == OL_RING_2 || layer == OL_RING_3 || layer == OL_RING_4 ||
@@ -454,14 +2303,27 @@ int DeltaPriority(const EquipmentStatDelta &d)
     }
     if (d.Label == L"Damage Inc" || d.Label == L"Swing Speed" || d.Label == L"Hit Chance" ||
         d.Label == L"Def Chance" || d.Label == L"Spell Damage" || d.Label == L"Lower Mana" ||
-        d.Label == L"Faster Cast" || d.Label == L"Cast Recovery")
+        d.Label == L"Faster Cast" || d.Label == L"Cast Recovery" || d.Label == L"Damage Eater" ||
+        d.Label == L"Casting Focus" || d.Label == L"Splintering" || d.Label == L"Battle Lust" ||
+        d.Label == L"Bane")
     {
         return 70;
     }
     if (d.Label == L"Spell Channeling" || d.Label == L"Mage Armor" || d.Label == L"Slayers" ||
-        d.Label == L"Life Leech" || d.Label == L"Mana Leech" || d.Label == L"Stam Leech")
+        d.Label == L"Life Leech" || d.Label == L"Mana Leech" || d.Label == L"Stam Leech" ||
+        d.Label == L"Soul Charge" || d.Label == L"Reactive Paralyze" || d.Label == L"Mana Phase" ||
+        d.Label == L"Blood Drinker" || d.Label == L"Hit Curse" || d.Label == L"Hit Fatigue" ||
+        d.Label == L"Hit Mana Drain" || d.Label == L"Kinetic Eater" || d.Label == L"Fire Eater" ||
+        d.Label == L"Cold Eater" || d.Label == L"Poison Eater" || d.Label == L"Energy Eater" ||
+        d.Label == L"Balanced" || d.Label == L"Velocity")
     {
         return 60;
+    }
+    if (d.Label == L"Kinetic Resonance" || d.Label == L"Fire Resonance" ||
+        d.Label == L"Cold Resonance" || d.Label == L"Poison Resonance" ||
+        d.Label == L"Energy Resonance")
+    {
+        return 50;
     }
     return 40;
 }
@@ -472,8 +2334,19 @@ void SortDeltasForDisplay(std::vector<EquipmentStatDelta> &deltas)
         deltas.begin(),
         deltas.end(),
         [](const EquipmentStatDelta &a, const EquipmentStatDelta &b) {
-            const int bucketA = a.IsInformational ? 2 : (IsDeltaGain(a) ? 0 : 1);
-            const int bucketB = b.IsInformational ? 2 : (IsDeltaGain(b) ? 0 : 1);
+            auto bucket = [](const EquipmentStatDelta &d) {
+                if (d.IsInformational)
+                {
+                    return 3;
+                }
+                if (d.MutedByCap)
+                {
+                    return 2;
+                }
+                return IsDeltaGain(d) ? 0 : 1;
+            };
+            const int bucketA = bucket(a);
+            const int bucketB = bucket(b);
             if (bucketA != bucketB)
             {
                 return bucketA < bucketB;
@@ -604,10 +2477,29 @@ void CollectSharedAttributeDeltas(
         equipped.IncreasedKarmaLoss,
         true,
         true /*LowerIsBetter*/);
+    AddIntDelta(deltas, L"Casting Focus", hovered.CastingFocus, equipped.CastingFocus, true);
+    AddIntDelta(deltas, L"Damage Eater", hovered.DamageEater, equipped.DamageEater, true);
+    AddIntDelta(deltas, L"Kinetic Eater", hovered.KineticEater, equipped.KineticEater, true);
+    AddIntDelta(deltas, L"Fire Eater", hovered.FireEater, equipped.FireEater, true);
+    AddIntDelta(deltas, L"Cold Eater", hovered.ColdEater, equipped.ColdEater, true);
+    AddIntDelta(deltas, L"Poison Eater", hovered.PoisonEater, equipped.PoisonEater, true);
+    AddIntDelta(deltas, L"Energy Eater", hovered.EnergyEater, equipped.EnergyEater, true);
 
     // Weapon & Armor attributes
     AddBoolDelta(deltas, L"Use Best Skill", hovered.UseBestSkill, equipped.UseBestSkill);
     AddBoolDelta(deltas, L"Mage Armor", hovered.MageArmor, equipped.MageArmor);
+    AddBoolDelta(
+        deltas, L"Reactive Paralyze", hovered.ReactiveParalyze, equipped.ReactiveParalyze);
+    AddIntDelta(deltas, L"Soul Charge", hovered.SoulCharge, equipped.SoulCharge, true);
+    AddBoolDelta(deltas, L"Mana Phase", hovered.ManaPhase, equipped.ManaPhase);
+    AddIntDelta(
+        deltas, L"Kinetic Resonance", hovered.KineticResonance, equipped.KineticResonance, true);
+    AddIntDelta(deltas, L"Fire Resonance", hovered.FireResonance, equipped.FireResonance, true);
+    AddIntDelta(deltas, L"Cold Resonance", hovered.ColdResonance, equipped.ColdResonance, true);
+    AddIntDelta(
+        deltas, L"Poison Resonance", hovered.PoisonResonance, equipped.PoisonResonance, true);
+    AddIntDelta(
+        deltas, L"Energy Resonance", hovered.EnergyResonance, equipped.EnergyResonance, true);
     AddBoolDelta(deltas, L"Balanced", hovered.Balanced, equipped.Balanced);
     AddIntDelta(deltas, L"Velocity", hovered.Velocity, equipped.Velocity, true);
 
@@ -651,6 +2543,14 @@ void CollectSharedAttributeDeltas(
     AddIntDelta(deltas, L"Hit Fire Area", hovered.HitFireArea, equipped.HitFireArea, true);
     AddIntDelta(deltas, L"Hit Phys Area", hovered.HitPhysicalArea, equipped.HitPhysicalArea, true);
     AddIntDelta(deltas, L"Hit Poison Area", hovered.HitPoisonArea, equipped.HitPoisonArea, true);
+    AddBoolDelta(deltas, L"Battle Lust", hovered.BattleLust, equipped.BattleLust);
+    AddIntDelta(
+        deltas, L"Splintering", hovered.SplinteringWeapon, equipped.SplinteringWeapon, true);
+    AddIntDelta(deltas, L"Hit Curse", hovered.HitCurse, equipped.HitCurse, true);
+    AddIntDelta(deltas, L"Hit Fatigue", hovered.HitFatigue, equipped.HitFatigue, true);
+    AddIntDelta(deltas, L"Hit Mana Drain", hovered.HitManaDrain, equipped.HitManaDrain, true);
+    AddBoolDelta(deltas, L"Blood Drinker", hovered.BloodDrinker, equipped.BloodDrinker);
+    AddBoolDelta(deltas, L"Bane", hovered.Bane, equipped.Bane);
     AddIntDelta(deltas, L"Self Repair", hovered.SelfRepair, equipped.SelfRepair, false);
 
     // Resists
@@ -675,6 +2575,7 @@ void CollectSharedAttributeDeltas(
 
     AddIntDelta(deltas, L"Slayers", hovered.SlayerCount(), equipped.SlayerCount(), false);
     AddIntDelta(deltas, L"Quiver Dmg", hovered.QuiverDamageMod, equipped.QuiverDamageMod, true);
+    AddIntDelta(deltas, L"Lower Ammo", hovered.QuiverLowerAmmoCost, equipped.QuiverLowerAmmoCost, true);
     AddIntDelta(
         deltas, L"Talisman Killer", hovered.TalismanKiller, equipped.TalismanKiller, true);
     AddIntDelta(
@@ -787,6 +2688,13 @@ ParsedEquipmentStats CombineStatsForComparison(
     sum.EnhancePotions = eqA.EnhancePotions + eqB.EnhancePotions;
     sum.NightSight = eqA.NightSight || eqB.NightSight;
     sum.IncreasedKarmaLoss = eqA.IncreasedKarmaLoss + eqB.IncreasedKarmaLoss;
+    sum.CastingFocus = eqA.CastingFocus + eqB.CastingFocus;
+    sum.DamageEater = eqA.DamageEater + eqB.DamageEater;
+    sum.KineticEater = eqA.KineticEater + eqB.KineticEater;
+    sum.FireEater = eqA.FireEater + eqB.FireEater;
+    sum.ColdEater = eqA.ColdEater + eqB.ColdEater;
+    sum.PoisonEater = eqA.PoisonEater + eqB.PoisonEater;
+    sum.EnergyEater = eqA.EnergyEater + eqB.EnergyEater;
 
     sum.UseBestSkill = eqA.UseBestSkill || eqB.UseBestSkill;
     if (eqA.HasMageWeapon && eqB.HasMageWeapon)
@@ -820,8 +2728,23 @@ ParsedEquipmentStats CombineStatsForComparison(
     sum.HitFireArea = eqA.HitFireArea + eqB.HitFireArea;
     sum.HitPhysicalArea = eqA.HitPhysicalArea + eqB.HitPhysicalArea;
     sum.HitPoisonArea = eqA.HitPoisonArea + eqB.HitPoisonArea;
+    sum.BattleLust = eqA.BattleLust || eqB.BattleLust;
+    sum.SplinteringWeapon = eqA.SplinteringWeapon + eqB.SplinteringWeapon;
+    sum.HitCurse = eqA.HitCurse + eqB.HitCurse;
+    sum.HitFatigue = eqA.HitFatigue + eqB.HitFatigue;
+    sum.HitManaDrain = eqA.HitManaDrain + eqB.HitManaDrain;
+    sum.BloodDrinker = eqA.BloodDrinker || eqB.BloodDrinker;
+    sum.Bane = eqA.Bane || eqB.Bane;
     sum.SelfRepair = eqA.SelfRepair + eqB.SelfRepair;
     sum.MageArmor = eqA.MageArmor || eqB.MageArmor;
+    sum.ReactiveParalyze = eqA.ReactiveParalyze || eqB.ReactiveParalyze;
+    sum.SoulCharge = eqA.SoulCharge + eqB.SoulCharge;
+    sum.ManaPhase = eqA.ManaPhase || eqB.ManaPhase;
+    sum.KineticResonance = eqA.KineticResonance + eqB.KineticResonance;
+    sum.FireResonance = eqA.FireResonance + eqB.FireResonance;
+    sum.ColdResonance = eqA.ColdResonance + eqB.ColdResonance;
+    sum.PoisonResonance = eqA.PoisonResonance + eqB.PoisonResonance;
+    sum.EnergyResonance = eqA.EnergyResonance + eqB.EnergyResonance;
 
     sum.PhysicalResist = eqA.PhysicalResist + eqB.PhysicalResist;
     sum.FireResist = eqA.FireResist + eqB.FireResist;
@@ -844,6 +2767,7 @@ ParsedEquipmentStats CombineStatsForComparison(
     }
 
     sum.QuiverDamageMod = eqA.QuiverDamageMod + eqB.QuiverDamageMod;
+    sum.QuiverLowerAmmoCost = eqA.QuiverLowerAmmoCost + eqB.QuiverLowerAmmoCost;
     sum.TalismanKiller = eqA.TalismanKiller + eqB.TalismanKiller;
     sum.TalismanProtection = eqA.TalismanProtection + eqB.TalismanProtection;
     sum.TalismanExceptional = eqA.TalismanExceptional + eqB.TalismanExceptional;
@@ -899,7 +2823,7 @@ EquipCategory InferEquippedCategory(
     const ParsedEquipmentStats &equipped,
     EquipCategory fallbackCategory)
 {
-    if (equipped.HasWeaponDamage)
+    if (equipped.HasWeaponIdentity())
     {
         return EquipCategory::Weapon;
     }
@@ -909,12 +2833,14 @@ EquipCategory InferEquippedCategory(
         const bool looksLikeArmorOrShield = equipped.TotalResists() > 0 || equipped.MageArmor ||
                                             equipped.HasDurability ||
                                             equipped.DefenseChanceIncrease > 0 ||
-                                            equipped.ReflectPhysical > 0;
+                                            equipped.ReflectPhysical > 0 ||
+                                            equipped.SoulCharge > 0 || equipped.ReactiveParalyze ||
+                                            equipped.ManaPhase || equipped.TotalResonances() > 0;
         const bool looksLikeUtility =
             equipped.SpellDamageIncrease > 0 || equipped.FasterCasting > 0 ||
             equipped.FasterCastRecovery > 0 || equipped.LowerReagentCost > 0 ||
-            equipped.TalismanKiller > 0 || equipped.TalismanProtection > 0 ||
-            equipped.QuiverDamageMod > 0;
+            equipped.CastingFocus > 0 || equipped.TalismanKiller > 0 ||
+            equipped.TalismanProtection > 0 || equipped.QuiverDamageMod > 0;
         if (looksLikeUtility && !looksLikeArmorOrShield)
         {
             return EquipCategory::JewelryOrUtility;
@@ -953,7 +2879,11 @@ wstr_t FormatDeltaLine(const EquipmentStatDelta &d)
     const wchar_t *color = kColorGray;
     if (!d.IsInformational)
     {
-        if (IsDeltaGain(d))
+        if (d.MutedByCap)
+        {
+            color = kColorMuted;
+        }
+        else if (IsDeltaGain(d))
         {
             color = kColorGreen;
         }
@@ -989,6 +2919,10 @@ wstr_t FormatDeltaLine(const EquipmentStatDelta &d)
         {
             line += L" " + SanitizeAsciiLabel(d.DetailText);
         }
+        if (!d.CapNote.empty())
+        {
+            line += wstr_t(kColorMuted) + L" " + SanitizeAsciiLabel(d.CapNote);
+        }
         line += kColorWhite;
         return line;
     }
@@ -1013,6 +2947,10 @@ wstr_t FormatDeltaLine(const EquipmentStatDelta &d)
         line += SanitizeAsciiLabel(d.DetailText);
     }
     line += L" " + d.Label;
+    if (!d.CapNote.empty())
+    {
+        line += wstr_t(kColorMuted) + L" " + SanitizeAsciiLabel(d.CapNote);
+    }
     line += kColorWhite;
     return line;
 }
@@ -1035,6 +2973,13 @@ void AppendComparisonBlock(
     if (!extraNote.empty())
     {
         html += wstr_t(kColorGold) + L"* " + SanitizeAsciiLabel(extraNote) + kColorWhite + L"\n";
+    }
+
+    for (const wstr_t &warn : entry.Warnings)
+    {
+        const bool isHardReq = (warn.find(L"Needs ") == 0u);
+        html += wstr_t(isHardReq ? kColorRed : kColorGold) + L"* " + SanitizeAsciiLabel(warn) +
+                kColorWhite + L"\n";
     }
 
     const wchar_t *scoreColor =
@@ -1065,7 +3010,9 @@ void AppendComparisonBlock(
 void AppendEmptySlotSummaryLines(
     wstr_t &html,
     const ParsedEquipmentStats &stats,
-    EquipCategory category)
+    EquipCategory category,
+    const OtherGearBaseline &base,
+    const CharacterCompareContext *ctx)
 {
     auto addStat = [&](const wchar_t *label, const wstr_t &val) {
         html += wstr_t(kColorGreen) + L"+ " + val + L" " + label + kColorWhite + L"\n";
@@ -1073,9 +3020,10 @@ void AppendEmptySlotSummaryLines(
 
     if (stats.HasWeaponDamage)
     {
-        if (stats.EffectiveDps() > 0.0)
+        const double effDps = EffectiveDpsOnBaseline(stats, base, ctx);
+        if (effDps > 0.0)
         {
-            addStat(L"Eff DPS", FormatFloat1(stats.EffectiveDps(), false));
+            addStat(L"Eff DPS", FormatFloat1(effDps, false));
         }
         if (stats.BaseDps() > 0.0)
         {
@@ -1110,9 +3058,18 @@ void AppendEmptySlotSummaryLines(
     {
         addStat(L"Lower Mana", FormatInt(stats.LowerManaCost, false) + L"%");
     }
+    if (stats.LowerReagentCost > 0)
+    {
+        addStat(L"Lower Reag", FormatInt(stats.LowerReagentCost, false) + L"%");
+    }
     if (stats.FasterCasting > 0)
     {
         addStat(L"Faster Cast", FormatInt(stats.FasterCasting, false));
+    }
+    else if (stats.FasterCasting < 0)
+    {
+        html += wstr_t(kColorRed) + FormatInt(stats.FasterCasting, true) + L" Faster Cast" +
+                kColorWhite + L"\n";
     }
     if (stats.FasterCastRecovery > 0)
     {
@@ -1121,6 +3078,70 @@ void AppendEmptySlotSummaryLines(
     if (stats.SpellChanneling)
     {
         html += wstr_t(kColorGreen) + L"+ Spell Channeling" + kColorWhite + L"\n";
+    }
+    if (stats.CastingFocus > 0)
+    {
+        addStat(L"Casting Focus", FormatInt(stats.CastingFocus, false) + L"%");
+    }
+    if (stats.DamageEater > 0)
+    {
+        addStat(L"Damage Eater", FormatInt(stats.DamageEater, false) + L"%");
+    }
+    if (stats.TotalElementalEaters() > 0)
+    {
+        addStat(L"Elem Eaters", FormatInt(stats.TotalElementalEaters(), false) + L"%");
+    }
+    if (stats.SoulCharge > 0)
+    {
+        addStat(L"Soul Charge", FormatInt(stats.SoulCharge, false) + L"%");
+    }
+    if (stats.ReactiveParalyze)
+    {
+        html += wstr_t(kColorGreen) + L"+ Reactive Paralyze" + kColorWhite + L"\n";
+    }
+    if (stats.ManaPhase)
+    {
+        html += wstr_t(kColorGreen) + L"+ Mana Phase" + kColorWhite + L"\n";
+    }
+    if (stats.TotalResonances() > 0)
+    {
+        addStat(L"Resonances", FormatInt(stats.TotalResonances(), false) + L"%");
+    }
+    if (stats.Balanced)
+    {
+        html += wstr_t(kColorGreen) + L"+ Balanced" + kColorWhite + L"\n";
+    }
+    if (stats.Velocity > 0)
+    {
+        addStat(L"Velocity", FormatInt(stats.Velocity, false) + L"%");
+    }
+    if (stats.BattleLust)
+    {
+        html += wstr_t(kColorGreen) + L"+ Battle Lust" + kColorWhite + L"\n";
+    }
+    if (stats.SplinteringWeapon > 0)
+    {
+        addStat(L"Splintering", FormatInt(stats.SplinteringWeapon, false) + L"%");
+    }
+    if (stats.HitCurse > 0)
+    {
+        addStat(L"Hit Curse", FormatInt(stats.HitCurse, false) + L"%");
+    }
+    if (stats.HitFatigue > 0)
+    {
+        addStat(L"Hit Fatigue", FormatInt(stats.HitFatigue, false) + L"%");
+    }
+    if (stats.HitManaDrain > 0)
+    {
+        addStat(L"Hit Mana Drain", FormatInt(stats.HitManaDrain, false) + L"%");
+    }
+    if (stats.BloodDrinker)
+    {
+        html += wstr_t(kColorGreen) + L"+ Blood Drinker" + kColorWhite + L"\n";
+    }
+    if (stats.Bane)
+    {
+        html += wstr_t(kColorGreen) + L"+ Bane" + kColorWhite + L"\n";
     }
     if (stats.TotalSkillBonuses() > 0.0)
     {
@@ -1175,6 +3196,8 @@ wstr_t DefaultSlotLabelForItem(const EquipmentCompareItemInput &item)
             return L"Helmet";
         case OL_NECKLACE:
             return L"Necklace";
+        case OL_15:
+            return L"Face";
         case OL_TORSO:
         case OL_TUNIC:
             return L"Chest";
@@ -1244,6 +3267,12 @@ ComparisonCardOutput BuildEquippedSideCard(const EquipmentCompareItemInput &eq)
     return card;
 }
 } // namespace
+
+bool ParsedEquipmentStats::HasWeaponIdentity() const
+{
+    return HasWeaponDamage || HasWeaponSpeed || IsOneHanded || IsTwoHanded ||
+           WeaponSkillCliloc != 0u;
+}
 
 double ParsedEquipmentStats::AverageDamage() const
 {
@@ -1328,6 +3357,16 @@ int ParsedEquipmentStats::TotalHitArea() const
     return HitColdArea + HitEnergyArea + HitFireArea + HitPhysicalArea + HitPoisonArea;
 }
 
+int ParsedEquipmentStats::TotalElementalEaters() const
+{
+    return KineticEater + FireEater + ColdEater + PoisonEater + EnergyEater;
+}
+
+int ParsedEquipmentStats::TotalResonances() const
+{
+    return KineticResonance + FireResonance + ColdResonance + PoisonResonance + EnergyResonance;
+}
+
 int ParsedEquipmentStats::SlayerCount() const
 {
     return static_cast<int>(SlayerClilocs.size());
@@ -1388,12 +3427,6 @@ ParsedEquipmentStats ParseEquipmentOpl(const OplPropertyList &props)
                 if (ParseIntSafe(arg, intVal))
                 {
                     stats.MaxRange = intVal;
-                }
-                break;
-            case 1149791u:
-                if (ParseIntSafe(arg, intVal))
-                {
-                    stats.MinThrowRange = intVal;
                 }
                 break;
             case 1061172u:
@@ -1604,6 +3637,48 @@ ParsedEquipmentStats ParseEquipmentOpl(const OplPropertyList &props)
                     stats.IncreasedKarmaLoss = intVal;
                 }
                 break;
+            case 1113696u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.CastingFocus = intVal;
+                }
+                break;
+            case 1113598u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.DamageEater = intVal;
+                }
+                break;
+            case 1113597u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.KineticEater = intVal;
+                }
+                break;
+            case 1113593u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.FireEater = intVal;
+                }
+                break;
+            case 1113594u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.ColdEater = intVal;
+                }
+                break;
+            case 1113595u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.PoisonEater = intVal;
+                }
+                break;
+            case 1113596u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.EnergyEater = intVal;
+                }
+                break;
 
             // Weapon & Armor attributes
             case 1060400u:
@@ -1715,6 +3790,94 @@ ParsedEquipmentStats ParseEquipmentOpl(const OplPropertyList &props)
             case 1060437u:
                 stats.MageArmor = true;
                 break;
+            case 1113710u:
+                stats.BattleLust = true;
+                break;
+            case 1112857u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.SplinteringWeapon = intVal;
+                }
+                break;
+            case 1113712u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.HitCurse = intVal;
+                }
+                break;
+            case 1113700u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.HitFatigue = intVal;
+                }
+                break;
+            case 1113699u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.HitManaDrain = intVal;
+                }
+                break;
+            case 1113591u:
+                stats.BloodDrinker = true;
+                break;
+            case 1154671u:
+                stats.Bane = true;
+                break;
+            case 1112364u:
+            case 1154660u:
+                stats.ReactiveParalyze = true;
+                break;
+            case 1113630u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.SoulCharge = intVal;
+                }
+                break;
+            case 1116158u:
+                stats.ManaPhase = true;
+                break;
+            case 1113695u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.KineticResonance = intVal;
+                }
+                break;
+            case 1113691u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.FireResonance = intVal;
+                }
+                break;
+            case 1113692u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.ColdResonance = intVal;
+                }
+                break;
+            case 1113693u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.PoisonResonance = intVal;
+                }
+                break;
+            case 1113694u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.EnergyResonance = intVal;
+                }
+                break;
+
+            // Ignored Publish 81 rarity tier headers & Imbued metadata tag
+            case 1151488u: // Minor Magic Item
+            case 1151489u: // Lesser Magic Item
+            case 1151490u: // Greater Magic Item
+            case 1151491u: // Major Magic Item
+            case 1151492u: // Lesser Artifact
+            case 1151493u: // Greater Artifact
+            case 1151494u: // Major Artifact
+            case 1151495u: // Legendary Artifact
+            case 1080418u: // Imbued
+                break;
 
             // Resists
             case 1060448u:
@@ -1814,6 +3977,12 @@ ParsedEquipmentStats ParseEquipmentOpl(const OplPropertyList &props)
                     stats.QuiverDamageMod = intVal;
                 }
                 break;
+            case 1075208u:
+                if (ParseIntSafe(arg, intVal))
+                {
+                    stats.QuiverLowerAmmoCost = intVal;
+                }
+                break;
             case 1072388u:
             {
                 const auto parts = SplitTabs(arg);
@@ -1868,24 +4037,7 @@ ParsedEquipmentStats ParseEquipmentOpl(const OplPropertyList &props)
                 }
                 else if (IsPassthroughCliloc(cliloc))
                 {
-                    const auto parts = SplitTabs(arg);
-                    if (parts.size() >= 2)
-                    {
-                        const wstr_t key = TrimWide(parts[0]);
-                        const wstr_t val = TrimWide(parts[1]);
-                        if (EqualsIgnoreCaseAscii(key, L"Material") && !val.empty())
-                        {
-                            stats.MaterialGrade = val;
-                        }
-                        else if (EqualsIgnoreCaseAscii(key, L"Weapon level"))
-                        {
-                            int lvl = 0;
-                            if (ParseIntSafe(val, lvl) && lvl >= 0)
-                            {
-                                stats.WeaponLevel = lvl;
-                            }
-                        }
-                    }
+                    ParsePassthroughPropertyText(arg, stats);
                 }
                 break;
             }
@@ -1900,7 +4052,7 @@ EquipCategory ClassifyEquipmentCategory(
     int tileLayer,
     bool isWeapon)
 {
-    if (isWeapon || stats.HasWeaponDamage)
+    if (stats.HasWeaponIdentity())
     {
         return EquipCategory::Weapon;
     }
@@ -1911,30 +4063,27 @@ EquipCategory ClassifyEquipmentCategory(
         return EquipCategory::JewelryOrUtility;
     }
 
-    if (tileLayer == OL_CLOAK && stats.QuiverDamageMod > 0)
+    if (tileLayer == OL_CLOAK && (stats.QuiverDamageMod > 0 || stats.QuiverLowerAmmoCost > 0))
     {
-        return EquipCategory::JewelryOrUtility;
-    }
-
-    if (tileLayer == OL_1_HAND)
-    {
-        // Non-weapon in 1H slot (e.g., Spellbook)
         return EquipCategory::JewelryOrUtility;
     }
 
     if (tileLayer == OL_NECKLACE)
     {
-        // Gorgets carry armor resists/durability; necklaces behave as jewelry
-        if (stats.TotalResists() > 0 || stats.MageArmor || stats.HasDurability)
+        // Gorgets carry armor resists/durability/armor attrs; necklaces behave as jewelry
+        if (stats.TotalResists() > 0 || stats.MageArmor || stats.HasDurability ||
+            stats.SoulCharge > 0 || stats.ReactiveParalyze || stats.ManaPhase ||
+            stats.TotalResonances() > 0)
         {
             return EquipCategory::ArmorOrShield;
         }
         return EquipCategory::JewelryOrUtility;
     }
 
+    // Non-hand armor layers: UO tiledata.mul sets TileFlag.Weapon (0x02) on most
+    // armor/jewelry graphics, so never treat a non-hand armor layer as a Weapon.
     switch (tileLayer)
     {
-        case OL_2_HAND: // Shield / off-hand non-weapon
         case OL_SHOES:
         case OL_PANTS:
         case OL_SHIRT:
@@ -1942,6 +4091,7 @@ EquipCategory ClassifyEquipmentCategory(
         case OL_GLOVES:
         case OL_WAIST:
         case OL_TORSO:
+        case OL_15:
         case OL_TUNIC:
         case OL_ARMS:
         case OL_CLOAK:
@@ -1953,12 +4103,46 @@ EquipCategory ClassifyEquipmentCategory(
             break;
     }
 
+    if (tileLayer == OL_1_HAND)
+    {
+        if (isWeapon)
+        {
+            return EquipCategory::Weapon;
+        }
+        // Non-weapon in 1H slot (e.g., Spellbook)
+        return EquipCategory::JewelryOrUtility;
+    }
+
+    if (tileLayer == OL_2_HAND)
+    {
+        // Shields on OL_2_HAND also carry TileFlag.Weapon in tiledata.mul, but lack
+        // weapon OPL clilocs and carry armor resists/durability/DCI/armor attrs instead.
+        if (stats.TotalResists() > 0 || stats.MageArmor || stats.HasDurability ||
+            stats.DefenseChanceIncrease > 0 || stats.ReflectPhysical > 0 ||
+            stats.SoulCharge > 0 || stats.ReactiveParalyze || stats.ManaPhase ||
+            stats.TotalResonances() > 0)
+        {
+            return EquipCategory::ArmorOrShield;
+        }
+        if (isWeapon)
+        {
+            return EquipCategory::Weapon;
+        }
+        return EquipCategory::ArmorOrShield;
+    }
+
+    if (isWeapon)
+    {
+        return EquipCategory::Weapon;
+    }
+
     if (stats.TalismanKiller > 0 || stats.TalismanProtection > 0 || stats.QuiverDamageMod > 0)
     {
         return EquipCategory::JewelryOrUtility;
     }
 
-    if (stats.TotalResists() > 0 || stats.MageArmor)
+    if (stats.TotalResists() > 0 || stats.MageArmor || stats.SoulCharge > 0 ||
+        stats.ReactiveParalyze || stats.ManaPhase || stats.TotalResonances() > 0)
     {
         return EquipCategory::ArmorOrShield;
     }
@@ -1966,120 +4150,50 @@ EquipCategory ClassifyEquipmentCategory(
     return EquipCategory::Unknown;
 }
 
-double ScoreEquipment(const ParsedEquipmentStats &stats, EquipCategory category)
+int SkillClilocToIndex(uint32_t skillCliloc)
 {
-    EquipCategory effectiveCat = category;
-    if (effectiveCat == EquipCategory::Unknown)
+    switch (skillCliloc)
     {
-        effectiveCat = stats.HasWeaponDamage ? EquipCategory::Weapon : EquipCategory::JewelryOrUtility;
+        case 1002070u:
+            return kSkillEvalInt;
+        case 1002078u:
+            return 19; // Forensics
+        case 1002097u:
+            return 24; // Lockpicking
+        default:
+            break;
     }
-
-    double score = 0.0;
-    const int statSum = stats.BonusStr + stats.BonusDex + stats.BonusInt;
-    const int poolSum = stats.BonusHits + stats.BonusMana + stats.BonusStam;
-    const int totalResists = stats.TotalResists();
-    const double skillSum = stats.TotalSkillBonuses();
-
-    if (effectiveCat == EquipCategory::Weapon)
+    if (skillCliloc >= 1044060u && skillCliloc < 1044060u + static_cast<uint32_t>(kCompareSkillCount))
     {
-        score += stats.EffectiveDps() * 6.0;
-        score += static_cast<double>(stats.DamageIncrease) * 0.35;
-        score += static_cast<double>(stats.SwingSpeedIncrease) * 0.55;
-        score += static_cast<double>(stats.HitChanceIncrease) * 1.0;
-        score += static_cast<double>(stats.DefenseChanceIncrease) * 0.7;
-        score += static_cast<double>(stats.Velocity) * 0.6;
-        score += stats.Balanced ? 10.0 : 0.0;
-
-        score += static_cast<double>(stats.HitLifeLeech) * 0.85;
-        score += static_cast<double>(stats.HitManaLeech) * 0.85;
-        score += static_cast<double>(stats.HitStamLeech) * 0.55;
-        score += static_cast<double>(stats.HitLowerDefense) * 0.75;
-        score += static_cast<double>(stats.HitLowerAttack) * 0.55;
-        score += static_cast<double>(stats.HitLightning + stats.HitFireball) * 0.65;
-        score += static_cast<double>(stats.HitHarm + stats.HitMagicArrow + stats.HitDispel) * 0.45;
-        score += static_cast<double>(stats.TotalHitArea()) * 0.50;
-
-        score += stats.SpellChanneling ? 12.0 : 0.0;
-        score += stats.UseBestSkill ? 8.0 : 0.0;
-        score += static_cast<double>(stats.SlayerCount()) * 12.0;
-        score += static_cast<double>(stats.SpellDamageIncrease) * 0.4;
-        score += static_cast<double>(stats.LowerManaCost) * 0.6;
-        score += static_cast<double>(stats.LowerReagentCost) * 0.3;
-        score += static_cast<double>(stats.FasterCasting) * 8.0;
-        score += static_cast<double>(stats.FasterCastRecovery) * 3.0;
-        score += static_cast<double>(totalResists) * 0.5;
-        score += static_cast<double>(statSum) * 0.8;
-        score += static_cast<double>(poolSum) * 0.6;
-        score += static_cast<double>(stats.RegenHits + stats.RegenMana + stats.RegenStam) * 2.5;
-        score += static_cast<double>(stats.Luck) * 0.08;
-        score += static_cast<double>(stats.SelfRepair) * 1.5;
-        score += skillSum * 1.2;
-        score += static_cast<double>(stats.WeaponLevel) * 0.5;
-        if (stats.HasMageWeapon)
-        {
-            score += static_cast<double>(std::max(0, 30 - stats.MageWeaponPenalty)) * 0.3;
-        }
-        score += static_cast<double>(stats.ReflectPhysical) * 0.3;
-        score += static_cast<double>(stats.EnhancePotions) * 0.2;
+        return static_cast<int>(skillCliloc - 1044060u);
     }
-    else if (effectiveCat == EquipCategory::ArmorOrShield)
-    {
-        score += static_cast<double>(totalResists) * 1.5;
-        score += static_cast<double>(stats.LowerManaCost) * 2.2;
-        score += static_cast<double>(stats.LowerReagentCost) * 1.0;
-        score += static_cast<double>(stats.RegenHits) * 4.5;
-        score += static_cast<double>(stats.RegenMana) * 4.5;
-        score += static_cast<double>(stats.RegenStam) * 3.0;
-        score += static_cast<double>(stats.DefenseChanceIncrease) * 1.5;
-        score += static_cast<double>(stats.HitChanceIncrease) * 1.5;
-        score += static_cast<double>(stats.DamageIncrease) * 1.0;
-        score += static_cast<double>(stats.SwingSpeedIncrease) * 1.8;
-        score += static_cast<double>(stats.SpellDamageIncrease) * 1.4;
-        score += static_cast<double>(stats.FasterCasting) * 12.0;
-        score += static_cast<double>(stats.FasterCastRecovery) * 5.0;
-        score += static_cast<double>(statSum) * 1.4;
-        score += static_cast<double>(poolSum) * 1.2;
-        score += static_cast<double>(stats.ReflectPhysical) * 0.5;
-        score += static_cast<double>(stats.Luck) * 0.12;
-        score += skillSum * 1.5;
-        score += stats.MageArmor ? 8.0 : 0.0;
-        score += stats.SpellChanneling ? 12.0 : 0.0;
-        score += static_cast<double>(stats.SelfRepair) * 1.5;
-        score += static_cast<double>(stats.EnhancePotions) * 0.3;
-        score += stats.NightSight ? 1.0 : 0.0;
-        score += static_cast<double>(stats.SlayerCount()) * 10.0;
-    }
-    else
-    {
-        // JewelryOrUtility
-        score += static_cast<double>(stats.DamageIncrease) * 1.5;
-        score += static_cast<double>(stats.SpellDamageIncrease) * 1.8;
-        score += static_cast<double>(stats.HitChanceIncrease) * 1.8;
-        score += static_cast<double>(stats.DefenseChanceIncrease) * 1.6;
-        score += static_cast<double>(stats.SwingSpeedIncrease) * 2.2;
-        score += static_cast<double>(stats.FasterCasting) * 14.0;
-        score += static_cast<double>(stats.FasterCastRecovery) * 6.0;
-        score += static_cast<double>(stats.LowerManaCost) * 2.2;
-        score += static_cast<double>(stats.LowerReagentCost) * 1.1;
-        score += static_cast<double>(totalResists) * 1.0;
-        score += static_cast<double>(statSum) * 1.5;
-        score += static_cast<double>(poolSum) * 1.2;
-        score += static_cast<double>(stats.RegenHits + stats.RegenMana + stats.RegenStam) * 4.0;
-        score += skillSum * 1.8;
-        score += static_cast<double>(stats.Luck) * 0.12;
-        score += static_cast<double>(stats.EnhancePotions) * 0.5;
-        score += static_cast<double>(stats.ReflectPhysical) * 0.5;
-        score += stats.SpellChanneling ? 12.0 : 0.0;
-        score += static_cast<double>(stats.SlayerCount()) * 10.0;
-        score += static_cast<double>(stats.TalismanKiller + stats.TalismanProtection) * 0.8;
-        score += static_cast<double>(stats.TalismanExceptional + stats.TalismanSuccess) * 0.4;
-        score += static_cast<double>(stats.QuiverDamageMod) * 1.5;
-        score += stats.NightSight ? 1.0 : 0.0;
-        score += static_cast<double>(stats.SelfRepair) * 1.0;
-    }
+    return -1;
+}
 
-    score -= static_cast<double>(stats.IncreasedKarmaLoss) * 0.5;
-    return score;
+wstr_t ResolveBuildProfileLabel(const CharacterCompareContext *ctx)
+{
+    return ResolveBuildWeights(ctx).Label;
+}
+
+double ScoreEquipment(
+    const ParsedEquipmentStats &stats,
+    EquipCategory category,
+    const CharacterCompareContext *ctx)
+{
+    const BuildStatWeights weights = ResolveBuildWeights(ctx);
+    const ParsedEquipmentStats emptyRemoved;
+    const OtherGearBaseline base = MakeBaselineWithout(ctx, emptyRemoved, weights);
+    return ScoreEquipmentOnBaseline(stats, category, weights, base, ctx);
+}
+
+double ScoreEquippedItemForReplacement(
+    const ParsedEquipmentStats &equipped,
+    EquipCategory category,
+    const CharacterCompareContext *ctx)
+{
+    const BuildStatWeights weights = ResolveBuildWeights(ctx);
+    const OtherGearBaseline base = MakeBaselineWithout(ctx, equipped, weights);
+    return ScoreEquipmentOnBaseline(equipped, category, weights, base, ctx);
 }
 
 UpgradeVerdict ClassifyVerdict(double scoreDelta, double equippedScore)
@@ -2113,24 +4227,33 @@ EquipmentComparisonEntry CompareSingleStats(
     const ParsedEquipmentStats &hovered,
     const ParsedEquipmentStats &equipped,
     EquipCategory category,
-    const wstr_t &targetLabel)
+    const wstr_t &targetLabel,
+    const CharacterCompareContext *ctx)
 {
     EquipmentComparisonEntry entry;
     entry.TargetLabel = SanitizeAsciiLabel(targetLabel);
-    entry.HoveredScore = ScoreEquipment(hovered, category);
+
+    const BuildStatWeights weights = ResolveBuildWeights(ctx);
+    entry.ProfileLabel = weights.Label;
+    const OtherGearBaseline base = MakeBaselineWithout(ctx, equipped, weights);
+
+    entry.HoveredScore = ScoreEquipmentOnBaseline(hovered, category, weights, base, ctx);
 
     const EquipCategory eqCategory = InferEquippedCategory(equipped, category);
 
-    entry.EquippedScore = ScoreEquipment(equipped, eqCategory);
+    entry.EquippedScore = ScoreEquipmentOnBaseline(equipped, eqCategory, weights, base, ctx);
     entry.ScoreDelta = entry.HoveredScore - entry.EquippedScore;
     entry.ScoreDeltaPct = ComputeScoreDeltaPct(entry.ScoreDelta, entry.EquippedScore);
     entry.Verdict = ClassifyVerdict(entry.ScoreDelta, entry.EquippedScore);
 
+    CollectUsabilityWarnings(entry.Warnings, hovered, ctx);
+
     // Weapon derived & core deltas
     if (hovered.HasWeaponDamage || equipped.HasWeaponDamage)
     {
-        AddFloatDelta(
-            entry.Deltas, L"Eff DPS", hovered.EffectiveDps(), equipped.EffectiveDps(), false);
+        const double hovEffDps = EffectiveDpsOnBaseline(hovered, base, ctx);
+        const double eqEffDps = EffectiveDpsOnBaseline(equipped, base, ctx);
+        AddFloatDelta(entry.Deltas, L"Eff DPS", hovEffDps, eqEffDps, false);
         AddFloatDelta(entry.Deltas, L"Base DPS", hovered.BaseDps(), equipped.BaseDps(), false);
         AddFloatDelta(
             entry.Deltas, L"Avg Dmg", hovered.AverageDamage(), equipped.AverageDamage(), false);
@@ -2181,6 +4304,7 @@ EquipmentComparisonEntry CompareSingleStats(
     }
 
     CollectSharedAttributeDeltas(entry.Deltas, hovered, equipped);
+    AnnotateCappedDeltas(entry.Deltas, hovered, equipped, base);
     SortDeltasForDisplay(entry.Deltas);
     return entry;
 }
@@ -2190,34 +4314,48 @@ EquipmentComparisonEntry CompareAgainstCombinedStats(
     const ParsedEquipmentStats &eqA,
     const ParsedEquipmentStats &eqB,
     EquipCategory category,
-    const wstr_t &targetLabel)
+    const wstr_t &targetLabel,
+    const CharacterCompareContext *ctx)
 {
     EquipmentComparisonEntry entry;
     entry.TargetLabel = SanitizeAsciiLabel(targetLabel);
-    entry.HoveredScore = ScoreEquipment(hovered, category);
+
+    const BuildStatWeights weights = ResolveBuildWeights(ctx);
+    entry.ProfileLabel = weights.Label;
+
+    const ParsedEquipmentStats combined = CombineStatsForComparison(eqA, eqB);
+    const OtherGearBaseline base = MakeBaselineWithout(ctx, combined, weights);
+
+    entry.HoveredScore = ScoreEquipmentOnBaseline(hovered, category, weights, base, ctx);
 
     const EquipCategory catA = InferEquippedCategory(eqA, EquipCategory::Weapon);
     const EquipCategory catB = InferEquippedCategory(eqB, EquipCategory::Weapon);
-    entry.EquippedScore = ScoreEquipment(eqA, catA) + ScoreEquipment(eqB, catB);
+    const OtherGearBaseline baseAfterA = AdvanceBaseline(base, eqA);
+    const OtherGearBaseline baseAfterB = AdvanceBaseline(base, eqB);
+    entry.EquippedScore = ScoreEquipmentOnBaseline(eqA, catA, weights, base, ctx) +
+                          ScoreEquipmentOnBaseline(eqB, catB, weights, baseAfterA, ctx);
     entry.ScoreDelta = entry.HoveredScore - entry.EquippedScore;
     entry.ScoreDeltaPct = ComputeScoreDeltaPct(entry.ScoreDelta, entry.EquippedScore);
     entry.Verdict = ClassifyVerdict(entry.ScoreDelta, entry.EquippedScore);
 
-    const ParsedEquipmentStats combined = CombineStatsForComparison(eqA, eqB);
+    CollectUsabilityWarnings(entry.Warnings, hovered, ctx);
 
-    // Combined independent-hand DPS (dual-wield swings both hands; 1H+shield swings 1H only)
-    const double eqEffDps = (eqA.HasWeaponDamage ? eqA.EffectiveDps() : 0.0) +
-                            (eqB.HasWeaponDamage ? eqB.EffectiveDps() : 0.0);
+    // Combined independent-hand DPS (dual-wield swings both hands; 1H+shield swings 1H only).
+    // Each hand benefits from the OTHER hand's SSI/DI while both hands are equipped together.
+    const double eqEffDps = (eqA.HasWeaponDamage ? EffectiveDpsOnBaseline(eqA, baseAfterB, ctx) : 0.0) +
+                            (eqB.HasWeaponDamage ? EffectiveDpsOnBaseline(eqB, baseAfterA, ctx) : 0.0);
     const double eqBaseDps = (eqA.HasWeaponDamage ? eqA.BaseDps() : 0.0) +
                              (eqB.HasWeaponDamage ? eqB.BaseDps() : 0.0);
 
     if (hovered.HasWeaponDamage || eqA.HasWeaponDamage || eqB.HasWeaponDamage)
     {
-        AddFloatDelta(entry.Deltas, L"Eff DPS", hovered.EffectiveDps(), eqEffDps, false);
+        AddFloatDelta(
+            entry.Deltas, L"Eff DPS", EffectiveDpsOnBaseline(hovered, base, ctx), eqEffDps, false);
         AddFloatDelta(entry.Deltas, L"Base DPS", hovered.BaseDps(), eqBaseDps, false);
     }
 
     CollectSharedAttributeDeltas(entry.Deltas, hovered, combined);
+    AnnotateCappedDeltas(entry.Deltas, hovered, combined, base);
     SortDeltasForDisplay(entry.Deltas);
     return entry;
 }
@@ -2226,7 +4364,8 @@ EquipmentCompareResult BuildEquipmentComparison(
     const EquipmentCompareItemInput &hovered,
     const std::vector<EquipmentCompareItemInput> &equippedTargets,
     int totalSlotsInFamily,
-    int occupiedSlotsInFamily)
+    int occupiedSlotsInFamily,
+    const CharacterCompareContext *ctx)
 {
     EquipmentCompareResult result;
     if (!hovered.PropertiesLoaded)
@@ -2235,9 +4374,18 @@ EquipmentCompareResult BuildEquipmentComparison(
     }
 
     const ParsedEquipmentStats hoveredStats = ParseEquipmentOpl(hovered.Properties);
+    // Core 2H weapons (Bow/Crossbow/HeavyCrossbow/BattleAxe/WarHammer) have tiledata Layer == 1
+    // despite emitting cliloc 1061171 ("two-handed weapon"); prefer OPL handedness when present.
+    const int hoveredEffectiveLayer =
+        hoveredStats.IsTwoHanded ? OL_2_HAND
+                                 : (hoveredStats.IsOneHanded ? OL_1_HAND : hovered.Layer);
     const EquipCategory hoveredCat =
-        ClassifyEquipmentCategory(hoveredStats, hovered.Layer, hovered.IsWeapon);
-    const bool hoveredIsWeapon = hovered.IsWeapon || hoveredStats.HasWeaponDamage;
+        ClassifyEquipmentCategory(hoveredStats, hoveredEffectiveLayer, hovered.IsWeapon);
+    const bool hoveredIsWeapon = (hoveredCat == EquipCategory::Weapon);
+    const BuildStatWeights weights = ResolveBuildWeights(ctx);
+    const wstr_t headerTitle = (ctx != nullptr && ctx->Valid)
+                                   ? (L"--- COMPARE [" + SanitizeAsciiLabel(weights.Label) + L"] ---")
+                                   : L"--- COMPARE ---";
 
     result.Valid = true;
 
@@ -2246,21 +4394,26 @@ EquipmentCompareResult BuildEquipmentComparison(
     const wstr_t openSlotBanner =
         hasOpenSlot ? (L"Open slot available (" + FormatInt(occupiedSlotsInFamily, false) + L"/" +
                        FormatInt(totalSlotsInFamily, false) + L" " +
-                       SlotFamilyPluralName(hovered.Layer) + L")")
+                       SlotFamilyPluralName(hoveredEffectiveLayer) + L")")
                     : wstr_t{};
 
     // Case 1: Empty slot (nothing equipped in matching slot family)
     if (equippedTargets.empty())
     {
-        const double hoveredScore = ScoreEquipment(hoveredStats, hoveredCat);
+        const ParsedEquipmentStats emptyRemoved;
+        const OtherGearBaseline emptyBase = MakeBaselineWithout(ctx, emptyRemoved, weights);
+        const double hoveredScore =
+            ScoreEquipmentOnBaseline(hoveredStats, hoveredCat, weights, emptyBase, ctx);
         const UpgradeVerdict emptyVerdict = ClassifyVerdict(hoveredScore, 0.0);
         EquipmentComparisonEntry emptyEntry;
         emptyEntry.TargetLabel = L"Empty Slot";
+        emptyEntry.ProfileLabel = weights.Label;
         emptyEntry.HoveredScore = hoveredScore;
         emptyEntry.EquippedScore = 0.0;
         emptyEntry.ScoreDelta = hoveredScore;
         emptyEntry.ScoreDeltaPct = ComputeScoreDeltaPct(hoveredScore, 0.0);
         emptyEntry.Verdict = emptyVerdict;
+        CollectUsabilityWarnings(emptyEntry.Warnings, hoveredStats, ctx);
         result.Comparisons.push_back(emptyEntry);
 
         ComparisonCardOutput card;
@@ -2269,15 +4422,21 @@ EquipmentCompareResult BuildEquipmentComparison(
         card.BorderColorARGB = BorderColorForVerdict(emptyVerdict);
 
         wstr_t html;
-        html += wstr_t(kColorGold) + L"--- COMPARE ---" + kColorWhite + L"\n";
+        html += wstr_t(kColorGold) + headerTitle + kColorWhite + L"\n";
         html += FormatVerdictBanner(emptyVerdict, emptyEntry.ScoreDeltaPct, false) + L"\n";
         if (!openSlotBanner.empty())
         {
             html += wstr_t(kColorBlue) + L"* " + openSlotBanner + kColorWhite + L"\n";
         }
+        for (const wstr_t &warn : emptyEntry.Warnings)
+        {
+            const bool isHardReq = (warn.find(L"Needs ") == 0u);
+            html += wstr_t(isHardReq ? kColorRed : kColorGold) + L"* " + SanitizeAsciiLabel(warn) +
+                    kColorWhite + L"\n";
+        }
         html += wstr_t(kColorGray) + L"Score: " + kColorWhite +
                 FormatFloat1(hoveredScore, false) + L"\n";
-        AppendEmptySlotSummaryLines(html, hoveredStats, hoveredCat);
+        AppendEmptySlotSummaryLines(html, hoveredStats, hoveredCat, emptyBase, ctx);
         TrimTrailingNewline(html);
         card.HtmlText = std::move(html);
         result.SideCards.push_back(std::move(card));
@@ -2294,7 +4453,7 @@ EquipmentCompareResult BuildEquipmentComparison(
     }
 
     const bool isCombinedTwoHanded =
-        (equippedTargets.size() == 2) && (hovered.Layer == OL_2_HAND) && hoveredIsWeapon;
+        (equippedTargets.size() == 2) && (hoveredEffectiveLayer == OL_2_HAND) && hoveredIsWeapon;
 
     ComparisonCardOutput compareCard;
     compareCard.AlignLeft = true;
@@ -2302,7 +4461,7 @@ EquipmentCompareResult BuildEquipmentComparison(
     compareCard.BorderColorARGB = kBorderNeutralARGB;
 
     wstr_t html;
-    html += wstr_t(kColorGold) + L"--- COMPARE ---" + kColorWhite + L"\n";
+    html += wstr_t(kColorGold) + headerTitle + kColorWhite + L"\n";
     if (!openSlotBanner.empty())
     {
         html += wstr_t(kColorBlue) + L"* " + openSlotBanner + kColorWhite + L"\n";
@@ -2314,13 +4473,19 @@ EquipmentCompareResult BuildEquipmentComparison(
         {
             const ParsedEquipmentStats statsA = ParseEquipmentOpl(equippedTargets[0].Properties);
             const ParsedEquipmentStats statsB = ParseEquipmentOpl(equippedTargets[1].Properties);
-            const bool aIsWeapon = equippedTargets[0].IsWeapon || statsA.HasWeaponDamage;
-            const bool bIsWeapon = equippedTargets[1].IsWeapon || statsB.HasWeaponDamage;
+            const bool aIsWeapon =
+                ClassifyEquipmentCategory(
+                    statsA, equippedTargets[0].Layer, equippedTargets[0].IsWeapon) ==
+                EquipCategory::Weapon;
+            const bool bIsWeapon =
+                ClassifyEquipmentCategory(
+                    statsB, equippedTargets[1].Layer, equippedTargets[1].IsWeapon) ==
+                EquipCategory::Weapon;
             const wstr_t combinedLabel =
                 (aIsWeapon && bIsWeapon) ? L"Combined (MH + OH)" : L"Combined (1H + Shield)";
 
             EquipmentComparisonEntry combined = CompareAgainstCombinedStats(
-                hoveredStats, statsA, statsB, hoveredCat, combinedLabel);
+                hoveredStats, statsA, statsB, hoveredCat, combinedLabel, ctx);
             compareCard.BorderColorARGB = BorderColorForVerdict(combined.Verdict);
             AppendComparisonBlock(
                 html, combined, 16, true, L"Replaces both hands");
@@ -2336,6 +4501,14 @@ EquipmentCompareResult BuildEquipmentComparison(
         // 1 or 2 independent targets (single slot, 1H vs Dual-Wield, 2 Bracelets, 2 Earrings, Weakest Ring)
         std::vector<wstr_t> notes;
         const size_t targetCount = std::min<size_t>(2, equippedTargets.size());
+        ParsedEquipmentStats parsedTargets[2];
+        for (size_t i = 0; i < targetCount; ++i)
+        {
+            if (equippedTargets[i].PropertiesLoaded)
+            {
+                parsedTargets[i] = ParseEquipmentOpl(equippedTargets[i].Properties);
+            }
+        }
         for (size_t i = 0; i < targetCount; ++i)
         {
             const auto &eq = equippedTargets[i];
@@ -2343,7 +4516,7 @@ EquipmentCompareResult BuildEquipmentComparison(
             {
                 continue;
             }
-            const ParsedEquipmentStats eqStats = ParseEquipmentOpl(eq.Properties);
+            const ParsedEquipmentStats &eqStats = parsedTargets[i];
             wstr_t targetLabel = DefaultSlotLabelForItem(eq);
 
             // Annotate multi-ring weakest swap with count if not already present
@@ -2355,20 +4528,68 @@ EquipmentCompareResult BuildEquipmentComparison(
             }
 
             wstr_t note;
-            if (equippedTargets.size() == 1 && hovered.Layer == OL_1_HAND && hoveredIsWeapon &&
+            if (equippedTargets.size() == 1 && hoveredEffectiveLayer == OL_1_HAND && hoveredIsWeapon &&
                 eq.Layer == OL_2_HAND)
             {
                 note = L"Replaces 2H weapon";
             }
             else if (
-                equippedTargets.size() == 1 && hovered.Layer == OL_2_HAND && !hoveredIsWeapon &&
-                (eq.IsWeapon || eqStats.HasWeaponDamage))
+                equippedTargets.size() == 1 && hoveredEffectiveLayer == OL_2_HAND && !hoveredIsWeapon &&
+                ClassifyEquipmentCategory(eqStats, eq.Layer, eq.IsWeapon) == EquipCategory::Weapon)
             {
                 note = L"Replaces Off-Hand / 2H";
             }
 
+            // When comparing against 2 independent targets (2 Bracelets, 2 Earrings, or 1H vs
+            // Dual-Wield), replacing target i keeps sibling (1 - i) worn. Include sibling's stats
+            // in OtherEquipped* so capped resists/SA/EP/Splintering baselines remain exact.
+            CharacterCompareContext perTargetCtx;
+            const CharacterCompareContext *effectiveCtx = ctx;
+            if (targetCount == 2u && ctx != nullptr && ctx->Valid)
+            {
+                const size_t siblingIdx = 1u - i;
+                if (equippedTargets[siblingIdx].PropertiesLoaded)
+                {
+                    perTargetCtx = *ctx;
+                    const ParsedEquipmentStats &sib = parsedTargets[siblingIdx];
+                    if (perTargetCtx.HasStatusTotals)
+                    {
+                        perTargetCtx.HasOtherEquippedResists = true;
+                        perTargetCtx.OtherEquippedPhysicalResist += sib.PhysicalResist;
+                        perTargetCtx.OtherEquippedFireResist += sib.FireResist;
+                        perTargetCtx.OtherEquippedColdResist += sib.ColdResist;
+                        perTargetCtx.OtherEquippedPoisonResist += sib.PoisonResist;
+                        perTargetCtx.OtherEquippedEnergyResist += sib.EnergyResist;
+                    }
+                    perTargetCtx.HasOtherEquippedSAStats = true;
+                    perTargetCtx.OtherEquippedCastingFocus += sib.CastingFocus;
+                    perTargetCtx.OtherEquippedDamageEater += sib.DamageEater;
+                    perTargetCtx.OtherEquippedKineticEater += sib.KineticEater;
+                    perTargetCtx.OtherEquippedFireEater += sib.FireEater;
+                    perTargetCtx.OtherEquippedColdEater += sib.ColdEater;
+                    perTargetCtx.OtherEquippedPoisonEater += sib.PoisonEater;
+                    perTargetCtx.OtherEquippedEnergyEater += sib.EnergyEater;
+                    perTargetCtx.OtherEquippedSoulCharge += sib.SoulCharge;
+                    perTargetCtx.OtherEquippedKineticResonance += sib.KineticResonance;
+                    perTargetCtx.OtherEquippedFireResonance += sib.FireResonance;
+                    perTargetCtx.OtherEquippedColdResonance += sib.ColdResonance;
+                    perTargetCtx.OtherEquippedPoisonResonance += sib.PoisonResonance;
+                    perTargetCtx.OtherEquippedEnergyResonance += sib.EnergyResonance;
+                    perTargetCtx.OtherEquippedReactiveParalyze =
+                        perTargetCtx.OtherEquippedReactiveParalyze || sib.ReactiveParalyze;
+                    perTargetCtx.OtherEquippedManaPhase =
+                        perTargetCtx.OtherEquippedManaPhase || sib.ManaPhase;
+                    perTargetCtx.OtherEquippedEnhancePotions += sib.EnhancePotions;
+                    if (hoveredCat != EquipCategory::Weapon)
+                    {
+                        perTargetCtx.OtherEquippedSplinteringWeapon += sib.SplinteringWeapon;
+                    }
+                    effectiveCtx = &perTargetCtx;
+                }
+            }
+
             result.Comparisons.push_back(
-                CompareSingleStats(hoveredStats, eqStats, hoveredCat, targetLabel));
+                CompareSingleStats(hoveredStats, eqStats, hoveredCat, targetLabel, effectiveCtx));
             notes.push_back(std::move(note));
         }
 
