@@ -7,6 +7,12 @@
 #define RENDERER_INTERNAL
 #include "Renderer/RenderInternal.h"
 #include "Renderer/RenderBatch.h"
+#if defined(USE_GL3) || defined(USE_GLES)
+#include "Renderer/HD2DPassHost.h"
+#endif
+#if defined(XUO_SDL_GPU)
+#include "Renderer/GPU/RenderGPUDevice.h"
+#endif
 #include "../Globals.h" // g_WorldObjectDepth
 
 #define STAMP_WORLD_DEPTH(cmd) (cmd).depth = g_WorldObjectDepth
@@ -28,6 +34,17 @@ bool RenderAdd_SetFrameBuffer(RenderCmdList *cmdList, const SetFrameBufferCmd &c
     auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
     if (!cmdList->immediateMode)
     {
+#if defined(XUO_SDL_GPU)
+        if (Render_IsGPUBackend())
+        {
+            cmdList->state.framebuffer = cmd.frameBuffer;
+            cmdList->state.pixelScale =
+                (cmd.frameBuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+                 cmd.frameBuffer.handle != 0)
+                    ? 1.0f
+                    : Render_GetDefaultPixelScale();
+        }
+#endif
         return ret;
     }
 
@@ -183,6 +200,12 @@ bool RenderAdd_SetDrawMode(RenderCmdList *cmdList, const SetDrawModeCmd &cmd)
     auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
     if (!cmdList->immediateMode)
     {
+#if defined(XUO_SDL_GPU) && (defined(USE_GL3) || defined(USE_GLES))
+        if (Render_IsGPUBackend())
+        {
+            cmdList->state.currentDrawMode = cmd.drawMode;
+        }
+#endif
         return ret;
     }
 
@@ -289,6 +312,42 @@ bool RenderAdd_EnableDepth(RenderCmdList *cmdList)
 
     RenderDraw_EnableDepthState(cmd, &cmdList->state);
     return true;
+}
+
+bool RenderAdd_SetDepthMask(RenderCmdList *cmdList, const DepthMaskCmd &cmd)
+{
+#if !defined(USE_GL3) && !defined(USE_GLES)
+    (void)cmdList;
+    (void)cmd;
+    return true;
+#else
+    auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
+    if (!cmdList->immediateMode)
+    {
+        return ret;
+    }
+
+    RenderDraw_DepthMask(cmd, &cmdList->state);
+    return true;
+#endif
+}
+
+bool RenderAdd_CustomPass(RenderCmdList *cmdList, const CustomPassCmd &cmd)
+{
+#if !defined(USE_GL3) && !defined(USE_GLES)
+    (void)cmdList;
+    (void)cmd;
+    return true;
+#else
+    auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
+    if (!cmdList->immediateMode)
+    {
+        return ret;
+    }
+
+    RenderDraw_CustomPass(cmd, &cmdList->state);
+    return true;
+#endif
 }
 
 bool RenderAdd_SetColorMask(RenderCmdList *cmdList, const SetColorMaskCmd &cmd)
@@ -426,10 +485,23 @@ bool RenderAdd_FlushState(RenderCmdList *cmdList)
     auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
     if (!cmdList->immediateMode)
     {
+#if defined(XUO_SDL_GPU)
+        if (Render_IsGPUBackend())
+        {
+            cmdList->state.currentDrawMode = 0;
+            cmdList->state.modelTranslation = float3{ 0.0f, 0.0f, 0.0f };
+        }
+#endif
         return ret;
     }
 
     RenderDraw_FlushState(cmd, &cmdList->state);
+#if defined(USE_GL3) || defined(USE_GLES)
+    if (cmdList == g_renderCmdList && HD2DPassHost_IsActive())
+    {
+        HD2DPassHost_WarmUpIfNeeded();
+    }
+#endif
     return true;
 }
 
@@ -438,6 +510,20 @@ bool RenderAdd_SetViewParams(RenderCmdList *cmdList, const SetViewParamsCmd &cmd
     auto ret = Render_AppendCmdType(cmdList, cmd._type, &cmd, sizeof(cmd));
     if (!cmdList->immediateMode)
     {
+#if defined(XUO_SDL_GPU)
+        if (Render_IsGPUBackend())
+        {
+            cmdList->state.viewport.left = cmd.scene_x;
+            cmdList->state.viewport.right = cmd.scene_x + cmd.scene_width;
+            cmdList->state.viewport.bottom = cmd.window_height - (cmd.scene_y + cmd.scene_height);
+            cmdList->state.viewport.top = cmd.scene_y;
+            cmdList->state.viewport.nearZ = cmd.camera_nearZ;
+            cmdList->state.viewport.farZ = cmd.camera_farZ;
+            cmdList->state.viewport.sceneHeight = cmd.scene_height;
+            cmdList->state.viewport.scale = cmd.scene_scale;
+            cmdList->state.viewport.proj_flipped_y = cmd.proj_flipped_y;
+        }
+#endif
         return ret;
     }
 

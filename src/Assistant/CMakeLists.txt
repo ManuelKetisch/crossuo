@@ -10,6 +10,18 @@ set(XUOASSIST_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "")
 
 set(XUOASSIST_SRCS
   "AssistantWindow.cpp"
+  "ModernHudHost.cpp"
+  "hud/HudTheme.cpp"
+  "hud/ActionBarHud.cpp"
+  "hud/BossBarHud.cpp"
+  "hud/CompanionHud.cpp"
+  "hud/GridInventoryHud.cpp"
+  "hud/CorpseLootHud.cpp"
+  "hud/ItemTooltipHud.cpp"
+  "hud/InstanceHud.cpp"
+  "hud/ModernSettingsHud.cpp"
+  "hud/StashTabsHud.cpp"
+  "core/modernconfig.cpp"
   "ui/assistantui.cpp"
   "ui/assistanteventsui.cpp"
   "ui/widgets.cpp"

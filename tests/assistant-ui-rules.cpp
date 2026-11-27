@@ -227,10 +227,11 @@ void TestOverlayInputAndCursorPolicy()
     EXPECT_TRUE(!AssistantOverlay_ShouldCaptureMouse(viewerTyping));
     EXPECT_TRUE(AssistantOverlay_ShouldCaptureKeyboard(viewerTyping));
 
-    // No surfaces visible: never show system cursor or capture mouse.
+    // No surfaces visible: never show system cursor or capture mouse/keyboard (even if WantTextInput was stale).
     AssistantOverlayInputState nothingVisible{};
     nothingVisible.WantCaptureMouse = true;
     nothingVisible.WantCaptureKeyboard = true;
+    nothingVisible.WantTextInput = true;
     EXPECT_TRUE(!AssistantOverlay_ShouldShowSystemCursor(nothingVisible));
     EXPECT_TRUE(!AssistantOverlay_ShouldCaptureMouse(nothingVisible));
     EXPECT_TRUE(!AssistantOverlay_ShouldCaptureKeyboard(nothingVisible));
@@ -243,6 +244,58 @@ void TestOverlayInputAndCursorPolicy()
     EXPECT_TRUE(AssistantOverlay_ShouldShowSystemCursor(shellOpen));
     EXPECT_TRUE(AssistantOverlay_ShouldCaptureMouse(shellOpen));
     EXPECT_TRUE(AssistantOverlay_ShouldCaptureKeyboard(shellOpen));
+
+    // Modern HUD active with Assistant disabled/closed: hovering shows OS cursor & captures mouse,
+    // without stealing keyboard focus from game chat unless WantTextInput is active.
+    AssistantOverlayInputState modernHudHovered{};
+    modernHudHovered.ModernHudActive = true;
+    modernHudHovered.WantCaptureMouse = true;
+    modernHudHovered.WantCaptureKeyboard = true;
+    EXPECT_TRUE(AssistantOverlay_ShouldShowSystemCursor(modernHudHovered));
+    EXPECT_TRUE(AssistantOverlay_ShouldCaptureMouse(modernHudHovered));
+    EXPECT_TRUE(!AssistantOverlay_ShouldCaptureKeyboard(modernHudHovered));
+
+    // Modern HUD active with an active text field: captures keyboard even when mouse moved away.
+    AssistantOverlayInputState modernHudTyping{};
+    modernHudTyping.ModernHudActive = true;
+    modernHudTyping.WantCaptureMouse = false;
+    modernHudTyping.WantTextInput = true;
+    EXPECT_TRUE(!AssistantOverlay_ShouldShowSystemCursor(modernHudTyping));
+    EXPECT_TRUE(!AssistantOverlay_ShouldCaptureMouse(modernHudTyping));
+    EXPECT_TRUE(AssistantOverlay_ShouldCaptureKeyboard(modernHudTyping));
+
+    // Split ImGui vs. Assistant lifecycle gates.
+    AssistantHostLifecycleInput modernOnly{};
+    modernOnly.AtGameStage = true;
+    modernOnly.AssistantEnabled = false;
+    modernOnly.ModernHudEnabled = true;
+    EXPECT_TRUE(AssistantHost_ShouldInitImGui(modernOnly));
+    EXPECT_TRUE(!AssistantHost_ShouldInitAssistant(modernOnly));
+    // Modern HUD must never keep ImGui alive past full host shutdown (e.g. in-game exit).
+    EXPECT_TRUE(!AssistantHost_ShouldKeepImGuiOnAssistantShutdown(modernOnly));
+
+    AssistantHostLifecycleInput viewerOpen{};
+    viewerOpen.AtGameStage = true;
+    viewerOpen.AssetViewerOpen = true;
+    EXPECT_TRUE(AssistantHost_ShouldInitImGui(viewerOpen));
+    EXPECT_TRUE(!AssistantHost_ShouldInitAssistant(viewerOpen));
+    EXPECT_TRUE(AssistantHost_ShouldKeepImGuiOnAssistantShutdown(viewerOpen));
+
+    AssistantHostLifecycleInput classicOnly{};
+    classicOnly.AtGameStage = true;
+    classicOnly.AssistantEnabled = false;
+    classicOnly.ModernHudEnabled = false;
+    EXPECT_TRUE(!AssistantHost_ShouldInitImGui(classicOnly));
+    EXPECT_TRUE(!AssistantHost_ShouldInitAssistant(classicOnly));
+    EXPECT_TRUE(!AssistantHost_ShouldKeepImGuiOnAssistantShutdown(classicOnly));
+
+    AssistantHostLifecycleInput loggedOut{};
+    loggedOut.AtGameStage = false;
+    loggedOut.AssistantEnabled = true;
+    loggedOut.ModernHudEnabled = true;
+    EXPECT_TRUE(!AssistantHost_ShouldInitImGui(loggedOut));
+    EXPECT_TRUE(!AssistantHost_ShouldInitAssistant(loggedOut));
+    EXPECT_TRUE(!AssistantHost_ShouldKeepImGuiOnAssistantShutdown(loggedOut));
 }
 
 void TestReadabilityScaleAndOpacityRules()

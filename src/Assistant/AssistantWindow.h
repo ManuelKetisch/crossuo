@@ -36,7 +36,11 @@ void AssistantWindow_DrawOverlay();
 // Destroys the ImGui context and every popped-out platform window; must not
 // SDL_Quit as the client keeps running. Idempotent.
 void AssistantWindow_Shutdown();
-// Reports whether the assistant window is currently shown (consumers:
+// Reports whether the assistant window is currently shown.
 bool AssistantWindow_IsVisible();
+// Reports whether the shared Dear ImGui overlay context is initialized.
+bool AssistantWindow_IsImGuiInitialized();
+// Reports whether the X:UO Assist subsystem is initialized (gated on AssistantEnabled).
+bool AssistantWindow_IsAssistantInitialized();
 
 #endif // XUO_ASSISTANT

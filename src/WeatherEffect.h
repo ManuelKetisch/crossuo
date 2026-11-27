@@ -16,6 +16,7 @@ public:
     float ScaleRatio = 0.0f;
     float SpeedAngle = 0.0f;
     float SpeedMagnitude = 0.0f;
+    float DepthParallax = 1.0f;
 
     CWeatherEffect();
     virtual ~CWeatherEffect() = default;

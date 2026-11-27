@@ -11,6 +11,7 @@
 #include <vector>
 
 class CRenderObject;
+class CGameCharacter;
 
 class CObjectProperty
 {
@@ -48,8 +49,16 @@ public:
     virtual ~CObjectPropertiesManager();
 
     void Reset();
+    void ClearAll();
+    void Remove(uint32_t serial);
     bool RevisionCheck(int serial, int revision) const;
     const CObjectProperty *Find(uint32_t serial) const;
+    static bool IsPrefetchableEquipmentLayer(int layer);
+    bool PrefetchEquippedSerial(
+        uint32_t serial,
+        uint32_t expectedRevision = 0,
+        bool hasExpectedRevision = false);
+    int PrefetchEquippedPaperdoll(CGameCharacter *player);
     void OnItemClicked(int serial);
     void Display(int serial);
     astr_t GetData(const uint32_t &serial);

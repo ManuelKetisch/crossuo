@@ -12,14 +12,16 @@
 #define RENDER_SHADERPROGRAM_INVALID (0xffffffff)
 #define RENDER_SHADERHANDLE_INVALID (0xffffffff)
 #define RENDER_FRAMEBUFFER_INVALID (0xffffffff)
+#define RENDER_RENDERBUFFER_INVALID (0xffffffff)
 
-#define RENDER_MAX_SHADERPIPELINE_UNIFORM (3)
-#define RENDERSTATE_MAX_SHADER_UNIFORM (3)
+#define RENDER_MAX_SHADERPIPELINE_UNIFORM (16)
+#define RENDERSTATE_MAX_SHADER_UNIFORM (16)
 #define RENDERSTATE_SHADER_UNIFORMDATA_SIZE                                                        \
-    (4 * sizeof(uint32_t)) // max size for possible values of glUniform{1|2|3|4}{f|i|ui}
+    (16 * sizeof(float)) // max size for fixed shader uniforms (up to Mat4 = 64 bytes)
 
 typedef uint32_t texture_handle_t;
 typedef uint32_t framebuffer_handle_t;
+typedef uint32_t renderbuffer_handle_t;
 typedef uint32_t shaderprogram_handle_t;
 typedef uint32_t shader_handle_t;
 
@@ -27,6 +29,7 @@ struct frame_buffer_t
 {
     texture_handle_t texture = RENDER_TEXTUREHANDLE_INVALID;
     framebuffer_handle_t handle = RENDER_FRAMEBUFFER_INVALID;
+    renderbuffer_handle_t depthStencilRbo = RENDER_RENDERBUFFER_INVALID;
 };
 
 // TODO simd-friendly types
@@ -195,6 +198,8 @@ enum TextureGPUFormat : uint8_t
 {
     TextureGPUFormat_RGBA4 = 0,
     TextureGPUFormat_RGB5_A1,
+    TextureGPUFormat_RGBA8,
+    TextureGPUFormat_RGBA16F,
 
     TextureGPUFormat_Count,
 };
@@ -210,6 +215,11 @@ enum TextureFormat : uint8_t
 enum ShaderUniformType : uint8_t
 {
     ShaderUniformType_Int1 = 0,
+    ShaderUniformType_Float1,
+    ShaderUniformType_Float2,
+    ShaderUniformType_Float3,
+    ShaderUniformType_Float4,
+    ShaderUniformType_Mat4,
 
     // Large uniforms start (variable size)
     ShaderUniformType_Float1V,
@@ -243,15 +253,16 @@ struct ShaderUniformData
 struct ShaderPipeline
 {
     shaderprogram_handle_t program = RENDER_SHADERPROGRAM_INVALID;
-    shader_handle_t shaders[ShaderStage::ShaderStage_Count] = { RENDER_SHADERHANDLE_INVALID };
+    shader_handle_t shaders[ShaderStage::ShaderStage_Count] = { RENDER_SHADERHANDLE_INVALID,
+                                                                RENDER_SHADERHANDLE_INVALID };
     ShaderUniformData uniforms[RENDER_MAX_SHADERPIPELINE_UNIFORM] = {};
     uint32_t uniformCount = 0;
 };
 
 struct RenderStateUniformCache
 {
-    uint8_t data[RENDERSTATE_MAX_SHADER_UNIFORM][RENDERSTATE_SHADER_UNIFORMDATA_SIZE];
-    bool dataSet[RENDERSTATE_MAX_SHADER_UNIFORM];
+    uint8_t data[RENDERSTATE_MAX_SHADER_UNIFORM][RENDERSTATE_SHADER_UNIFORMDATA_SIZE] = {};
+    bool dataSet[RENDERSTATE_MAX_SHADER_UNIFORM] = {};
 };
 
 struct RenderState
@@ -336,6 +347,9 @@ struct RenderState
     float4 clearColor = g_ColorBlack;
     float projection[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     float3 modelTranslation = {0.0f, 0.0f, 0.0f};
+    // Active render-target pixel density (1.0f for logical-art offscreen FBOs,
+    // window pixel density e.g. 2.0f for native macOS Retina default framebuffer).
+    float pixelScale = 1.0f;
 
     // Cached GL3/GLES state to avoid redundant uploads
 #if defined(USE_GLES) || defined(USE_GL3)
@@ -343,8 +357,10 @@ struct RenderState
     uint32_t paletteVersion = 0;
     float circleTrans[3] = {0.0f, 0.0f, 0.0f};
     float viewportUniform[2] = {0.0f, 0.0f};
+    float appliedViewportPixelScale = 1.0f;
+    float appliedScissorPixelScale = 1.0f;
     float currentColors[96] = {0.0f};
-    uint32_t currentProgram = -1;
+    uint32_t currentProgram = RENDER_SHADERPROGRAM_INVALID;
     float cachedModelMatrix[16] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     bool modelMatrixCached = false;
 #endif

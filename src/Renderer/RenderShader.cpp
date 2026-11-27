@@ -5,6 +5,9 @@
 #include <assert.h>
 #include <common/logging/logging.h>
 #include <external/gfx/gfx.h>
+#if defined(XUO_SDL_GPU)
+#include "GPU/RenderGPUDevice.h"
+#endif
 #include "../Globals.h" // g_ShaderDrawMode / SDM_NO_COLOR, g_ShaderColorTableInUse
 
 CRenderShader g_DeathShader;
@@ -122,23 +125,38 @@ bool CRenderShader::Init(const char *vertexShaderData, const char *fragmentShade
     Error(Renderer, "failed to create shader, unknown type %d", type);
     return false;
 #else
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend() &&
+        (type == RenderShaderType_Death || type == RenderShaderType_Colorize))
+    {
+        // Built-in death/colorizer modes are executed directly by the precompiled
+        // SDL_GPU Metal uber-shader via SetDrawModeCmd; skip legacy GLSL compile.
+        m_ShaderPipeline = ShaderPipeline{};
+        return true;
+    }
+#endif
     if (!Render_CreateShaderPipeline(vertexShaderData, fragmentShaderData, &m_ShaderPipeline))
     {
         Error(Renderer, "failed to create shader");
         return false;
     }
 
-    if (type == 0 /* death */)
+    if (type == RenderShaderType_Death)
     {
         m_TexturePointer = Render_GetUniformId(&m_ShaderPipeline, "usedTexture");
         return true;
     }
 
-    if (type == 1 /* colorize */)
+    if (type == RenderShaderType_Colorize)
     {
         m_TexturePointer = Render_GetUniformId(&m_ShaderPipeline, "usedTexture");
         m_ColorTablePointer = Render_GetUniformId(&m_ShaderPipeline, "colors");
         m_DrawModePointer = Render_GetUniformId(&m_ShaderPipeline, "drawMode");
+        return true;
+    }
+
+    if (type == RenderShaderType_Custom)
+    {
         return true;
     }
     Error(Renderer, "failed to create shader, unknown type %d", type);
@@ -167,10 +185,13 @@ CRenderShader::~CRenderShader()
         glDeleteObjectARB(m_FragmentShader);
         m_FragmentShader = 0;
     }
+    m_TexturePointer = 0;
 #else
     Render_DestroyShaderPipeline(&m_ShaderPipeline);
+    m_TexturePointer = RENDER_SHADERUNIFORMID_INVALID;
+    m_ColorTablePointer = RENDER_SHADERUNIFORMID_INVALID;
+    m_DrawModePointer = RENDER_SHADERUNIFORMID_INVALID;
 #endif
-    m_TexturePointer = 0;
 }
 
 void CRenderShader::Enable() const
@@ -185,14 +206,25 @@ void CRenderShader::Enable() const
         result = true;
     }
 #else
-    if (m_ShaderPipeline.program != RENDER_SHADERPROGRAM_INVALID)
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend() &&
+        (m_Type == RenderShaderType_Death || m_Type == RenderShaderType_Colorize))
     {
-        //RenderAdd_SetShaderPipeline(g_renderCmdList, &m_ShaderPipeline);
+        result = true;
+    }
+    else
+#endif
+    if (m_ShaderPipeline.program != RENDER_SHADERPROGRAM_INVALID && m_ShaderPipeline.program != 0)
+    {
+        if (m_Type == RenderShaderType_Custom)
+        {
+            RenderAdd_SetShaderPipeline(g_renderCmdList, &m_ShaderPipeline);
+        }
         result = true;
     }
 #endif
 
-    if (result && m_Type == 1)
+    if (result && m_Type == RenderShaderType_Colorize)
     {
 #if defined(USE_GL1)
         //assert(m_ColorTablePointer);
@@ -212,8 +244,14 @@ void CRenderShader::Disable()
     g_ShaderColorTableInUse = 0;
     g_ShaderDrawMode = 0;
 #else
-    //RenderAdd_DisableShaderPipeline(g_renderCmdList);
-    RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{SDM_NO_COLOR});
+    if (m_Type == RenderShaderType_Custom)
+    {
+        RenderAdd_DisableShaderPipeline(g_renderCmdList);
+    }
+    else
+    {
+        RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{SDM_NO_COLOR});
+    }
 #endif
 }
 
@@ -224,8 +262,14 @@ void CRenderShader::Pause()
     g_ShaderColorTableInUse = 0;
     g_ShaderDrawMode = 0;
 #else
-    //RenderAdd_DisableShaderPipeline(g_renderCmdList);
-    RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{SDM_NO_COLOR});
+    if (m_Type == RenderShaderType_Custom)
+    {
+        RenderAdd_DisableShaderPipeline(g_renderCmdList);
+    }
+    else
+    {
+        RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{SDM_NO_COLOR});
+    }
 #endif
 }
 
@@ -234,9 +278,11 @@ void CRenderShader::Resume()
 #if defined(USE_GL1)
     glUseProgramObjectARB(m_Shader);
 #else
-    // if (m_ShaderPipeline.program != RENDER_SHADERPROGRAM_INVALID)
+    if (m_Type == RenderShaderType_Custom &&
+        m_ShaderPipeline.program != RENDER_SHADERPROGRAM_INVALID &&
+        m_ShaderPipeline.program != 0)
     {
-        //RenderAdd_SetShaderPipeline(g_renderCmdList, &m_ShaderPipeline);
+        RenderAdd_SetShaderPipeline(g_renderCmdList, &m_ShaderPipeline);
     }
 #endif
 }

@@ -468,28 +468,41 @@ static int PaperdollBodyCenterX(uint16_t graphic)
 {
     constexpr int bodyArtX = 8;
     const auto *sprite = g_Game.ExecuteGump(graphic);
-    if (sprite == nullptr || sprite->m_HitMap.empty())
+    if (sprite == nullptr || sprite->Width <= 0 || sprite->Height <= 0 || sprite->m_HitMap.empty())
+    {
+        return 99;
+    }
+
+    // ADR-003 §3.3 / MOD-031 bounds audit guard: CSprite::Width/Height are locked to
+    // logical 1x UO pixels and m_HitMap must cover Width * Height before direct indexing.
+    const int width = int(sprite->Width);
+    const int height = int(sprite->Height);
+    const size_t hitMapSize = sprite->m_HitMap.size();
+    const size_t requiredHitMapSize = size_t(width) * size_t(height);
+    if (hitMapSize < requiredHitMapSize)
     {
         return 99;
     }
 
     // Gump textures have transparent canvas on the right. Find the body itself.
-    int left = sprite->Width;
+    int left = width;
     int right = -1;
-    for (int y = 0; y < sprite->Height; ++y)
+    for (int y = 0; y < height; ++y)
     {
-        const int row = y * sprite->Width;
-        for (int x = 0; x < left; ++x)
+        const size_t row = size_t(y) * size_t(width);
+        for (int x = 0; x < left && x < width; ++x)
         {
-            if (sprite->m_HitMap[row + x])
+            const size_t idx = row + size_t(x);
+            if (idx < hitMapSize && sprite->m_HitMap[idx])
             {
                 left = x;
                 break;
             }
         }
-        for (int x = sprite->Width - 1; x > right; --x)
+        for (int x = width - 1; x >= 0 && x > right; --x)
         {
-            if (sprite->m_HitMap[row + x])
+            const size_t idx = row + size_t(x);
+            if (idx < hitMapSize && sprite->m_HitMap[idx])
             {
                 right = x;
                 break;

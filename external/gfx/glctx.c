@@ -22,12 +22,12 @@ static bool s_probed = false;
 static bool s_probe_attempted = false;
 
 static const glctx_shader_dialect s_dialect_none = {
-    "330", "layout (location = %d", "in ", "out ", ""
+    "330 core", "layout (location = %d", "in ", "out ", ""
 };
 
-// GL3: the shader dialect the desktop build always used
+// GL3: desktop OpenGL 3.2+/4.1 core shader dialect (aligned with gfx.h GL_SHADER_VERSION)
 static const glctx_shader_dialect s_dialect_gl3 = {
-    "330", // overridden to "150" on Apple by glctx_shader_dialect_get()
+    "330 core",
     "layout (location = %d",
     "in ",
     "out ",
@@ -209,7 +209,9 @@ const glctx_shader_dialect *glctx_shader_dialect_get()
         default:
             break;
     }
-#if defined(USE_GLES2)
+#if defined(USE_GL3) && !defined(XUO_GL_RUNTIME)
+    return &s_dialect_gl3;
+#elif defined(USE_GLES2)
     // Every ES build - WebGL, the dedicated desktop one and the automatic
     // binary before it has probed - speaks GLSL ES. The GLES2/WebGL build
     // asks the context for 1.00, the ES3 builds for 3.00.
@@ -226,8 +228,10 @@ const glctx_shader_dialect *glctx_shader_dialect_get()
 const char *glctx_shader_version_string()
 {
     static char s_version[64];
-    if (s_version[0] == '\0')
+    static enum glctx_flavor s_cached_flavor = GLCTX_FLAVOR_NONE;
+    if (s_version[0] == '\0' || s_cached_flavor != s_flavor)
     {
+        s_cached_flavor = s_flavor;
         snprintf(s_version, sizeof(s_version), "#version %s", glctx_shader_dialect_get()->version);
     }
     return s_version;

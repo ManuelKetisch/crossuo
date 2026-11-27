@@ -487,8 +487,13 @@ void AssetGrid_DrawFlagNames(uint64_t flags)
     }
 }
 
-ImTextureRef AssetGrid_AcquireThumb(AssetTextureKind kind, uint16_t id, int size)
+ImTextureRef AssetGrid_AcquireThumbHued(
+    AssetTextureKind kind, uint16_t id, uint16_t hue, bool partialHue, int size)
 {
+    if (size <= 0 || size > 2048)
+    {
+        return ImTextureRef();
+    }
     typedef bool (*DecodeFn)(uint16_t, std::vector<uint16_t> &, int &, int &);
     const DecodeFn decode = (kind == AssetTextureKind::Static) ? AssetGrid_DecodeStatic :
                             (kind == AssetTextureKind::Land)   ? AssetGrid_DecodeLand :
@@ -528,7 +533,8 @@ ImTextureRef AssetGrid_AcquireThumb(AssetTextureKind kind, uint16_t id, int size
     {
         return ImTextureRef();
     }
-    const AssetTextureKey key{ kind, id, 0, (uint16_t)size, (uint16_t)size };
+    const bool keyPartialHue = (hue != 0u) ? partialHue : true;
+    const AssetTextureKey key{ kind, id, hue, (uint16_t)size, (uint16_t)size, 0, keyPartialHue };
     return AssetTextureCache_AcquireLazy(
         key,
         [pixels = std::move(pixels), havePixels, w, h, decode, kind, id, size](
@@ -550,6 +556,11 @@ ImTextureRef AssetGrid_AcquireThumb(AssetTextureKind kind, uint16_t id, int size
             AcquireScale(fresh.data(), dw, dh, out, size);
             return true;
         });
+}
+
+ImTextureRef AssetGrid_AcquireThumb(AssetTextureKind kind, uint16_t id, int size)
+{
+    return AssetGrid_AcquireThumbHued(kind, id, 0, false, size);
 }
 
 void AssetGrid_DrawBrowser(

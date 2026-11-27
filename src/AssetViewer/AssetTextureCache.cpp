@@ -9,7 +9,7 @@
 #include <vector>
 
 
-#include <xuocore/uodata_color.h> // uo_hue_partial_color16
+#include <xuocore/uodata_color.h> // uo_hue_apply_rgba32
 
 // The retire/teardown lifecycle mirrors src/Assistant/managers/assmap.cpp:
 // retired textures stay registered (RefCount == 1) until the backend reports
@@ -102,10 +102,9 @@ void EvictOverCap()
 
 } // namespace
 
-uint32_t
-AssetViewer_Convert16ToRgba32(const uint16_t *src, uint32_t *dst, uint32_t count, uint16_t hue)
+uint32_t AssetViewer_Convert16ToRgba32(
+    const uint16_t *src, uint32_t *dst, uint32_t count, uint16_t hue, bool partialHue)
 {
-    const bool hued = hue != 0;
     for (uint32_t i = 0; i < count; i++)
     {
         const uint16_t c = src[i];
@@ -114,9 +113,7 @@ AssetViewer_Convert16ToRgba32(const uint16_t *src, uint32_t *dst, uint32_t count
             dst[i] = 0; // fully transparent (the UO color-key)
             continue;
         }
-        uint16_t cc = c;
-        const uint32_t rgb = hued ? uo_hue_partial_color16(cc, hue) : uo_color16_to_32(cc);
-        dst[i] = rgb | 0xFF000000u;
+        dst[i] = uo_hue_apply_rgba32(c, hue, partialHue);
     }
     return count;
 }
@@ -214,7 +211,11 @@ AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDeco
     // NOT downgrade the status afterwards (the backend asserts if a texture is
     // never created - see assmap.cpp)
     AssetViewer_Convert16ToRgba32(
-        pixels16.data(), (uint32_t *)tex->GetPixels(), (uint32_t)((size_t)w * h), key.Hue);
+        pixels16.data(),
+        (uint32_t *)tex->GetPixels(),
+        (uint32_t)((size_t)w * h),
+        key.Hue,
+        key.PartialHue);
     ImGui::RegisterUserTexture(tex);
 
     CacheEntry entry;
@@ -223,7 +224,6 @@ AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDeco
     entry.Bytes = (uint32_t)w * h * 4;
     s_Bytes += entry.Bytes;
     s_Entries.emplace(key, entry);
-    return tex->GetTexRef();
     return tex->GetTexRef();
 }
 

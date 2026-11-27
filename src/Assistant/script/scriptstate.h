@@ -33,10 +33,23 @@ void ScriptTimer_Clear();
 
 // --- buffs -----------------------------------------------------------------
 
+struct ScriptBuffEntry
+{
+    uint16_t Graphic = 0;
+    uint32_t DurationSeconds = 0;
+    uint32_t StartTicks = 0;
+    uint32_t ExpireTicks = 0; // 0 when DurationSeconds == 0 (indefinite)
+    astr_t Name;
+};
+
 void ScriptBuffs_Add(uint16_t graphic, uint32_t timer, const astr_t &name);
+void ScriptBuffs_AddAt(uint16_t graphic, uint32_t timerSeconds, const astr_t &name, uint32_t nowTicks);
 void ScriptBuffs_Remove(uint16_t graphic);
 const astr_t &ScriptBuffs_GetName(uint16_t graphic);
 astr_t ScriptBuffs_List();
+vector<ScriptBuffEntry> ScriptBuffs_Snapshot();
+uint32_t ScriptBuffs_RemainingMs(const ScriptBuffEntry &entry, uint32_t nowTicks);
+astr_t ScriptBuffs_FormatRemaining(uint32_t remainingMs);
 void ScriptBuffs_Clear();
 // Case-insensitive name match (trims + lowercases the script
 bool ScriptBuffs_Exists(const astr_t &name);

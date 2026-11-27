@@ -112,6 +112,12 @@ void AssetGrid_ExportFilteredPngs(
 // cache). Returns a null reference while the art is missing or not decoded.
 ImTextureRef AssetGrid_AcquireThumb(AssetTextureKind kind, uint16_t id, int size);
 
+// Hued variant of AssetGrid_AcquireThumb. Client callers compute partialHue
+// (e.g. IsPartialHue(g_Game.GetStaticFlags(id))) and pass it in so AssetGrid
+// and AssetTextureCache stay free of src/ globals and standalone xuoviewer links.
+ImTextureRef AssetGrid_AcquireThumbHued(
+    AssetTextureKind kind, uint16_t id, uint16_t hue, bool partialHue, int size);
+
 // Appends the tiledata flag names of `flags` (one per line) to the current
 // ImGui text output; nothing is drawn when no bit is set.
 void AssetGrid_DrawFlagNames(uint64_t flags);

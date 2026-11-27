@@ -5,9 +5,13 @@
 #include "GameEffectMoving.h"
 #include "GameWorld.h"
 #include "../ScreenStages/GameScreen.h"
+#include "../Renderer/HD2DPassHost.h"
+#include "../Renderer/HD2DLighting.h"
+#include <external/gfx/hd2d_particles.h>
 #include "../Managers/EffectManager.h"
 #include "../Managers/MapManager.h"
 #include "../GameObjects/GamePlayer.h"
+#include "../Misc.h"
 #include "Globals.h"
 
 CGameEffectMoving::CGameEffectMoving()
@@ -144,6 +148,49 @@ void CGameEffectMoving::Update(CGameObject *parent)
 
     if (newX == DestX && newY == DestY && m_Z == DestZ)
     {
+        if (HD2DPassHost_IsActive())
+        {
+            const uint16_t impactGfx = GetCurrentGraphic();
+            HD2DLighting_TriggerImpactFlash(
+                int16_t(DestX), int16_t(DestY), int8_t(DestZ), impactGfx, Color, g_Ticks);
+
+            const HD2DLightClassification cls =
+                HD2DLighting_ClassifySpellEffect(impactGfx, Color, uint8_t(EF_STAY_AT_POS));
+            if (cls.isEmissive)
+            {
+                const int impactScreenX = drawDestX;
+                const int impactScreenY = drawDestY - int(DestZ) * 4;
+                hd2d_particle_pool_t *pool = hd2d_particles_global_pool();
+                const float hdrR = cls.r * 1.45f;
+                const float hdrG = cls.g * 1.45f;
+                const float hdrB = cls.b * 1.45f;
+                for (int i = 0; i < 12; ++i)
+                {
+                    const float angle = (float(i) * 30.0f + float(RandomInt(22) - 11)) * 0.017453292f;
+                    const float speed = float(36 + RandomInt(74));
+                    const float ringR = 4.0f + float(RandomInt(6));
+                    hd2d_particle_t sp = {};
+                    sp.x = float(impactScreenX) + cosf(angle) * ringR;
+                    sp.y = float(impactScreenY) + sinf(angle) * ringR;
+                    sp.vx = cosf(angle) * speed;
+                    sp.vy = sinf(angle) * speed - 18.0f;
+                    sp.ay = 52.0f;
+                    sp.size_x = 1.9f;
+                    sp.size_y = 5.2f;
+                    sp.r = hdrR;
+                    sp.g = hdrG;
+                    sp.b = hdrB;
+                    sp.a = 0.72f;
+                    sp.age = 0.0f;
+                    sp.lifetime = 0.26f + float(RandomInt(22)) * 0.01f;
+                    sp.drag = 3.4f;
+                    sp.kind = uint8_t(HD2D_PARTICLE_SPELL_SPARK);
+                    sp.flags = HD2D_PARTICLE_FLAG_ORIENT_VEL;
+                    hd2d_particles_pool_spawn(pool, &sp);
+                }
+            }
+        }
+
         if (Explode)
         {
             EFFECT_TYPE type = EF_STAY_AT_POS;

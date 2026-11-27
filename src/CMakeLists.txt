@@ -22,6 +22,11 @@ set(gameobjects_src
 )
 
 set(renderer_src
+  Renderer/HD2DLighting.cpp
+  Renderer/HD2DPassHost.cpp
+  Renderer/HD2DShadows.cpp
+  Renderer/HD2DTelegraphs.cpp
+  Renderer/HD2DWater.cpp
   Renderer/RenderAdd.cpp
   Renderer/RenderBatch.cpp
   Renderer/RenderCircleOfTransparency.cpp
@@ -188,6 +193,7 @@ set(managers_src
 
 set(network_src
   Network/Connection.cpp
+  Network/ModernProtocol.cpp
   Network/PacketMessage.cpp
   Network/Packets.cpp
   Network/UOHuffman.cpp
@@ -208,6 +214,7 @@ set(screenstages_src
 )
 
 set(textengine_src
+  TextEngine/CombatTextManager.cpp
   TextEngine/EntryText.cpp
   TextEngine/GameConsole.cpp
   TextEngine/Journal.cpp
@@ -272,6 +279,7 @@ set(crossuo_src
   Weather.cpp
   WeatherEffect.cpp
   Splash.cpp
+  ArtPackManifest.cpp
   ArtReplacer.cpp
   Utility/PerfMarker.cpp
   Sockets.cpp
@@ -288,6 +296,18 @@ include_directories(${XUO_DIR})
 if (XUO_ASSISTANT_ENABLED)
   add_subdirectory(Assistant)
   add_subdirectory(AssetViewer)
+endif()
+
+# Native SDL_GPU (Metal/Vulkan) core backend (MOD-029 / ADR-001b / MOD-039 Tier B).
+# Scoped exclusively to the crossuo target so standalone xuoviewer stays on external/gfx GL.
+set(XUO_SDL_GPU_ENABLED Off)
+if (NOT XUO_EMSC AND (USE_GL3 OR USE_GLES2))
+  add_subdirectory(Renderer/GPU)
+  set(XUO_SDL_GPU_ENABLED On)
+  if (XUO_ASSISTANT_ENABLED)
+    target_compile_definitions(xuogpu PRIVATE XUO_ASSISTANT=1)
+    target_include_directories(xuogpu PRIVATE ${XUOASSIST_INCLUDE})
+  endif()
 endif()
 
 set(XUO_SRCS ${crossuo_src} ${gameobjects_src} ${renderer_src} ${gui_src} ${gumps_src} ${managers_src} ${network_src} ${screenstages_src} ${textengine_src} ${utility_src} ${walker_src} ${crypt_src})
@@ -345,6 +365,11 @@ endif()
 add_dependencies(crossuo ${EXTERNAL_PROJECT} ${EXTERNALGFX_PROJECT} ${XUOCORE_PROJECT} ${COMMON_PROJECT} ${3RDPARTY_STATIC})
 target_link_libraries(crossuo PUBLIC ${EXTERNAL_PROJECT} ${EXTERNALGFX_PROJECT} ${XUOCORE_PROJECT} ${COMMON_PROJECT} ${SDL3_LIBRARIES} ${GL_LIBRARIES} ${GLM_LIBRARIES} ${THREAD} ${CURL_LIBRARIES})
 target_include_directories(crossuo PUBLIC ${COMMON_INCLUDE} ${EXTERNALGFX_INCLUDE} ${GLM_INCLUDE_DIR} ${XUOI_INCLUDE})
+if(XUO_SDL_GPU_ENABLED)
+  add_dependencies(crossuo xuogpu)
+  target_link_libraries(crossuo PUBLIC xuogpu)
+  target_compile_definitions(crossuo PRIVATE XUO_SDL_GPU=1)
+endif()
 
 # the launcher app is compiled into the client only; keeping the define on the
 # target scope avoids flagged rebuilds of the whole dependency tree

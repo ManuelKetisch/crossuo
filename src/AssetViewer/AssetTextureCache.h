@@ -35,12 +35,15 @@ struct AssetTextureKey
 {
     AssetTextureKind Kind;
     uint16_t Id;
-    uint16_t Hue;   // partial hue id (0 = none)
+    uint16_t Hue;   // 1-based hue id (0 = none)
     uint16_t Width; // disambiguates multi-scale renders of the same id
     uint16_t Height;
     // kind-specific discriminator; animations pack
     // (group<<16)|(dir<<8)|frameIndex, everything else leaves it 0
     uint32_t Aux = 0;
+    // disambiguates full-hue vs. partial-hue recoloring for the same (kind, id, hue);
+    // defaults to true to preserve existing AssetViewer partial-hue/animation contracts
+    bool PartialHue = true;
 
     bool operator<(const AssetTextureKey &o) const
     {
@@ -56,6 +59,12 @@ struct AssetTextureKey
         {
             return Hue < o.Hue;
         }
+        const bool lhsPartial = (Hue != 0u) ? PartialHue : true;
+        const bool rhsPartial = (o.Hue != 0u) ? o.PartialHue : true;
+        if (lhsPartial != rhsPartial)
+        {
+            return lhsPartial < rhsPartial;
+        }
         if (Width != o.Width)
         {
             return Width < o.Width;
@@ -68,11 +77,11 @@ struct AssetTextureKey
     }
 };
 
-// Converts a 16-bit UO pixel buffer to RGBA32, applying the partial hue
-// `hue` through g_ColorManager (0 = straight conversion). Pixels equal to 0
+// Converts a 16-bit UO pixel buffer to RGBA32, applying full or partial hue
+// `hue` via uo_hue_apply_rgba32 (0 = straight conversion). Pixels equal to 0
 // stay fully transparent. Returns the number of converted pixels.
-uint32_t
-AssetViewer_Convert16ToRgba32(const uint16_t *src, uint32_t *dst, uint32_t count, uint16_t hue);
+uint32_t AssetViewer_Convert16ToRgba32(
+    const uint16_t *src, uint32_t *dst, uint32_t count, uint16_t hue, bool partialHue = true);
 
 // Returns an ImGui texture reference for (key) filled with the given 16-bit
 // pixels (size w*h, converted internally). Returns a null reference when the

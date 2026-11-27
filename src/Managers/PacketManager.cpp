@@ -11,6 +11,8 @@
 #include "CustomHousesManager.h"
 #include "ClilocManager.h"
 #include "Network/PacketMessage.h"
+#include "Network/ModernProtocol.h"
+#include "Network/Packets.h"
 #include "ObjectPropertiesManager.h"
 #include "ColorManager.h"
 #include "FontsManager.h"
@@ -33,11 +35,11 @@
 #include <cstring>
 #include <vector>
 #include <xuocore/uodata_color.h>
+#include "../Misc.h" // PACKET_VARIABLE_SIZE, pack16
 #if defined(XUO_ASSISTANT)
 #include <config/assistantconfig.h> // xuoassist::g_AssistantConfig (speech filters, font color)
 #include <core/assistantevents.h>   // xuoassist::g_AssistantEvents (journal, JMT_* flags)
 #include <core/global.h>    // xuoassist mirrored state (light, weather, season, status requests)
-#include "../Misc.h"        // pack16 (the morph/corpse-graphic in-place 0x78 patches)
 #include <core/assist.h>    // xuoassist::g_Assistant (status requests)
 #include <core/gameplayfilters.h>
 #include <core/packettrace.h>
@@ -53,6 +55,10 @@
 #include <managers/promptmanager.h>      // xuoassist::g_PromptManager (macro wait)
 #include "../Assistant/managers/gumpmanager.h"        // xuoassist::g_GumpManager
 #include <managers/contextmenumanager.h> // xuoassist::g_ContextMenuManager
+#include "../Assistant/hud/ItemTooltipHud.h" // ItemTooltipHud_ClearStructuredOverride
+#include "../Assistant/core/modernconfig.h"
+#include "../Assistant/ModernHudHost.h"
+#include <external/gfx/imgui/imgui.h>
 #endif
 #include <external/zlib_amalg.h>
 #include <common/str.h>
@@ -77,6 +83,7 @@
 #include "../UseItemsList.h"
 #include "../Container.h"
 #include "../CharacterList.h"
+#include "../TextEngine/CombatTextManager.h"
 #include "../TextEngine/GameConsole.h"
 #include "../GameObjects/GameItem.h"
 #include "../GameObjects/GameWorld.h"
@@ -704,11 +711,177 @@ void CPacketManager::AddMegaClilocRequest(int serial)
     m_MegaClilocRequests.push_back(serial);
 }
 
+namespace {
+
+static inline bool IsModernFctOverlayActive()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.ModernFct && ModernHud_IsActive() &&
+           ImGui::GetCurrentContext() != nullptr;
+#else
+    return false;
+#endif
+}
+
+static inline bool IsMicroShakeEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.MicroShake;
+#else
+    return false;
+#endif
+}
+
+static inline bool ComputeCharacterCombatAnchor(
+    CGameCharacter *character,
+    float &outX,
+    float &outY)
+{
+    if (character == nullptr)
+    {
+        return false;
+    }
+    const AnimationState anim = { character->GetGraphicForAnimation(), 0, 0 };
+    const auto dims = g_AnimationManager.GetAnimationDimensions(
+        character->AnimIndex, anim, character->IsMounted(), character->IsCorpse());
+#if defined(XUO_ASSISTANT)
+    const bool smoothCam = xuoassist::g_ModernConfig.SmoothCamera;
+#else
+    const bool smoothCam = false;
+#endif
+    if (smoothCam)
+    {
+        outX = static_cast<float>(character->DrawX) + character->FloatOffsetX;
+        outY = static_cast<float>(character->DrawY) + character->FloatOffsetY -
+               (character->FloatOffsetZ + static_cast<float>(dims.Height + dims.CenterY));
+    }
+    else
+    {
+        outX = static_cast<float>(character->DrawX + character->OffsetX);
+        outY = static_cast<float>(
+            character->DrawY + character->OffsetY -
+            (character->OffsetZ + dims.Height + dims.CenterY));
+    }
+    return true;
+}
+
+static void HandleModernProtocolCombatEvent(
+    uint8_t op,
+    const uint8_t *payload,
+    size_t payloadLen)
+{
+    if (op != ModernProtocol::Op_CombatEvent || g_World == nullptr)
+    {
+        return;
+    }
+
+    StructuredCombatEvent evt;
+    if (!CCombatTextManager::DecodeCombatEventPayload(payload, payloadLen, evt))
+    {
+        return;
+    }
+
+    const bool modernFctActive = IsModernFctOverlayActive();
+    const bool microShakeEnabled = IsMicroShakeEnabled();
+    if (!modernFctActive && !microShakeEnabled)
+    {
+        return;
+    }
+
+    CGameCharacter *character = g_World->FindWorldCharacter(evt.TargetSerial);
+    float anchorX = 0.0f;
+    float anchorY = 0.0f;
+    const bool hasAnchor = ComputeCharacterCombatAnchor(character, anchorX, anchorY);
+
+    g_CombatTextManager.AddStructuredCombatEvent(
+        evt,
+        g_PlayerSerial,
+        g_Ticks,
+        modernFctActive,
+        microShakeEnabled,
+        anchorX,
+        anchorY,
+        hasAnchor);
+}
+
+static void EnsureCombatEventProtocolHandlersInstalled()
+{
+    static bool s_Installed = false;
+    if (s_Installed)
+    {
+        return;
+    }
+    s_Installed = true;
+
+    ModernProtocol::RegisterWelcomeHandler([](const ModernProtocol::WelcomeInfo &info) {
+        g_CombatTextManager.SetUseStructuredCombatEvents(
+            (info.EnabledCapFlags & ModernProtocol::Cap_CombatEvent) != 0ULL);
+
+        if ((info.EnabledCapFlags & ModernProtocol::Cap_DynamicViewRange) != 0ULL)
+        {
+            g_ConfigManager.ApplyNegotiatedVisualViewRange(
+                static_cast<int>(info.MaxViewRange), g_Config.VisualViewRange);
+            const uint8_t targetRange =
+                static_cast<uint8_t>(g_ConfigManager.GetEffectiveVisualViewRange());
+            if (g_Config.ProtocolClientVersion >= CV_305D)
+            {
+                CPacketClientViewRange(targetRange).Send();
+            }
+            Info(
+                Network,
+                "ModernProtocol: dynamic visual view range negotiated (serverMax=%u, active=%u)",
+                static_cast<unsigned>(info.MaxViewRange),
+                static_cast<unsigned>(targetRange));
+        }
+        else
+        {
+            g_ConfigManager.ResetVisualViewRange();
+        }
+    });
+
+    ModernProtocol::RegisterCapsChangedHandler([](const ModernProtocol::CapsChangeInfo &info) {
+        g_CombatTextManager.SetUseStructuredCombatEvents(
+            (info.EnabledCapFlags & ModernProtocol::Cap_CombatEvent) != 0ULL);
+
+        if ((info.EnabledCapFlags & ModernProtocol::Cap_DynamicViewRange) == 0ULL)
+        {
+            g_ConfigManager.ResetVisualViewRange();
+            if (ModernProtocol::IsNegotiated() && g_Config.ProtocolClientVersion >= CV_305D)
+            {
+                CPacketClientViewRange(
+                    static_cast<uint8_t>(g_ConfigManager.GetEffectiveVisualViewRange()))
+                    .Send();
+            }
+            g_Game.RemoveRangedObjects();
+        }
+        else if (g_ConfigManager.VisualViewRange > static_cast<int>(info.MaxViewRange))
+        {
+            g_ConfigManager.ApplyNegotiatedVisualViewRange(
+                static_cast<int>(info.MaxViewRange), g_ConfigManager.VisualViewRange);
+            if (ModernProtocol::IsNegotiated() && g_Config.ProtocolClientVersion >= CV_305D)
+            {
+                CPacketClientViewRange(
+                    static_cast<uint8_t>(g_ConfigManager.GetEffectiveVisualViewRange()))
+                    .Send();
+            }
+            g_Game.RemoveRangedObjects();
+        }
+    });
+
+    ModernProtocol::RegisterHandler(
+        ModernProtocol::Op_CombatEvent, HandleModernProtocolCombatEvent);
+}
+
+} // namespace
+
 void CPacketManager::OnReadFailed()
 {
     Info(Network, "OnReadFailed. disconnecting.");
     g_AbyssPacket03First = true;
     g_ConnectionManager.Disconnect();
+    g_ConfigManager.ResetVisualViewRange();
+    g_ObjectPropertiesManager.ClearAll();
+    g_CombatTextManager.Clear();
     // servers that close after a login denial (0x82 then FIN) land here: the
     // connection screen is the active screen and already carries the denial
     // (failed + error code from the packet handler). A bare close without a
@@ -932,6 +1105,10 @@ PACKET_HANDLER(ResendCharacterList)
 
     if (!showingDeleteError)
     {
+        ModernProtocol::Reset();
+        g_ConfigManager.ResetVisualViewRange();
+        g_ObjectPropertiesManager.ClearAll();
+        g_CombatTextManager.Clear();
         g_Game.InitScreen(GS_CHARACTER);
     }
 
@@ -1026,6 +1203,30 @@ PACKET_HANDLER(LoginComplete)
     g_PacketLoginComplete = true;
     g_PacketManager.LoginDelayUntil = 0;
     g_Game.LoginComplete(false);
+    g_ObjectPropertiesManager.PrefetchEquippedPaperdoll(g_Player);
+
+    EnsureCombatEventProtocolHandlersInstalled();
+    ModernProtocol_InstallClientSendCallback();
+    int desiredViewRange = g_Config.VisualViewRange;
+    if (desiredViewRange < MIN_VIEW_RANGE)
+    {
+        desiredViewRange = MIN_VIEW_RANGE;
+    }
+    else if (desiredViewRange > MAX_VISUAL_VIEW_RANGE)
+    {
+        desiredViewRange = MAX_VISUAL_VIEW_RANGE;
+    }
+    if (ModernProtocol::SendHello(
+            ModernProtocol::Cap_ClientDynamicMask, static_cast<uint8_t>(desiredViewRange)))
+    {
+        Info(
+            Network,
+            "ModernProtocol: sent 0x01 Hello (ver=%u, caps=0x%08x%08x, viewRange=%u)",
+            static_cast<unsigned>(ModernProtocol::ProtocolVersion),
+            static_cast<unsigned>(ModernProtocol::Cap_ClientDynamicMask >> 32),
+            static_cast<unsigned>(ModernProtocol::Cap_ClientDynamicMask),
+            static_cast<unsigned>(desiredViewRange));
+    }
 }
 
 PACKET_HANDLER(UpdateName)
@@ -1134,6 +1335,10 @@ PACKET_HANDLER(EnterWorld)
         loadConfig = true;
     }
 
+    ModernProtocol::Reset();
+    g_ConfigManager.ResetVisualViewRange();
+    g_ObjectPropertiesManager.ClearAll();
+    g_CombatTextManager.Clear();
     g_Game.ClearWorld();
 
     g_World = new CGameWorld(serial);
@@ -2045,6 +2250,7 @@ PACKET_HANDLER(UpdateObject)
 
         g_GumpManager.UpdateContent(serial, 0, GT_PAPERDOLL);
         g_Player->UpdateAbilities();
+        g_ObjectPropertiesManager.PrefetchEquippedPaperdoll(g_Player);
     }
 }
 
@@ -2129,6 +2335,12 @@ PACKET_HANDLER(EquipItem)
     if (containerSerial == g_PlayerSerial && (layer == OL_1_HAND || layer == OL_2_HAND))
     {
         g_Player->UpdateAbilities();
+    }
+
+    if (containerSerial == g_PlayerSerial &&
+        CObjectPropertiesManager::IsPrefetchableEquipmentLayer(layer))
+    {
+        g_ObjectPropertiesManager.PrefetchEquippedSerial(serial);
     }
 }
 
@@ -2417,8 +2629,11 @@ void CPacketManager::DeleteObject(uint32_t serial)
         return;
     }
 
+    g_ObjectPropertiesManager.Remove(serial);
+
 #if defined(XUO_ASSISTANT)
     xuoassist::InventoryAgent_ForgetProperties(serial);
+    xuoassist::hud::ItemTooltipHud_ClearStructuredOverride(serial);
 #endif
     CGameObject *obj = g_World->FindWorldObject(serial);
     if (obj != nullptr)
@@ -4141,36 +4356,58 @@ PACKET_HANDLER(ExtendedCommand)
 #endif
             if (character != nullptr)
             {
-                CTextData *text = new CTextData();
-                text->Unicode = false;
-                text->Font = 3;
-                text->Serial = serial;
-                text->Color = (serial == g_PlayerSerial ? 0x0034 : 0x0021);
-                text->Type = TT_OBJECT;
-                text->Text = str_from(damage);
-                text->GenerateTexture(0);
-                text->SetX(text->m_TextSprite.Width / 2);
-                int height = text->m_TextSprite.Height;
-
-                CTextData *head = (CTextData *)character->m_DamageTextControl.Last();
-
-                if (head != nullptr)
+                const bool modernFctActive = IsModernFctOverlayActive();
+                const bool microShakeEnabled = IsMicroShakeEnabled();
+                if (damage > 0 && (modernFctActive || microShakeEnabled))
                 {
-                    height += head->GetY();
-
-                    if (height > 0)
-                    {
-                        if (height > 100)
-                        {
-                            height = 0;
-                        }
-
-                        text->SetY(height);
-                    }
+                    float anchorX = 0.0f;
+                    float anchorY = 0.0f;
+                    const bool hasAnchor = ComputeCharacterCombatAnchor(character, anchorX, anchorY);
+                    g_CombatTextManager.AddLegacyDamage(
+                        serial,
+                        damage,
+                        serial == g_PlayerSerial,
+                        g_Ticks,
+                        modernFctActive,
+                        microShakeEnabled,
+                        anchorX,
+                        anchorY,
+                        hasAnchor);
                 }
 
-                character->m_DamageTextControl.Add(text);
-                text->Timer = g_Ticks + DAMAGE_TEXT_NORMAL_DELAY;
+                if (!modernFctActive)
+                {
+                    CTextData *text = new CTextData();
+                    text->Unicode = false;
+                    text->Font = 3;
+                    text->Serial = serial;
+                    text->Color = (serial == g_PlayerSerial ? 0x0034 : 0x0021);
+                    text->Type = TT_OBJECT;
+                    text->Text = str_from(damage);
+                    text->GenerateTexture(0);
+                    text->SetX(text->m_TextSprite.Width / 2);
+                    int height = text->m_TextSprite.Height;
+
+                    CTextData *head = (CTextData *)character->m_DamageTextControl.Last();
+
+                    if (head != nullptr)
+                    {
+                        height += head->GetY();
+
+                        if (height > 0)
+                        {
+                            if (height > 100)
+                            {
+                                height = 0;
+                            }
+
+                            text->SetY(height);
+                        }
+                    }
+
+                    character->m_DamageTextControl.Add(text);
+                    text->Timer = g_Ticks + DAMAGE_TEXT_NORMAL_DELAY;
+                }
             }
 
             break;
@@ -5103,8 +5340,16 @@ PACKET_HANDLER(DeathScreen)
 // The apply-core of the play-sound handler (0x54), verbatim: the sound-echo
 // journal line and the sound filter ran for every play (the filter has no
 // injected-pass exemption), so the assistant's own sound calls run them too.
+// Preserve exact 4-arg ABI (_ZN14CPacketManager15PlaySoundEffectEtttt) for
+// xuoassist-script-test harness stubs; forward zCoord = 0 to the 5-arg overload.
 void CPacketManager::PlaySoundEffect(
     uint16_t index, uint16_t volume, uint16_t xCoord, uint16_t yCoord)
+{
+    PlaySoundEffect(index, volume, xCoord, yCoord, 0);
+}
+
+void CPacketManager::PlaySoundEffect(
+    uint16_t index, uint16_t volume, uint16_t xCoord, uint16_t yCoord, int16_t zCoord)
 {
 #if defined(XUO_ASSISTANT)
     if (g_World != nullptr)
@@ -5134,19 +5379,21 @@ void CPacketManager::PlaySoundEffect(
             return;
         }
     }
+#else
+    (void)volume;
 #endif
-    g_Game.PlaySoundEffectAtPosition(index, xCoord, yCoord);
+    g_Game.PlaySoundEffectAtPosition(index, xCoord, yCoord, zCoord);
 }
 
 PACKET_HANDLER(PlaySoundEffect)
 {
     Move(1);
     uint16_t index = ReadUInt16BE();
-    const uint16_t _volume = ReadUInt16BE();
-    (void)_volume;
+    const uint16_t volume = ReadUInt16BE();
     uint16_t xCoord = ReadUInt16BE(); // CHECK: unsigned for position?
     uint16_t yCoord = ReadUInt16BE();
-    PlaySoundEffect(index, _volume, xCoord, yCoord);
+    int16_t zCoord = ReadInt16BE();
+    PlaySoundEffect(index, volume, xCoord, yCoord, zCoord);
 }
 
 PACKET_HANDLER(PlayMusic)
@@ -5471,7 +5718,28 @@ PACKET_HANDLER(DisplayQuestArrow)
 
 PACKET_HANDLER(ClientViewRange)
 {
-    g_ConfigManager.UpdateRange = ReadUInt8();
+    const int serverRange = static_cast<int>(ReadUInt8());
+    if (ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange))
+    {
+        g_ConfigManager.ApplyNegotiatedVisualViewRange(
+            g_ConfigManager.MaxNegotiatedVisualViewRange, serverRange);
+        // Keep gameplay/audio UpdateRange capped at stock 18 tiles for SoundManager and GumpManager.
+        int gameplayRange = serverRange;
+        if (gameplayRange < MIN_VIEW_RANGE)
+        {
+            gameplayRange = MIN_VIEW_RANGE;
+        }
+        else if (gameplayRange > MAX_VIEW_RANGE_OLD)
+        {
+            gameplayRange = MAX_VIEW_RANGE_OLD;
+        }
+        g_ConfigManager.UpdateRange = gameplayRange;
+    }
+    else
+    {
+        g_ConfigManager.UpdateRange = serverRange;
+        g_ConfigManager.VisualViewRange = serverRange;
+    }
 }
 
 PACKET_HANDLER(KrriosClientSpecial)
@@ -5581,6 +5849,36 @@ PACKET_HANDLER(KrriosClientSpecial)
     else if (type == 0x04)
     {
         // guardline data
+    }
+    else if (type == 0xB0)
+    {
+        EnsureCombatEventProtocolHandlersInstalled();
+        const bool wasNegotiated = ModernProtocol::IsNegotiated();
+        const uint64_t prevCaps = ModernProtocol::EnabledCapFlags();
+        if (ModernProtocol::HandlePacket(Start, Size))
+        {
+            if (!wasNegotiated && ModernProtocol::IsNegotiated())
+            {
+                Info(
+                    Network,
+                    "ModernProtocol: negotiated v%u caps=0x%08x%08x maxViewRange=%u",
+                    static_cast<unsigned>(ModernProtocol::NegotiatedProtoVer()),
+                    static_cast<unsigned>(ModernProtocol::EnabledCapFlags() >> 32),
+                    static_cast<unsigned>(ModernProtocol::EnabledCapFlags()),
+                    static_cast<unsigned>(ModernProtocol::MaxViewRange()));
+            }
+            else if (wasNegotiated && ModernProtocol::EnabledCapFlags() != prevCaps)
+            {
+                Info(
+                    Network,
+                    "ModernProtocol: caps updated 0x%08x%08x -> 0x%08x%08x maxViewRange=%u",
+                    static_cast<unsigned>(prevCaps >> 32),
+                    static_cast<unsigned>(prevCaps),
+                    static_cast<unsigned>(ModernProtocol::EnabledCapFlags() >> 32),
+                    static_cast<unsigned>(ModernProtocol::EnabledCapFlags()),
+                    static_cast<unsigned>(ModernProtocol::MaxViewRange()));
+            }
+        }
     }
     else if (type == 0xF0)
     {
@@ -6070,36 +6368,58 @@ PACKET_HANDLER(Damage)
 #if defined(XUO_ASSISTANT)
             xuoassist::ItemCounters_OnDamage(*character, damage);
 #endif
-            CTextData *text = new CTextData();
-            text->Unicode = false;
-            text->Font = 3;
-            text->Serial = serial;
-            text->Color = (serial == g_PlayerSerial ? 0x0034 : 0x0021);
-            text->Type = TT_OBJECT;
-            text->Text = str_from(damage);
-            text->GenerateTexture(0);
-            text->SetX(text->m_TextSprite.Width / 2);
-            int height = text->m_TextSprite.Height;
-
-            CTextData *head = (CTextData *)character->m_DamageTextControl.Last();
-
-            if (head != nullptr)
+            const bool modernFctActive = IsModernFctOverlayActive();
+            const bool microShakeEnabled = IsMicroShakeEnabled();
+            if (modernFctActive || microShakeEnabled)
             {
-                height += head->GetY();
-
-                if (height > 0)
-                {
-                    if (height > 100)
-                    {
-                        height = 0;
-                    }
-
-                    text->SetY(height);
-                }
+                float anchorX = 0.0f;
+                float anchorY = 0.0f;
+                const bool hasAnchor = ComputeCharacterCombatAnchor(character, anchorX, anchorY);
+                g_CombatTextManager.AddLegacyDamage(
+                    serial,
+                    damage,
+                    serial == g_PlayerSerial,
+                    g_Ticks,
+                    modernFctActive,
+                    microShakeEnabled,
+                    anchorX,
+                    anchorY,
+                    hasAnchor);
             }
 
-            character->m_DamageTextControl.Add(text);
-            text->Timer = g_Ticks + DAMAGE_TEXT_NORMAL_DELAY;
+            if (!modernFctActive)
+            {
+                CTextData *text = new CTextData();
+                text->Unicode = false;
+                text->Font = 3;
+                text->Serial = serial;
+                text->Color = (serial == g_PlayerSerial ? 0x0034 : 0x0021);
+                text->Type = TT_OBJECT;
+                text->Text = str_from(damage);
+                text->GenerateTexture(0);
+                text->SetX(text->m_TextSprite.Width / 2);
+                int height = text->m_TextSprite.Height;
+
+                CTextData *head = (CTextData *)character->m_DamageTextControl.Last();
+
+                if (head != nullptr)
+                {
+                    height += head->GetY();
+
+                    if (height > 0)
+                    {
+                        if (height > 100)
+                        {
+                            height = 0;
+                        }
+
+                        text->SetY(height);
+                    }
+                }
+
+                character->m_DamageTextControl.Add(text);
+                text->Timer = g_Ticks + DAMAGE_TEXT_NORMAL_DELAY;
+            }
         }
     }
 }
@@ -8096,6 +8416,8 @@ PACKET_HANDLER(BuyReply)
 
 PACKET_HANDLER(Logout)
 {
+    g_ObjectPropertiesManager.ClearAll();
+    g_CombatTextManager.Clear();
     g_Game.LogOut();
 }
 

@@ -6,6 +6,16 @@
 #define RENDERER_INTERNAL
 #include "../Renderer/RenderInternal.h"
 #include "../Renderer/RenderBatch.h"
+#include "../Renderer/RenderTexture.h"
+#include "../Renderer/RenderFrameBuffer.h"
+#include "../Renderer/HD2DShadows.h"
+#include "../Renderer/HD2DPassHost.h"
+#include "../Renderer/HD2DLighting.h"
+#if defined(XUO_SDL_GPU)
+#include "GPU/RenderGPUDevice.h"
+#include "GPU/RenderGPUExecute.h"
+#endif
+#include <external/gfx/hd2d_upscale.h>
 #include "Debug/RenderDebug.h"
 #include "Debug/GLTextureTracker.h"
 #include "../Utility/PerfMarker.h"
@@ -16,6 +26,7 @@
 #endif
 #include <string.h> // memcmp, memcpy
 #include <stdlib.h> // malloc
+#include <algorithm>
 #include <vector>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -79,6 +90,8 @@ int _uDrawMode = 0;
 int _uColors = 0;
 int _uCircleTrans = 0;
 int _uViewport = 0;
+int _uSunDir = -1;
+int _uRimLight = -1;
 
 bool g_rendererDebugForceStateReset = false;
 
@@ -102,13 +115,49 @@ struct
     bool shutdown = false;
 } g_render;
 
+float Render_GetDefaultPixelScale()
+{
+    if (g_render.window == nullptr)
+    {
+        return 1.0f;
+    }
+    if ((SDL_GetWindowFlags(g_render.window) & SDL_WINDOW_HIGH_PIXEL_DENSITY) == 0)
+    {
+        return 1.0f;
+    }
+    return hd2d_pixel_scale_clamp(SDL_GetWindowPixelDensity(g_render.window));
+}
 
+
+
+static void Render_HDArrayInitCaps();
+static void Render_HDArrayOnEndFrame();
 
 bool Render_Init(SDL_Window *window)
 {
     // mark the renderer as down on ANY process exit path (atexit handlers run
     // in reverse order, so this executes before the global/static destructors),
     atexit([] { g_render.shutdown = true; });
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackendRequested())
+    {
+        if (!RenderGPUDevice_Init(window))
+        {
+            return false;
+        }
+        if (!RenderGPUExecute_Init())
+        {
+            RenderGPUDevice_Shutdown();
+            return false;
+        }
+        g_render.window = window;
+        g_render.context = nullptr;
+        _defaultTex = RenderGPUDevice_GetDefaultTextureHandle();
+        _whiteTex = RenderGPUDevice_GetWhiteTextureHandle();
+        RenderState_SetPixelScale(Render_GetDefaultPixelScale());
+        return true;
+    }
+#endif
 #if defined(XUO_GL_RUNTIME)
     // glctx already created and destroyed a probe context of the chosen
     // flavour; recreate the real one with exactly those attributes
@@ -377,6 +426,10 @@ bool Render_Init(SDL_Window *window)
     GL_CHECK_ATTRIB(_uViewport);
     _uTexArray = glGetUniformLocation(_pProg, "uTexArray");
     GL_CHECK_ATTRIB(_uTexArray);
+    _uSunDir = glGetUniformLocation(_pProg, "uSunDir");
+    GL_CHECK_ATTRIB(_uSunDir);
+    _uRimLight = glGetUniformLocation(_pProg, "uRimLight");
+    GL_CHECK_ATTRIB(_uRimLight);
     _inLayer = glGetAttribLocation(_pProg, "inLayer");
     GL_CHECK_ATTRIB(_inLayer);
     GL_CHECK(glUseProgram(_pProg));
@@ -432,6 +485,14 @@ bool Render_Init(SDL_Window *window)
     GL_CHECK(glUniform1fv(_uColors, 96, initialColors)); // Initial color palette
     GL_CHECK(glUniform1i(_uAlphaTestEnabled, 0)); // Alpha test disabled initially
     GL_CHECK(glUniform1f(_uAlphaRef, 0.0f)); // Initial alpha reference value
+    if (_uSunDir >= 0)
+    {
+        GL_CHECK(glUniform3f(_uSunDir, -1.0f, -1.0f, 0.5f)); // Classic default sun vector
+    }
+    if (_uRimLight >= 0)
+    {
+        GL_CHECK(glUniform4f(_uRimLight, 0.0f, 0.0f, 0.0f, 0.0f)); // Rim lighting off in Classic
+    }
 
     // Initialize model matrix to identity
     glm::mat4 identity(1.0f);
@@ -452,6 +513,13 @@ bool Render_Init(SDL_Window *window)
     g_render.context = SDL_GL_GetCurrentContext();
 #endif
     g_render.window = window;
+    RenderState_SetPixelScale(Render_GetDefaultPixelScale());
+    Render_HDArrayInitCaps();
+    Render_WarmUpShaderPipelines();
+    HD2DShadows_Init();
+    // Initialize optional non-blocking GPU timer queries (XUO_GPU_TIMER=1)
+    // after warm-up so startup warm-up draws do not pollute frame 1 timings.
+    Render_GpuTimerBeginFrame();
     return true;
 }
 
@@ -462,8 +530,25 @@ bool Render_Init(SDL_Window *window)
 // Only ever pushed on the ES-capable builds (the array does not exist on GL1)
 static std::vector<texture_handle_t> s_artArrayRetired;
 
+static void Render_GpuTimerShutdown();
+
 void Render_Shutdown()
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        g_render.shutdown = true;
+        RenderGPUExecute_Shutdown();
+        RenderGPUDevice_Shutdown();
+        g_render.window = nullptr;
+        return;
+    }
+#endif
+    Render_GpuTimerShutdown();
+    Render_HDArrayShutdown();
+    HD2DLighting_Shutdown();
+    HD2DPassHost_Shutdown();
+    HD2DShadows_Shutdown();
     g_render.shutdown = true;
     Render_CleanupVertexBuffers();
     s_artArrayRetired.clear(); // context is going away regardless
@@ -483,7 +568,50 @@ bool HACKRender_SetViewParams(const SetViewParamsCmd &cmd)
     int needed_height = cmd.scene_y + cmd.scene_height;
     int bottom = cmd.window_height - needed_height;
 
-    GL_CHECK(glViewport(cmd.scene_x, bottom, cmd.scene_width, cmd.scene_height));
+    const float ps = (g_renderCmdList != nullptr &&
+                      g_renderCmdList->state.framebuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+                      g_renderCmdList->state.framebuffer.handle != 0)
+                         ? hd2d_pixel_scale_clamp(g_renderCmdList->state.pixelScale)
+                         : Render_GetDefaultPixelScale();
+    int physVp[4] = { 0, 0, 0, 0 };
+    hd2d_pixel_scale_rect(cmd.scene_x, bottom, cmd.scene_width, cmd.scene_height, ps, physVp);
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        int gpuPhysVp[4] = { 0, 0, 0, 0 };
+        hd2d_pixel_scale_rect(
+            cmd.scene_x, cmd.scene_y, cmd.scene_width, cmd.scene_height, ps, gpuPhysVp);
+        const auto projection = glm::orthoZO(
+            float(cmd.scene_x),
+            float(cmd.scene_x + cmd.scene_width),
+            float(cmd.scene_y + cmd.scene_height),
+            float(cmd.scene_y),
+            float(cmd.camera_nearZ),
+            float(cmd.camera_farZ));
+        if (g_renderCmdList != nullptr)
+        {
+            g_renderCmdList->state.viewport.left = cmd.scene_x;
+            g_renderCmdList->state.viewport.right = cmd.scene_x + cmd.scene_width;
+            g_renderCmdList->state.viewport.bottom = bottom;
+            g_renderCmdList->state.viewport.top = cmd.scene_y;
+            g_renderCmdList->state.viewport.nearZ = cmd.camera_nearZ;
+            g_renderCmdList->state.viewport.farZ = cmd.camera_farZ;
+            g_renderCmdList->state.viewport.sceneHeight = cmd.scene_height;
+            g_renderCmdList->state.viewport.scale = 1.0f;
+            g_renderCmdList->state.viewport.proj_flipped_y = false;
+            g_renderCmdList->state.pixelScale = ps;
+            g_renderCmdList->state.appliedViewportPixelScale = ps;
+            g_renderCmdList->state.viewportUniform[0] = float(gpuPhysVp[0]);
+            g_renderCmdList->state.viewportUniform[1] = float(gpuPhysVp[1]);
+            memcpy(
+                g_renderCmdList->state.projection,
+                glm::value_ptr(projection),
+                sizeof(g_renderCmdList->state.projection));
+        }
+        return true;
+    }
+#endif
+    GL_CHECK(glViewport(physVp[0], physVp[1], physVp[2], physVp[3]));
     // TODO: gles - ortho viewparms hack
     const auto projection = glm::ortho(
         float(cmd.scene_x),
@@ -495,6 +623,19 @@ bool HACKRender_SetViewParams(const SetViewParamsCmd &cmd)
     // Set projection for basic shader
     GL_CHECK(glUseProgram(_pProg));
     GL_CHECK(glUniformMatrix4fv(_uProjectionView, 1, false, glm::value_ptr(projection)));
+    GL_CHECK(glUniform2f(_uViewport, float(physVp[0]), float(physVp[1])));
+    if (g_renderCmdList != nullptr)
+    {
+        g_renderCmdList->state.pixelScale = ps;
+        g_renderCmdList->state.appliedViewportPixelScale = ps;
+        g_renderCmdList->state.viewportUniform[0] = float(physVp[0]);
+        g_renderCmdList->state.viewportUniform[1] = float(physVp[1]);
+        g_renderCmdList->state.currentProgram = (uint32_t)_pProg;
+        memcpy(
+            g_renderCmdList->state.projection,
+            glm::value_ptr(projection),
+            sizeof(g_renderCmdList->state.projection));
+    }
     return true;
 }
 
@@ -505,8 +646,39 @@ bool HACKRender_GetFrameBuffer(RenderCmdList *cmdList, frame_buffer_t *currFb)
     return true;
 }
 
+static double s_lastSwapWaitMs = 0.0;
+static void Render_GpuTimerOnSwapPre();
+static void Render_GpuTimerOnSwapPost();
+
 void Render_SwapBuffers()
 {
+    HD2DShadows_OnEndFrame();
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        const bool presented = RenderGPUExecute_ConsumeFramePresented();
+        if (!presented && RenderGPUDevice_HasPendingCopies())
+        {
+            SDL_GPUDevice *device = RenderGPUDevice_GetDevice();
+            if (device != nullptr)
+            {
+                SDL_GPUCommandBuffer *cmdBuf = SDL_AcquireGPUCommandBuffer(device);
+                if (cmdBuf != nullptr)
+                {
+                    SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(cmdBuf);
+                    if (copyPass != nullptr)
+                    {
+                        RenderGPUDevice_FlushPendingCopies(copyPass);
+                        SDL_EndGPUCopyPass(copyPass);
+                    }
+                    SDL_SubmitGPUCommandBuffer(cmdBuf);
+                }
+            }
+        }
+        RenderGPUDevice_OnEndFrame();
+        return;
+    }
+#endif
     GLTextureTracker_OnFrame();
     // submit any pending batched quads: the last draws of a frame (e.g. the
     // mouse cursor on the login screens) would otherwise be deferred past
@@ -515,6 +687,9 @@ void Render_SwapBuffers()
     {
         RenderBatch_Flush(&g_renderCmdList->state);
     }
+    // Advance HD array frame epoch after all batches for this frame have flushed
+    // so same-frame pinned slots become eligible for LRU eviction on subsequent frames.
+    Render_HDArrayOnEndFrame();
 
     // start the next frame on a fresh buffer region: orphaning the storage
     // here lets the driver rename it while the GPU may still be reading the
@@ -535,6 +710,12 @@ void Render_SwapBuffers()
         s_artArrayRetired.clear();
     }
 
+    // Close the current frame's non-blocking GL_TIME_ELAPSED query before swap
+    // wait and poll previously submitted queries without stalling.
+    Render_GpuTimerOnSwapPre();
+
+    static const bool fpsLogEnabled = getenv("XUO_FPS_LOG") != nullptr;
+    const uint64_t swapStart = fpsLogEnabled ? SDL_GetPerformanceCounter() : 0;
 #if defined(XUO_EMSC)
     // the canvas is an OffscreenCanvas whose WebGL context swaps implicitly
     // when the current frame callback (this worker's main loop) exits - the
@@ -544,6 +725,18 @@ void Render_SwapBuffers()
 #else
     SDL_GL_SwapWindow(g_render.window);
 #endif
+    if (fpsLogEnabled)
+    {
+        const uint64_t swapEnd = SDL_GetPerformanceCounter();
+        static const uint64_t perfFreq = SDL_GetPerformanceFrequency();
+        if (perfFreq > 0 && swapEnd >= swapStart)
+        {
+            s_lastSwapWaitMs += double(swapEnd - swapStart) * 1000.0 / double(perfFreq);
+        }
+    }
+
+    // Arm the next frame's GL_TIME_ELAPSED query after swap.
+    Render_GpuTimerOnSwapPost();
 }
 
 #if defined(__APPLE__)
@@ -586,6 +779,14 @@ static bool TryUploadMappedVertices(const void *data, size_t size)
 
 size_t Render_UploadVertices(const void *data, size_t size)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        (void)data;
+        (void)size;
+        return 0;
+    }
+#endif
     if (g_vboOffset + size > g_vboSize)
     {
         // frame data exceeded the ring capacity, orphan and wrap
@@ -611,6 +812,13 @@ size_t Render_UploadVertices(const void *data, size_t size)
 
 void Render_BindVertexRange(size_t byteOffset)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        (void)byteOffset;
+        return;
+    }
+#endif
     GL_CHECK(glVertexAttribPointer(
         _inPos, 3, GL_FLOAT, GL_FALSE, sizeof(GenericVertex), (GLvoid *)(byteOffset + OFFSETOF(GenericVertex, pos))));
     GL_CHECK(glVertexAttribPointer(
@@ -640,6 +848,12 @@ void Render_BindVertexRange(size_t byteOffset)
 
 bool Render_InitVertexBuffers()
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return true;
+    }
+#endif
     ScopedPerfMarker(__FUNCTION__);
 
     // VBO size based on GenericVertex format (now includes normal)
@@ -678,6 +892,12 @@ bool Render_InitVertexBuffers()
 
 void Render_CleanupVertexBuffers()
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
     ScopedPerfMarker(__FUNCTION__);
 
     if (g_drawVBO != 0)
@@ -698,8 +918,13 @@ void Render_CleanupVertexBuffers()
 uint32_t Render_ShaderUniformTypeToSize(ShaderUniformType type)
 {
     static uint32_t s_uniformTypeToSize[] = {
-        uint32_t(sizeof(uint32_t)), // ShaderUniformType::ShaderUniformType_Int1
-        0xffffffff,                 // ShaderUniformType::ShaderUniformType_Float1V
+        uint32_t(sizeof(int32_t)),    // ShaderUniformType::ShaderUniformType_Int1
+        uint32_t(sizeof(float)),      // ShaderUniformType::ShaderUniformType_Float1
+        uint32_t(sizeof(float) * 2),  // ShaderUniformType::ShaderUniformType_Float2
+        uint32_t(sizeof(float) * 3),  // ShaderUniformType::ShaderUniformType_Float3
+        uint32_t(sizeof(float) * 4),  // ShaderUniformType::ShaderUniformType_Float4
+        uint32_t(sizeof(float) * 16), // ShaderUniformType::ShaderUniformType_Mat4
+        0xffffffff,                   // ShaderUniformType::ShaderUniformType_Float1V
     };
 
     assert(type < ShaderUniformType_VariableFirst);
@@ -727,13 +952,16 @@ bool Render_CreateShaderPipeline(
         GL_CHECK(glGetShaderiv(shader, GL_COMPILE_STATUS, &val));
         if (val != GL_TRUE)
         {
-            GLint logLength;
+            GLint logLength = 0;
             GL_CHECK(glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLength));
-            auto *compileLog = (GLchar *)malloc(logLength * sizeof(GLchar));
-            assert(compileLog);
-            glGetShaderInfoLog(shader, logLength, nullptr, compileLog);
-            Error(Renderer, "shader compilation error, compile log:\n%s", compileLog);
-            free(compileLog);
+            if (logLength > 0)
+            {
+                auto *compileLog = (GLchar *)malloc(size_t(logLength) * sizeof(GLchar));
+                assert(compileLog);
+                glGetShaderInfoLog(shader, logLength, nullptr, compileLog);
+                Error(Renderer, "shader compilation error, compile log:\n%s", compileLog);
+                free(compileLog);
+            }
             return false;
         }
         return true;
@@ -745,13 +973,16 @@ bool Render_CreateShaderPipeline(
         GL_CHECK(glGetProgramiv(program, validation_type, &val));
         if (val != GL_TRUE)
         {
-            GLint logLength;
+            GLint logLength = 0;
             GL_CHECK(glGetProgramiv(program, GL_INFO_LOG_LENGTH, &logLength));
-            auto *programLog = (GLchar *)malloc(logLength * sizeof(GLchar));
-            assert(programLog);
-            glGetProgramInfoLog(program, logLength, nullptr, programLog);
-            Error(Renderer, "program log:\n%s", programLog);
-            free(programLog);
+            if (logLength > 0)
+            {
+                auto *programLog = (GLchar *)malloc(size_t(logLength) * sizeof(GLchar));
+                assert(programLog);
+                glGetProgramInfoLog(program, logLength, nullptr, programLog);
+                Error(Renderer, "program log:\n%s", programLog);
+                free(programLog);
+            }
             return false;
         }
         return true;
@@ -772,13 +1003,19 @@ bool Render_CreateShaderPipeline(
     auto create_shader =
         [&](GLuint program, GLenum shaderType, const GLchar *source, GLuint *shader) {
             *shader = glCreateShader(shaderType);
-            assert(*shader != 0);
+            if (*shader == 0)
+            {
+                *shader = RENDER_SHADERHANDLE_INVALID;
+                return false;
+            }
 
             GL_CHECK(glShaderSource(*shader, 1, &source, nullptr));
             GL_CHECK(glCompileShader(*shader));
 
             if (!validate_shader_compile(*shader))
             {
+                GL_CHECK(glDeleteShader(*shader));
+                *shader = RENDER_SHADERHANDLE_INVALID;
                 return false;
             }
 
@@ -786,10 +1023,33 @@ bool Render_CreateShaderPipeline(
             return true;
         };
 
+    auto cleanup_failed = [](ShaderPipeline &failedPip) {
+        for (auto &handle : failedPip.shaders)
+        {
+            if (handle != RENDER_SHADERHANDLE_INVALID && handle != 0)
+            {
+                GL_CHECK(glDeleteShader(handle));
+                handle = RENDER_SHADERHANDLE_INVALID;
+            }
+        }
+        if (failedPip.program != RENDER_SHADERPROGRAM_INVALID && failedPip.program != 0)
+        {
+            GL_CHECK(glDeleteProgram(failedPip.program));
+        }
+        failedPip = ShaderPipeline{};
+    };
+
+    GLint prevProgram = 0;
+    GL_CHECK(glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram));
+
     ShaderPipeline &pip = *pipeline;
     pip = ShaderPipeline{};
-    pip.program = glCreateProgram();
-    assert(pip.program != 0);
+    const GLuint createdProgram = glCreateProgram();
+    if (createdProgram == 0)
+    {
+        return false;
+    }
+    pip.program = createdProgram;
 
     if (!create_shader(
             pip.program,
@@ -797,6 +1057,7 @@ bool Render_CreateShaderPipeline(
             vertexShaderSource,
             &pip.shaders[ShaderStage::ShaderStage_VertexShader]))
     {
+        cleanup_failed(pip);
         return false;
     }
 
@@ -806,13 +1067,13 @@ bool Render_CreateShaderPipeline(
             fragmentShaderSource,
             &pip.shaders[ShaderStage::ShaderStage_FragmentShader]))
     {
+        cleanup_failed(pip);
         return false;
     }
 
     if (!link_program(pip.program))
     {
-        GL_CHECK(glDeleteProgram(pip.program));
-        pip.program = 0;
+        cleanup_failed(pip);
         return false;
     }
 
@@ -840,16 +1101,37 @@ bool Render_CreateShaderPipeline(
     {
         GL_CHECK(glUniform3f(circleLoc, 0.0f, 0.0f, -1.0f)); // disabled
     }
-    GL_CHECK(glValidateProgram(pip.program));
-    if (!validate_program(pip.program, GL_VALIDATE_STATUS))
+
+    // Core Profile (macOS OpenGL 4.1) requires a non-zero VAO to be bound
+    // during glValidateProgram; bind g_drawVAO temporarily if VAO 0 is active.
+    GLint savedVao = 0;
+    bool reboundVao = false;
+    if (glctx_caps_get()->has_vao && g_drawVAO != 0)
     {
-        GL_CHECK(glDeleteProgram(pip.program));
-        pip.program = 0;
-        return false;
+        GL_CHECK(glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &savedVao));
+        if (savedVao == 0)
+        {
+            GL_CHECK(glBindVertexArray(g_drawVAO));
+            reboundVao = true;
+        }
     }
 
-    // restore the main pipeline as the active program
-    GL_CHECK(glUseProgram(_pProg));
+    GL_CHECK(glValidateProgram(pip.program));
+    const bool valid = validate_program(pip.program, GL_VALIDATE_STATUS);
+
+    if (reboundVao)
+    {
+        GL_CHECK(glBindVertexArray((GLuint)savedVao));
+    }
+
+    const GLuint restoreProg = (prevProgram != 0) ? (GLuint)prevProgram : (GLuint)_pProg;
+    GL_CHECK(glUseProgram(restoreProg));
+
+    if (!valid)
+    {
+        cleanup_failed(pip);
+        return false;
+    }
 
     return true;
 }
@@ -857,11 +1139,16 @@ bool Render_CreateShaderPipeline(
 bool Render_DestroyShaderPipeline(ShaderPipeline *pipeline)
 {
     assert(pipeline);
-    if (pipeline->program != RENDER_SHADERPROGRAM_INVALID)
+    if (g_render.shutdown || g_render.context == nullptr)
+    {
+        *pipeline = ShaderPipeline{};
+        return false;
+    }
+    if (pipeline->program != RENDER_SHADERPROGRAM_INVALID && pipeline->program != 0)
     {
         for (auto handle : pipeline->shaders)
         {
-            if (handle != RENDER_SHADERHANDLE_INVALID)
+            if (handle != RENDER_SHADERHANDLE_INVALID && handle != 0)
             {
                 GL_CHECK(glDeleteShader(handle));
             }
@@ -878,8 +1165,14 @@ uint32_t Render_GetUniformId(ShaderPipeline *pipeline, const char *uniform)
 {
     assert(pipeline);
     assert(uniform);
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RENDER_SHADERUNIFORMID_INVALID;
+    }
+#endif
 
-    if (!pipeline->program)
+    if (pipeline->program == RENDER_SHADERPROGRAM_INVALID || pipeline->program == 0)
     {
         return RENDER_SHADERUNIFORMID_INVALID;
     }
@@ -897,7 +1190,9 @@ uint32_t Render_GetUniformId(ShaderPipeline *pipeline, const char *uniform)
     auto uniformId = pipeline->uniformCount;
     pipeline->uniformCount++;
 
-    pipeline->uniforms[uniformId].location = glGetUniformLocation(pipeline->program, uniform);
+    const GLint loc = glGetUniformLocation(pipeline->program, uniform);
+    pipeline->uniforms[uniformId].location =
+        (loc >= 0) ? uint32_t(loc) : RENDER_SHADERUNIFORMLOC_INVALID;
 
     return uniformId;
 }
@@ -909,10 +1204,25 @@ texture_handle_t Render_CreateTexture2D(
     void *pixels,
     TextureFormat pixelsFormat)
 {
+    if (g_render.shutdown)
+    {
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_CreateTexture2D(width, height, gpuFormat, pixels, pixelsFormat);
+    }
+#endif
     static GLenum s_gpuFormatToOGLFormat[] = {
         GL_RGBA4,   // RGBA4
         GL_RGB5_A1, // RGB5_A1
+        GL_RGBA8,   // RGBA8
+        GL_RGBA16F, // RGBA16F
     };
+    static_assert(
+        countof(s_gpuFormatToOGLFormat) == TextureGPUFormat::TextureGPUFormat_Count,
+        "missing texture GPU formats");
 
     // The upload byte order follows the context, not the build: desktop GL
     // takes the packed BGRA the game produces directly, while ES has neither
@@ -932,7 +1242,19 @@ texture_handle_t Render_CreateTexture2D(
     // ES: the incoming pixels are BGRA-ordered (A1BGR5 for the 16-bit path,
     // matching the desktop GL reading of the same data); expand/swizzle to
     // RGBA bytes and upload as GL_RGBA + GL_UNSIGNED_BYTE.
-    const auto imgFormat = desktopPixelFormats ? GL_BGRA : GL_RGBA;
+    GLenum imgFormat = desktopPixelFormats ? GL_BGRA : GL_RGBA;
+    GLenum pixelType = pixelFormatTable[pixelsFormat];
+
+    if (pixels == nullptr &&
+        (gpuFormat == TextureGPUFormat::TextureGPUFormat_RGBA16F ||
+         gpuFormat == TextureGPUFormat::TextureGPUFormat_RGBA8))
+    {
+        imgFormat = GL_RGBA;
+        pixelType = (gpuFormat == TextureGPUFormat::TextureGPUFormat_RGBA16F)
+                        ? GL_HALF_FLOAT
+                        : GL_UNSIGNED_BYTE;
+    }
+
     std::vector<uint8_t> converted;
     if (!desktopPixelFormats && pixels != nullptr)
     {
@@ -977,69 +1299,192 @@ texture_handle_t Render_CreateTexture2D(
         height,
         0,
         imgFormat,
-        pixelFormatTable[pixelsFormat],
+        pixelType,
         pixels));
 
     return tex;
 }
 
-frame_buffer_t Render_CreateFrameBuffer(uint32_t width, uint32_t height)
+frame_buffer_t Render_CreateFrameBuffer(
+    uint32_t width, uint32_t height, TextureGPUFormat colorFormat, bool withDepthStencil)
 {
-    if (g_render.shutdown || g_render.context == nullptr)
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        if (g_render.shutdown || width == 0 || height == 0)
+        {
+            return frame_buffer_t{};
+        }
+        return RenderGPUDevice_CreateFrameBuffer(width, height, colorFormat, withDepthStencil);
+    }
+#endif
+    if (g_render.shutdown || g_render.context == nullptr || width == 0 || height == 0)
     {
         return frame_buffer_t{}; // default = invalid handles, GL context is gone
     }
-    texture_handle_t texture;
-    framebuffer_handle_t handle;
+
+    GLint savedTex = 0;
+    GLint savedFb = 0;
+    GLint savedRbo = 0;
+    GL_CHECK(glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex));
+    GL_CHECK(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFb));
+    if (withDepthStencil)
+    {
+        GL_CHECK(glGetIntegerv(GL_RENDERBUFFER_BINDING, &savedRbo));
+    }
+
+    texture_handle_t texture = RENDER_TEXTUREHANDLE_INVALID;
+    framebuffer_handle_t handle = RENDER_FRAMEBUFFER_INVALID;
+    renderbuffer_handle_t rbo = RENDER_RENDERBUFFER_INVALID;
 
     GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
-    GL_CHECK(glBindTexture(GL_TEXTURE_2D, 0));
     GL_CHECK(glGenTextures(1, &texture));
     GLTextureTracker_OnBind("CreateFrameBuffer", texture);
     GL_CHECK(glBindTexture(GL_TEXTURE_2D, texture));
-    // same split as the uploads: packed desktop formats vs plain RGBA bytes
-    if (glctx_caps_get()->is_es)
+
+    GLenum internalFormat = GL_RGBA8;
+    GLenum srcFormat = GL_RGBA;
+    GLenum srcType = GL_UNSIGNED_BYTE;
+    switch (colorFormat)
     {
-        GL_CHECK(glTexImage2D(
-            GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+        case TextureGPUFormat::TextureGPUFormat_RGBA16F:
+            internalFormat = GL_RGBA16F;
+            srcFormat = GL_RGBA;
+            srcType = GL_HALF_FLOAT;
+            break;
+        case TextureGPUFormat::TextureGPUFormat_RGBA4:
+            internalFormat = GL_RGBA4;
+            srcFormat = GL_RGBA;
+            srcType = GL_UNSIGNED_BYTE;
+            break;
+        case TextureGPUFormat::TextureGPUFormat_RGB5_A1:
+            internalFormat = GL_RGB5_A1;
+            srcFormat = GL_RGBA;
+            srcType = GL_UNSIGNED_BYTE;
+            break;
+        case TextureGPUFormat::TextureGPUFormat_RGBA8:
+        default:
+            internalFormat = GL_RGBA8;
+            srcFormat = GL_RGBA;
+            srcType = GL_UNSIGNED_BYTE;
+            break;
     }
-    else
-    {
-        glTexImage2D(
-            GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8, nullptr);
-    }
-    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
-    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-    GLint currFb = 0;
-    GL_CHECK(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &currFb));
+
+    GL_CHECK(glTexImage2D(
+        GL_TEXTURE_2D, 0, internalFormat, width, height, 0, srcFormat, srcType, nullptr));
+    // Keep 1x classic RGBA8 gump/UI FBOs crisp via nearest-neighbor on Retina (no
+    // blurry bilinear smear), while HDR RGBA16F scene/lightmap FBOs use GL_LINEAR.
+    const GLint fboFilter =
+        (colorFormat == TextureGPUFormat::TextureGPUFormat_RGBA16F) ? GL_LINEAR : GL_NEAREST;
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, fboFilter));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fboFilter));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
 
     GL_CHECK(glGenFramebuffers(1, &handle));
     GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, handle));
-
     GL_CHECK(
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0));
 
+    if (withDepthStencil)
+    {
+        GLuint depthRbo = 0;
+        GL_CHECK(glGenRenderbuffers(1, &depthRbo));
+        GL_CHECK(glBindRenderbuffer(GL_RENDERBUFFER, depthRbo));
+        GL_CHECK(glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height));
+        GL_CHECK(glFramebufferRenderbuffer(
+            GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depthRbo));
+        rbo = depthRbo;
+    }
+
     frame_buffer_t fb = {};
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+    const GLenum fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (fbStatus == GL_FRAMEBUFFER_COMPLETE)
     {
         fb.texture = texture;
         fb.handle = handle;
+        fb.depthStencilRbo = rbo;
+    }
+    else
+    {
+        Error(
+            Renderer,
+            "Render_CreateFrameBuffer failed: status=0x%04x (%ux%u fmt=%u depthStencil=%d)",
+            (unsigned int)fbStatus,
+            width,
+            height,
+            (unsigned int)colorFormat,
+            withDepthStencil ? 1 : 0);
+        if (rbo != RENDER_RENDERBUFFER_INVALID && rbo != 0)
+        {
+            GL_CHECK(glDeleteRenderbuffers(1, &rbo));
+        }
+        GL_CHECK(glDeleteFramebuffers(1, &handle));
+        GL_CHECK(glDeleteTextures(1, &texture));
     }
 
-    GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, currFb));
+    if (withDepthStencil)
+    {
+        GL_CHECK(glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)savedRbo));
+    }
+    GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFb));
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex));
     return fb;
+}
+
+frame_buffer_t Render_CreateFrameBuffer(uint32_t width, uint32_t height)
+{
+    return Render_CreateFrameBuffer(width, height, TextureGPUFormat::TextureGPUFormat_RGBA8, false);
 }
 
 bool Render_DestroyFrameBuffer(frame_buffer_t fb)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        if (g_render.shutdown)
+        {
+            return false;
+        }
+        const bool validTex = fb.texture != RENDER_TEXTUREHANDLE_INVALID;
+        const bool validFb = fb.handle != RENDER_FRAMEBUFFER_INVALID;
+        if (g_renderCmdList != nullptr)
+        {
+            if (validFb && g_renderCmdList->state.framebuffer.handle == fb.handle)
+            {
+                g_renderCmdList->state.framebuffer = frame_buffer_t{};
+            }
+            if (validTex && g_renderCmdList->state.texture.texture == fb.texture)
+            {
+                g_renderCmdList->state.texture.texture = RENDER_TEXTUREHANDLE_INVALID;
+            }
+        }
+        return RenderGPUDevice_DestroyFrameBuffer(fb);
+    }
+#endif
     if (g_render.shutdown || g_render.context == nullptr)
     {
         return false; // GL context is gone, GL resource release is irrelevant
     }
-    auto validTex = fb.texture != RENDER_TEXTUREHANDLE_INVALID;
-    auto validFb = fb.handle != RENDER_FRAMEBUFFER_INVALID;
+    const bool validTex = fb.texture != RENDER_TEXTUREHANDLE_INVALID;
+    const bool validFb = fb.handle != RENDER_FRAMEBUFFER_INVALID;
     assert(validFb);
     assert(validTex);
+    if (g_renderCmdList != nullptr)
+    {
+        if (validFb && g_renderCmdList->state.framebuffer.handle == fb.handle)
+        {
+            g_renderCmdList->state.framebuffer = frame_buffer_t{};
+        }
+        if (validTex && g_renderCmdList->state.texture.texture == fb.texture)
+        {
+            g_renderCmdList->state.texture.texture = RENDER_TEXTUREHANDLE_INVALID;
+        }
+    }
+    if (fb.depthStencilRbo != RENDER_RENDERBUFFER_INVALID && fb.depthStencilRbo != 0)
+    {
+        GL_CHECK(glDeleteRenderbuffers(1, &fb.depthStencilRbo));
+    }
     if (validTex)
     {
         GL_CHECK(glDeleteTextures(1, &fb.texture));
@@ -1055,6 +1500,16 @@ bool Render_DestroyFrameBuffer(frame_buffer_t fb)
 
 bool Render_DestroyTexture(texture_handle_t texture)
 {
+    if (g_render.shutdown)
+    {
+        return false;
+    }
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_DestroyTexture(texture);
+    }
+#endif
     assert(texture != RENDER_TEXTUREHANDLE_INVALID);
     if (texture != RENDER_TEXTUREHANDLE_INVALID)
     {
@@ -1145,7 +1600,9 @@ bool Render_AppendCmdType(
 
 RenderState Render_DefaultState()
 {
-    return RenderState();
+    RenderState state{};
+    state.pixelScale = Render_GetDefaultPixelScale();
+    return state;
 }
 
 
@@ -1197,6 +1654,13 @@ static bool artarray_log_enabled()
 
 void Render_ArtArrayRelease(int layer)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_ArtArrayRelease(layer);
+        return;
+    }
+#endif
     if (layer < 0 || layer >= s_artArrayUsed)
     {
         return;
@@ -1213,6 +1677,12 @@ void Render_ArtArrayRelease(int layer)
 
 texture_handle_t Render_ArtArrayTexture()
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_ArtArrayTexture();
+    }
+#endif
     return s_artArrayTexture;
 }
 
@@ -1438,6 +1908,12 @@ static bool art_array_copy_subimage(
 // returns layer < 0 when the sprite cannot be placed (too big / limits hit)
 RenderArrayPlacement Render_ArtArrayPlace(texture_handle_t srcTexture, uint32_t width, uint32_t height)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_ArtArrayPlace(srcTexture, width, height);
+    }
+#endif
     RenderArrayPlacement place = {};
     place.layer = -1;
     place.texture = srcTexture;
@@ -1521,6 +1997,7 @@ RenderArrayPlacement Render_ArtArrayPlace(texture_handle_t srcTexture, uint32_t 
         GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
         GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
         GL_CHECK(glActiveTexture(GL_TEXTURE0));
+        RenderState_NotifyArrayUnit1Bound(s_artArrayTexture);
     }
 
     if (s_artArrayFreeCount == 0 && s_artArrayUsed >= s_artArrayCap)
@@ -1606,6 +2083,7 @@ RenderArrayPlacement Render_ArtArrayPlace(texture_handle_t srcTexture, uint32_t 
         }
 
         GL_CHECK(glActiveTexture(GL_TEXTURE0));
+        RenderState_NotifyArrayUnit1Bound(s_artArrayTexture);
     }
 
     // prefer a layer freed by a destroyed sprite: steady state stays at the
@@ -1650,11 +2128,1148 @@ RenderArrayPlacement Render_ArtArrayPlace(texture_handle_t srcTexture, uint32_t 
         s_artArrayFree[s_artArrayFreeCount++] = layer;
         return place; // layer stays -1: the individual-texture path
     }
+    // MOD-010: clear a 1-texel transparent border around (width, height) on new and
+    // recycled layers so silhouette rim-lighting neighbor taps in uTexArray never
+    // read uninitialized VRAM or stale pixels from previously freed larger sprites.
+    if (width < (uint32_t)ART_ARRAY_LAYER_SIZE || height < (uint32_t)ART_ARRAY_LAYER_SIZE)
+    {
+        static const uint32_t s_zeroBorder[ART_ARRAY_LAYER_SIZE] = {};
+        const GLsizei borderW =
+            (width < (uint32_t)ART_ARRAY_LAYER_SIZE) ? GLsizei(width + 1u) : GLsizei(ART_ARRAY_LAYER_SIZE);
+        const GLsizei borderH =
+            (height < (uint32_t)ART_ARRAY_LAYER_SIZE) ? GLsizei(height + 1u) : GLsizei(ART_ARRAY_LAYER_SIZE);
+        GL_CHECK(glActiveTexture(GL_TEXTURE1));
+        GL_CHECK(glBindTexture(GL_TEXTURE_2D_ARRAY, s_artArrayTexture));
+        if (width < (uint32_t)ART_ARRAY_LAYER_SIZE)
+        {
+            GL_CHECK(glTexSubImage3D(
+                GL_TEXTURE_2D_ARRAY, 0, GLint(width), 0, layer, 1, borderH, 1, GL_RGBA,
+                GL_UNSIGNED_BYTE, s_zeroBorder));
+        }
+        if (height < (uint32_t)ART_ARRAY_LAYER_SIZE)
+        {
+            GL_CHECK(glTexSubImage3D(
+                GL_TEXTURE_2D_ARRAY, 0, 0, GLint(height), layer, borderW, 1, 1, GL_RGBA,
+                GL_UNSIGNED_BYTE, s_zeroBorder));
+        }
+        GL_CHECK(glActiveTexture(GL_TEXTURE0));
+        RenderState_NotifyArrayUnit1Bound(s_artArrayTexture);
+    }
     place.layer = layer;
     place.texture = s_artArrayTexture;
     place.u = float(width) / float(ART_ARRAY_LAYER_SIZE);
     place.v = float(height) / float(ART_ARRAY_LAYER_SIZE);
     return place;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 / MOD-031 (ADR-003): Strictly 3-Array Fixed-Capacity Tiered LRU
+// HD Texture Array Buckets (128^2, 256^2, 512^2)
+//
+// Invariants enforced:
+// 1. Strictly 3 paired arrays ONLY (unit 1 albedo, unit 2 _n, unit 3 _e) — NO 4th _orm array.
+// 2. Lazy-allocated per tier on first HD upload (0 MB HD overhead on Classic/1x sessions).
+// 3. GL 4.1 allocation cascade: glTexStorage3D if non-null, else per-mip glCompressedTexImage3D
+//    / glTexImage3D. ZERO webgl_CopyImageSubData grow-copy, ZERO glGenerateMipmap on BC3.
+// 4. Owner back-pointer + generation invalidation on eviction (resets ArrayLayer = -1).
+// 5. Same-frame eviction pinning (never evicts slots used in currentFrameId; falls back to
+//    standalone 2D texture on single-frame overflow).
+// 6. Clean destroy-before-allocate on Tier A <-> Tier B mode switch.
+// ---------------------------------------------------------------------------
+
+struct HDTierGpuBucket
+{
+    bool allocated = false;
+    bool failed = false;
+    bool compressed = true;
+    uint32_t bucketSize = 0;
+    uint32_t mipLevels = 1;
+    uint32_t layers = 0;
+    texture_handle_t arrays[HDArrayChannel_Count] = {
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+    };
+    uint32_t internalFormats[HDArrayChannel_Count] = { 0u, 0u, 0u };
+    uint64_t allocatedVramBytes = 0;
+    HDArrayLruTier lru;
+};
+
+struct HDArraySystemState
+{
+    HDArrayBudgetMode mode = HDArrayBudgetMode_TierA_Compressed;
+    bool modeEnvChecked = false;
+    uint32_t maxArrayLayers = 2048;
+    uint64_t currentFrameId = 1;
+    HDTierGpuBucket buckets[HDArrayTier_Count];
+    uint64_t trackedArrayVramBytes = 0;
+    uint64_t trackedStandaloneVramBytes = 0;
+    uint64_t standaloneFallbacks = 0;
+};
+
+static HDArraySystemState s_hdArray;
+
+static const char *HDArray_ModeName(HDArrayBudgetMode mode)
+{
+    switch (mode)
+    {
+        case HDArrayBudgetMode_TierA_Compressed:
+            return "TierA_Compressed";
+        case HDArrayBudgetMode_TierB_Compressed:
+            return "TierB_Compressed";
+        case HDArrayBudgetMode_TierA_RGBA8Fallback:
+            return "TierA_RGBA8Fallback";
+        default:
+            return "Unknown";
+    }
+}
+
+static bool HDArray_HasTexStorage3D()
+{
+#if defined(USE_GLES) || defined(XUO_GLES_DESKTOP) || defined(XUO_GL_RUNTIME)
+    return _xuo_glTexStorage3D != nullptr;
+#elif defined(USE_GL3W)
+    return glTexStorage3D != nullptr;
+#else
+    return false;
+#endif
+}
+
+static void HDArray_ApplyEnvModeIfUnset()
+{
+    if (s_hdArray.modeEnvChecked)
+    {
+        return;
+    }
+    s_hdArray.modeEnvChecked = true;
+    const char *envMode = getenv("XUO_HD_ARRAY_MODE");
+    if (envMode == nullptr || envMode[0] == '\0')
+    {
+        return;
+    }
+    if (strcmp(envMode, "tier_b") == 0 || strcmp(envMode, "tierb") == 0)
+    {
+        s_hdArray.mode = HDArrayBudgetMode_TierB_Compressed;
+    }
+    else if (strcmp(envMode, "rgba8") == 0 || strcmp(envMode, "fallback") == 0)
+    {
+        s_hdArray.mode = HDArrayBudgetMode_TierA_RGBA8Fallback;
+    }
+    else if (strcmp(envMode, "tier_a") == 0 || strcmp(envMode, "tiera") == 0)
+    {
+        s_hdArray.mode = HDArrayBudgetMode_TierA_Compressed;
+    }
+}
+
+static void HDArray_OnOwnerEvict(void *owner, int8_t tier, int layer, uint32_t generation)
+{
+    (void)tier;
+    (void)layer;
+    (void)generation;
+    auto *tex = static_cast<CRenderTexture *>(owner);
+    if (tex != nullptr)
+    {
+        tex->InvalidateHDArraySlot();
+    }
+}
+
+static void Render_HDArrayInitCaps()
+{
+    HDArray_ApplyEnvModeIfUnset();
+    GLint maxLayers = 2048;
+    if (glctx_caps_get()->has_sampler_array)
+    {
+        GL_CHECK(glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &maxLayers));
+    }
+    s_hdArray.maxArrayLayers = (maxLayers > 0) ? uint32_t(maxLayers) : 0u;
+    s_hdArray.currentFrameId = 1;
+
+    if (artarray_log_enabled())
+    {
+        const HDArrayBudgetPlan tierA =
+            HDArray_BuildBudgetPlan(HDArrayBudgetMode_TierA_Compressed, s_hdArray.maxArrayLayers);
+        const HDArrayBudgetPlan tierB =
+            HDArray_BuildBudgetPlan(HDArrayBudgetMode_TierB_Compressed, s_hdArray.maxArrayLayers);
+        const HDArrayBudgetPlan rgba8 =
+            HDArray_BuildBudgetPlan(HDArrayBudgetMode_TierA_RGBA8Fallback, s_hdArray.maxArrayLayers);
+        fprintf(
+            stderr,
+            "[artarray] hd-buckets ready mode=%s maxLayers=%u allocatedTiers=0 hdVram=0B (lazy) "
+            "plans: TierA_BC3=%.1fMB(base)/%.1fMB(mipped) TierB_BC3=%.1fMB(mipped) "
+            "RGBA8=%.1fMB(base) hardCap=%.1fMB\n",
+            HDArray_ModeName(s_hdArray.mode),
+            (unsigned int)s_hdArray.maxArrayLayers,
+            double(tierA.totalBaseBytesAll3Arrays) / 1000000.0,
+            double(tierA.totalMippedBytesAll3Arrays) / 1000000.0,
+            double(tierB.totalMippedBytesAll3Arrays) / 1000000.0,
+            double(rgba8.totalBaseBytesAll3Arrays) / 1000000.0,
+            double(HD_ARRAY_TIER_A_VRAM_CAP_BYTES) / 1000000.0);
+    }
+}
+
+static void Render_HDArrayOnEndFrame()
+{
+    s_hdArray.currentFrameId++;
+}
+
+static bool HDArray_AllocateTier(
+    int8_t tier, bool wantCompressed, const uint32_t desiredFormats[HDArrayChannel_Count])
+{
+    if (tier < 0 || tier >= HDArrayTier_Count || g_render.shutdown ||
+        !glctx_caps_get()->has_sampler_array || s_hdArray.maxArrayLayers == 0u)
+    {
+        return false;
+    }
+
+    HDArray_ApplyEnvModeIfUnset();
+    // Honor explicit RGBA8 fallback mode (XUO_HD_ARRAY_MODE=rgba8): never silently
+    // allocate compressed BC3 arrays when RGBA8 fallback was explicitly selected.
+    if (s_hdArray.mode == HDArrayBudgetMode_TierA_RGBA8Fallback && wantCompressed)
+    {
+        return false;
+    }
+
+    uint32_t resolvedFormats[HDArrayChannel_Count] = { GL_RGBA8, GL_RGBA8, GL_RGBA8 };
+    if (wantCompressed)
+    {
+        for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+        {
+            resolvedFormats[ch] =
+                (desiredFormats[ch] != 0u) ? desiredFormats[ch] : uint32_t(GL_COMPRESSED_RGBA_S3TC_DXT5_EXT);
+        }
+    }
+
+    HDTierGpuBucket &bucket = s_hdArray.buckets[tier];
+    if (bucket.allocated)
+    {
+        if (bucket.compressed != wantCompressed)
+        {
+            return false;
+        }
+        for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+        {
+            if (bucket.internalFormats[ch] != resolvedFormats[ch])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (bucket.failed)
+    {
+        return false;
+    }
+
+    const HDArrayBudgetMode effectiveMode =
+        wantCompressed ? ((s_hdArray.mode == HDArrayBudgetMode_TierB_Compressed)
+                              ? HDArrayBudgetMode_TierB_Compressed
+                              : HDArrayBudgetMode_TierA_Compressed)
+                       : HDArrayBudgetMode_TierA_RGBA8Fallback;
+    const HDArrayBudgetPlan plan = HDArray_BuildBudgetPlan(effectiveMode, s_hdArray.maxArrayLayers);
+    const HDArrayTierSpec &spec = plan.tiers[tier];
+    if (spec.layers == 0u || spec.bucketSize == 0u)
+    {
+        bucket.failed = true;
+        return false;
+    }
+
+    // Always enforce the active mode's hard VRAM cap (e.g. never raise Tier B's 750 MB cap to 1.5 GB)
+    const uint64_t activeHardCap = HDArray_ActiveHardVramCapBytes(s_hdArray.mode);
+    const uint64_t tierBytesAll3 = spec.mippedBytesPerArray * uint64_t(HDArrayChannel_Count);
+    if (s_hdArray.trackedArrayVramBytes + s_hdArray.trackedStandaloneVramBytes + tierBytesAll3 >
+        activeHardCap)
+    {
+        Warning(
+            Renderer,
+            "HD array tier %u (%ux%u x %u) would exceed hard VRAM cap (%llu > %llu bytes); falling back to 2D",
+            (unsigned int)tier,
+            (unsigned int)spec.bucketSize,
+            (unsigned int)spec.bucketSize,
+            (unsigned int)spec.layers,
+            (unsigned long long)(s_hdArray.trackedArrayVramBytes +
+                                 s_hdArray.trackedStandaloneVramBytes + tierBytesAll3),
+            (unsigned long long)activeHardCap);
+        bucket.failed = true;
+        return false;
+    }
+
+    // Flush any stale GL error before checking allocation success
+    while (glGetError() != GL_NO_ERROR)
+    {
+    }
+
+    GLint savedActive = GL_TEXTURE0;
+    GL_CHECK(glGetIntegerv(GL_ACTIVE_TEXTURE, &savedActive));
+
+    const bool useTexStorage3D = HDArray_HasTexStorage3D();
+    bool allocOk = true;
+    texture_handle_t created[HDArrayChannel_Count] = {
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+    };
+
+    for (int ch = 0; ch < HDArrayChannel_Count && allocOk; ++ch)
+    {
+        const GLenum fmt = GLenum(resolvedFormats[ch]);
+
+        GLuint tex = 0;
+        GL_CHECK(glGenTextures(1, &tex));
+        if (tex == 0)
+        {
+            allocOk = false;
+            break;
+        }
+        created[ch] = tex;
+        GL_CHECK(glActiveTexture(GL_TEXTURE1 + ch));
+        GL_CHECK(glBindTexture(GL_TEXTURE_2D_ARRAY, tex));
+
+        if (useTexStorage3D)
+        {
+            glTexStorage3D(
+                GL_TEXTURE_2D_ARRAY,
+                GLsizei(spec.mipLevels),
+                fmt,
+                GLsizei(spec.bucketSize),
+                GLsizei(spec.bucketSize),
+                GLsizei(spec.layers));
+        }
+        else
+        {
+            uint32_t mipDim = spec.bucketSize;
+            for (uint32_t level = 0; level < spec.mipLevels; ++level)
+            {
+                if (wantCompressed)
+                {
+                    const GLsizei imgBytes =
+                        GLsizei(HDArray_CalcBC3LevelBytes(mipDim, mipDim) * uint64_t(spec.layers));
+                    glCompressedTexImage3D(
+                        GL_TEXTURE_2D_ARRAY,
+                        GLint(level),
+                        fmt,
+                        GLsizei(mipDim),
+                        GLsizei(mipDim),
+                        GLsizei(spec.layers),
+                        0,
+                        imgBytes,
+                        nullptr);
+                }
+                else
+                {
+                    glTexImage3D(
+                        GL_TEXTURE_2D_ARRAY,
+                        GLint(level),
+                        GL_RGBA8,
+                        GLsizei(mipDim),
+                        GLsizei(mipDim),
+                        GLsizei(spec.layers),
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        nullptr);
+                }
+                if (mipDim > 1u)
+                {
+                    mipDim >>= 1u;
+                }
+            }
+        }
+
+        if (glGetError() != GL_NO_ERROR)
+        {
+            allocOk = false;
+            break;
+        }
+
+        GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0));
+        GL_CHECK(glTexParameteri(
+            GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, GLint(spec.mipLevels - 1u)));
+        GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        GL_CHECK(glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+        GL_CHECK(glTexParameteri(
+            GL_TEXTURE_2D_ARRAY,
+            GL_TEXTURE_MIN_FILTER,
+            (spec.mipLevels > 1u) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR));
+    }
+
+    GL_CHECK(glActiveTexture(GLenum(savedActive)));
+    RenderState_InvalidateArrayUnits();
+
+    if (!allocOk)
+    {
+        for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+        {
+            if (created[ch] != RENDER_TEXTUREHANDLE_INVALID && created[ch] != 0)
+            {
+                GL_CHECK(glDeleteTextures(1, &created[ch]));
+            }
+        }
+        bucket.failed = true;
+        Warning(
+            Renderer,
+            "HD array tier %u (%ux%u x %u, compressed=%d) allocation failed; falling back to 2D",
+            (unsigned int)tier,
+            (unsigned int)spec.bucketSize,
+            (unsigned int)spec.bucketSize,
+            (unsigned int)spec.layers,
+            wantCompressed ? 1 : 0);
+        return false;
+    }
+
+    bucket.allocated = true;
+    bucket.compressed = wantCompressed;
+    bucket.bucketSize = spec.bucketSize;
+    bucket.mipLevels = spec.mipLevels;
+    bucket.layers = spec.layers;
+    bucket.allocatedVramBytes = tierBytesAll3;
+    for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+    {
+        bucket.arrays[ch] = created[ch];
+        bucket.internalFormats[ch] = resolvedFormats[ch];
+    }
+    bucket.lru.Init(tier, spec.layers);
+    s_hdArray.trackedArrayVramBytes += tierBytesAll3;
+
+    if (artarray_log_enabled())
+    {
+        fprintf(
+            stderr,
+            "[artarray] alloc hd-tier=%d size=%ux%u layers=%u mips=%u compressed=%d "
+            "storage=%s arrays=(%u,%u,%u) vram=%.2fMB totalVram=%.2fMB\n",
+            int(tier),
+            (unsigned int)bucket.bucketSize,
+            (unsigned int)bucket.bucketSize,
+            (unsigned int)bucket.layers,
+            (unsigned int)bucket.mipLevels,
+            bucket.compressed ? 1 : 0,
+            useTexStorage3D ? "glTexStorage3D" : "glTexImage3D",
+            (unsigned int)bucket.arrays[HDArrayChannel_Albedo],
+            (unsigned int)bucket.arrays[HDArrayChannel_Normal],
+            (unsigned int)bucket.arrays[HDArrayChannel_Emissive],
+            double(tierBytesAll3) / 1000000.0,
+            double(s_hdArray.trackedArrayVramBytes + s_hdArray.trackedStandaloneVramBytes) /
+                1000000.0);
+    }
+
+    return true;
+}
+
+void Render_HDArrayShutdown()
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDArrayShutdown();
+        return;
+    }
+#endif
+    if (g_renderCmdList != nullptr && g_renderCmdList->immediateMode)
+    {
+        RenderBatch_Flush(&g_renderCmdList->state);
+    }
+
+    uint32_t allocatedMask = 0;
+    uint64_t totalEvictions = 0;
+    uint64_t totalPinSkips = 0;
+    uint32_t totalActive = 0;
+    for (int i = 0; i < HDArrayTier_Count; ++i)
+    {
+        HDTierGpuBucket &b = s_hdArray.buckets[i];
+        if (b.allocated)
+        {
+            allocatedMask |= (1u << i);
+            totalEvictions += b.lru.Evictions();
+            totalPinSkips += b.lru.SameFramePinSkips();
+            totalActive += b.lru.ActiveCount();
+        }
+    }
+
+    if (artarray_log_enabled())
+    {
+        fprintf(
+            stderr,
+            "[artarray] hd-shutdown mode=%s allocatedMask=0x%x activeSlots=%u evictions=%llu "
+            "pinSkips=%llu standaloneFallbacks=%llu arrayVram=%lluB standaloneVram=%lluB cap=%lluB\n",
+            HDArray_ModeName(s_hdArray.mode),
+            (unsigned int)allocatedMask,
+            (unsigned int)totalActive,
+            (unsigned long long)totalEvictions,
+            (unsigned long long)totalPinSkips,
+            (unsigned long long)s_hdArray.standaloneFallbacks,
+            (unsigned long long)s_hdArray.trackedArrayVramBytes,
+            (unsigned long long)s_hdArray.trackedStandaloneVramBytes,
+            (unsigned long long)HDArray_ActiveHardVramCapBytes(s_hdArray.mode));
+    }
+
+    for (int i = 0; i < HDArrayTier_Count; ++i)
+    {
+        HDTierGpuBucket &b = s_hdArray.buckets[i];
+        b.lru.InvalidateAll(HDArray_OnOwnerEvict);
+        b.lru.Reset();
+        if (!g_render.shutdown && g_render.context != nullptr)
+        {
+            for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+            {
+                if (b.arrays[ch] != RENDER_TEXTUREHANDLE_INVALID && b.arrays[ch] != 0)
+                {
+                    GL_CHECK(glDeleteTextures(1, &b.arrays[ch]));
+                }
+            }
+        }
+        b.allocated = false;
+        b.failed = false;
+        b.bucketSize = 0;
+        b.mipLevels = 1;
+        b.layers = 0;
+        b.allocatedVramBytes = 0;
+        for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+        {
+            b.arrays[ch] = RENDER_TEXTUREHANDLE_INVALID;
+            b.internalFormats[ch] = 0;
+        }
+    }
+    s_hdArray.trackedArrayVramBytes = 0;
+    if (!g_render.shutdown && g_render.context != nullptr)
+    {
+        RenderState_InvalidateArrayUnits();
+    }
+}
+
+void Render_HDArraySetBudgetMode(HDArrayBudgetMode mode)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDArraySetBudgetMode(mode);
+        return;
+    }
+#endif
+    s_hdArray.modeEnvChecked = true;
+    if (s_hdArray.mode == mode)
+    {
+        return;
+    }
+    // ADR-003 §3.6 #3: Explicitly destroy existing HD tier arrays BEFORE allowing
+    // allocation in the new mode so Tier A -> Tier B transitions never spike VRAM.
+    Render_HDArrayShutdown();
+    s_hdArray.mode = mode;
+    if (artarray_log_enabled())
+    {
+        fprintf(stderr, "[artarray] hd-mode switched -> %s\n", HDArray_ModeName(mode));
+    }
+}
+
+HDArrayBudgetMode Render_HDArrayGetBudgetMode()
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_HDArrayGetBudgetMode();
+    }
+#endif
+    HDArray_ApplyEnvModeIfUnset();
+    return s_hdArray.mode;
+}
+
+void Render_HDArrayGetTelemetry(HDArrayTelemetry *outTelemetry)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDArrayGetTelemetry(outTelemetry);
+        return;
+    }
+#endif
+    if (outTelemetry == nullptr)
+    {
+        return;
+    }
+    HDArray_ApplyEnvModeIfUnset();
+    HDArrayTelemetry t = {};
+    t.mode = s_hdArray.mode;
+    t.maxArrayLayers = s_hdArray.maxArrayLayers;
+    t.standaloneFallbacks = s_hdArray.standaloneFallbacks;
+    t.trackedArrayVramBytes = s_hdArray.trackedArrayVramBytes;
+    t.trackedStandaloneVramBytes = s_hdArray.trackedStandaloneVramBytes;
+    t.hardVramCapBytes = (s_hdArray.mode == HDArrayBudgetMode_TierB_Compressed)
+                             ? HD_ARRAY_TIER_B_VRAM_CAP_BYTES
+                             : HD_ARRAY_TIER_A_VRAM_CAP_BYTES;
+    for (int i = 0; i < HDArrayTier_Count; ++i)
+    {
+        const HDTierGpuBucket &b = s_hdArray.buckets[i];
+        if (b.allocated)
+        {
+            t.allocatedTiersMask |= (1u << i);
+            t.tierCapacity[i] = b.layers;
+            t.tierActive[i] = b.lru.ActiveCount();
+            t.evictions += b.lru.Evictions();
+            t.sameFramePinSkips += b.lru.SameFramePinSkips();
+        }
+    }
+    *outTelemetry = t;
+}
+
+bool Render_IsArtArrayTexture(texture_handle_t tex)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_IsArtArrayTexture(tex);
+    }
+#endif
+    if (tex == RENDER_TEXTUREHANDLE_INVALID || tex == 0)
+    {
+        return false;
+    }
+    if (tex == s_artArrayTexture)
+    {
+        return true;
+    }
+    for (int i = 0; i < HDArrayTier_Count; ++i)
+    {
+        if (s_hdArray.buckets[i].allocated &&
+            s_hdArray.buckets[i].arrays[HDArrayChannel_Albedo] == tex)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Render_GetPairedMaterialArrays(
+    texture_handle_t albedoArray,
+    texture_handle_t &outNormalArray,
+    texture_handle_t &outEmissiveArray)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_GetPairedMaterialArrays(albedoArray, outNormalArray, outEmissiveArray);
+        return;
+    }
+#endif
+    outNormalArray = RENDER_TEXTUREHANDLE_INVALID;
+    outEmissiveArray = RENDER_TEXTUREHANDLE_INVALID;
+    if (albedoArray == RENDER_TEXTUREHANDLE_INVALID || albedoArray == 0)
+    {
+        return;
+    }
+    for (int i = 0; i < HDArrayTier_Count; ++i)
+    {
+        const HDTierGpuBucket &b = s_hdArray.buckets[i];
+        if (b.allocated && b.arrays[HDArrayChannel_Albedo] == albedoArray)
+        {
+            outNormalArray = b.arrays[HDArrayChannel_Normal];
+            outEmissiveArray = b.arrays[HDArrayChannel_Emissive];
+            return;
+        }
+    }
+}
+
+void Render_HDTrackStandaloneVram(int64_t deltaBytes)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDTrackStandaloneVram(deltaBytes);
+        return;
+    }
+#endif
+    if (deltaBytes >= 0)
+    {
+        s_hdArray.trackedStandaloneVramBytes += uint64_t(deltaBytes);
+    }
+    else
+    {
+        const uint64_t sub = uint64_t(-deltaBytes);
+        s_hdArray.trackedStandaloneVramBytes =
+            (s_hdArray.trackedStandaloneVramBytes > sub)
+                ? (s_hdArray.trackedStandaloneVramBytes - sub)
+                : 0ULL;
+    }
+}
+
+bool Render_HDArrayCanAllocateVram(uint64_t neededBytes)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_HDArrayCanAllocateVram(neededBytes);
+    }
+#endif
+    HDArray_ApplyEnvModeIfUnset();
+    const uint64_t cap = HDArray_ActiveHardVramCapBytes(s_hdArray.mode);
+    const uint64_t used = s_hdArray.trackedArrayVramBytes + s_hdArray.trackedStandaloneVramBytes;
+    return used <= cap && neededBytes <= (cap - used);
+}
+
+void Render_HDArrayTouch(int8_t tier, int layer, CRenderTexture *owner, uint32_t generation)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDArrayTouch(tier, layer, owner, generation);
+        return;
+    }
+#endif
+    if (tier < 0 || tier >= HDArrayTier_Count || !s_hdArray.buckets[tier].allocated)
+    {
+        return;
+    }
+    s_hdArray.buckets[tier].lru.Touch(layer, owner, generation, s_hdArray.currentFrameId);
+}
+
+void Render_HDArrayRelease(int8_t tier, int layer, CRenderTexture *owner, uint32_t generation)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        RenderGPUDevice_HDArrayRelease(tier, layer, owner, generation);
+        return;
+    }
+#endif
+    if (tier < 0 || tier >= HDArrayTier_Count || !s_hdArray.buckets[tier].allocated)
+    {
+        return;
+    }
+    s_hdArray.buckets[tier].lru.Release(layer, owner, generation);
+}
+
+static void HDArray_UploadNeutralCompressedMip(
+    GLenum internalFormat,
+    HDArrayChannel channel,
+    uint32_t mipLevel,
+    int layer,
+    uint32_t uploadW,
+    uint32_t uploadH)
+{
+    const uint64_t byteCount = HDArray_CalcBC3LevelBytes(uploadW, uploadH);
+    const size_t numBlocks = size_t(byteCount / 16ULL);
+    uint8_t block[16];
+    HDArray_MakeNeutralBC3Block(channel, block);
+    std::vector<uint8_t> buf(size_t(byteCount), 0u);
+    for (size_t b = 0; b < numBlocks; ++b)
+    {
+        memcpy(buf.data() + b * 16u, block, 16u);
+    }
+    GL_CHECK(glCompressedTexSubImage3D(
+        GL_TEXTURE_2D_ARRAY,
+        GLint(mipLevel),
+        0,
+        0,
+        GLint(layer),
+        GLsizei(uploadW),
+        GLsizei(uploadH),
+        1,
+        internalFormat,
+        GLsizei(byteCount),
+        buf.data()));
+}
+
+HDArrayPlacement Render_HDArrayUpload(CRenderTexture *owner, const HDArrayUploadDesc &desc)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_HDArrayUpload(owner, desc);
+    }
+#endif
+    HDArrayPlacement place = {};
+    place.usedStandaloneFallback = true;
+
+    if (owner == nullptr || g_render.shutdown || art_array_off_by_env() ||
+        desc.physicalWidth == 0 || desc.physicalHeight == 0 || desc.mipCount == 0 ||
+        desc.albedoMips == nullptr || desc.albedoMips[0].data == nullptr)
+    {
+        s_hdArray.standaloneFallbacks++;
+        return place;
+    }
+
+    const int8_t tier = HDArray_SelectTierForSize(desc.physicalWidth, desc.physicalHeight);
+    if (tier == HDArrayTier_Invalid)
+    {
+        // > 512px sprites fall back cleanly to standalone 2D upload
+        s_hdArray.standaloneFallbacks++;
+        return place;
+    }
+
+    const uint32_t desiredFormats[HDArrayChannel_Count] = {
+        desc.internalFormatAlbedo,
+        desc.internalFormatNormal,
+        desc.internalFormatEmissive,
+    };
+    if (!HDArray_AllocateTier(tier, desc.compressed, desiredFormats))
+    {
+        s_hdArray.standaloneFallbacks++;
+        return place;
+    }
+
+    HDTierGpuBucket &bucket = s_hdArray.buckets[tier];
+    const HDMipLevelUpload *channelMips[HDArrayChannel_Count] = {
+        desc.albedoMips,
+        desc.normalMips,
+        desc.emissiveMips,
+    };
+
+    // Pre-validate compressed mip buffer sizes BEFORE touching the LRU allocator or GL state.
+    if (bucket.compressed)
+    {
+        const uint32_t providedLevels =
+            (desc.mipCount < bucket.mipLevels) ? desc.mipCount : bucket.mipLevels;
+        for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+        {
+            const HDMipLevelUpload *mips = channelMips[ch];
+            if (mips == nullptr || mips[0].data == nullptr)
+            {
+                continue;
+            }
+            uint32_t bucketMipDim = bucket.bucketSize;
+            for (uint32_t m = 0; m < providedLevels; ++m)
+            {
+                const HDMipLevelUpload &mip = mips[m];
+                uint32_t uploadW = 0;
+                uint32_t uploadH = 0;
+                HDArray_CalcCompressedMipUploadRect(
+                    (mip.paddedWidth > 0u) ? mip.paddedWidth : mip.width,
+                    (mip.paddedHeight > 0u) ? mip.paddedHeight : mip.height,
+                    bucketMipDim,
+                    uploadW,
+                    uploadH);
+                const uint64_t expectedBytes = HDArray_CalcBC3LevelBytes(uploadW, uploadH);
+                if (mip.data == nullptr || uint64_t(mip.dataSize) != expectedBytes)
+                {
+                    s_hdArray.standaloneFallbacks++;
+                    return place;
+                }
+                if (bucketMipDim > 1u)
+                {
+                    bucketMipDim >>= 1u;
+                }
+            }
+        }
+    }
+
+    // Flush any pending batch BEFORE mutating a live tier bucket or modifying unit 1..3 bindings
+    if (g_renderCmdList != nullptr && g_renderCmdList->immediateMode)
+    {
+        RenderBatch_Flush(&g_renderCmdList->state);
+    }
+
+    int layer = -1;
+    uint32_t generation = 0;
+    bool evicted = false;
+    if (!bucket.lru.AllocateOrEvict(
+            owner, s_hdArray.currentFrameId, HDArray_OnOwnerEvict, layer, generation, evicted))
+    {
+        // Single-frame overflow: all slots in this tier are pinned to currentFrameId.
+        // Fall back gracefully to standalone 2D upload without corrupting pending batches.
+        s_hdArray.standaloneFallbacks++;
+        if (artarray_log_enabled())
+        {
+            fprintf(
+                stderr,
+                "[artarray] hd-tier=%d all %u slots pinned in frame=%llu -> standalone 2D fallback\n",
+                int(tier),
+                (unsigned int)bucket.layers,
+                (unsigned long long)s_hdArray.currentFrameId);
+        }
+        return place;
+    }
+
+    const HDArrayBlockPadding pad =
+        HDArray_ComputeBlockPadding(desc.physicalWidth, desc.physicalHeight, bucket.bucketSize);
+
+    GLint savedActive = GL_TEXTURE0;
+    GL_CHECK(glGetIntegerv(GL_ACTIVE_TEXTURE, &savedActive));
+    GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+
+    for (int ch = 0; ch < HDArrayChannel_Count; ++ch)
+    {
+        const HDArrayChannel channel = HDArrayChannel(ch);
+        const HDMipLevelUpload *mips = channelMips[ch];
+        const bool hasChannelData = (mips != nullptr && mips[0].data != nullptr);
+
+        GL_CHECK(glActiveTexture(GL_TEXTURE1 + ch));
+        GL_CHECK(glBindTexture(GL_TEXTURE_2D_ARRAY, bucket.arrays[ch]));
+
+        if (bucket.compressed)
+        {
+            // Upload pre-baked KTX2 mip levels via glCompressedTexSubImage3D (NEVER glGenerateMipmap!).
+            // For omitted _n/_e channels or trailing mips when desc.mipCount < bucket.mipLevels,
+            // deterministically upload valid neutral BC3/DXT5nm blocks so neither stale VRAM
+            // from evicted sprites nor uninitialized mips can ever be sampled.
+            const uint32_t providedLevels =
+                hasChannelData
+                    ? ((desc.mipCount < bucket.mipLevels) ? desc.mipCount : bucket.mipLevels)
+                    : 0u;
+            uint32_t bucketMipDim = bucket.bucketSize;
+            uint32_t mipW = desc.physicalWidth;
+            uint32_t mipH = desc.physicalHeight;
+            for (uint32_t m = 0; m < bucket.mipLevels; ++m)
+            {
+                if (m < providedLevels)
+                {
+                    const HDMipLevelUpload &mip = mips[m];
+                    uint32_t uploadW = 0;
+                    uint32_t uploadH = 0;
+                    HDArray_CalcCompressedMipUploadRect(
+                        (mip.paddedWidth > 0u) ? mip.paddedWidth : mip.width,
+                        (mip.paddedHeight > 0u) ? mip.paddedHeight : mip.height,
+                        bucketMipDim,
+                        uploadW,
+                        uploadH);
+                    GL_CHECK(glCompressedTexSubImage3D(
+                        GL_TEXTURE_2D_ARRAY,
+                        GLint(m),
+                        0,
+                        0,
+                        GLint(layer),
+                        GLsizei(uploadW),
+                        GLsizei(uploadH),
+                        1,
+                        GLenum(bucket.internalFormats[ch]),
+                        GLsizei(mip.dataSize),
+                        mip.data));
+                }
+                else
+                {
+                    uint32_t uploadW = 0;
+                    uint32_t uploadH = 0;
+                    HDArray_CalcCompressedMipUploadRect(
+                        mipW, mipH, bucketMipDim, uploadW, uploadH);
+                    HDArray_UploadNeutralCompressedMip(
+                        GLenum(bucket.internalFormats[ch]),
+                        channel,
+                        m,
+                        layer,
+                        uploadW,
+                        uploadH);
+                }
+
+                if (bucketMipDim > 1u)
+                {
+                    bucketMipDim >>= 1u;
+                }
+                if (mipW > 1u)
+                {
+                    mipW >>= 1u;
+                }
+                if (mipH > 1u)
+                {
+                    mipH >>= 1u;
+                }
+            }
+        }
+        else
+        {
+            // Uncompressed RGBA8 upload into GL_LINEAR bucket:
+            // ALWAYS include at least a +1 edge-clamped gutter when src < bucketSize
+            // (even for 4px-aligned sprites like 88x88) and explicitly fill omitted
+            // _n/_e channels with ADR-003 §3.1 neutral defaults (flat normal / zero emissive).
+            const uint32_t srcW = desc.physicalWidth;
+            const uint32_t srcH = desc.physicalHeight;
+            uint32_t dstW = 0;
+            uint32_t dstH = 0;
+            HDArray_CalcUncompressedGutterRect(srcW, srcH, bucket.bucketSize, dstW, dstH);
+
+            if (!hasChannelData)
+            {
+                const uint32_t fillPixel = HDArray_NeutralRgba8Pixel(channel);
+                std::vector<uint32_t> neutral(size_t(dstW) * size_t(dstH), fillPixel);
+                GL_CHECK(glTexSubImage3D(
+                    GL_TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    GLint(layer),
+                    GLsizei(dstW),
+                    GLsizei(dstH),
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    neutral.data()));
+            }
+            else if (dstW == srcW && dstH == srcH)
+            {
+                GL_CHECK(glTexSubImage3D(
+                    GL_TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    GLint(layer),
+                    GLsizei(srcW),
+                    GLsizei(srcH),
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    mips[0].data));
+            }
+            else
+            {
+                std::vector<uint32_t> padded(size_t(dstW) * size_t(dstH), 0u);
+                const auto *src = static_cast<const uint32_t *>(mips[0].data);
+                for (uint32_t y = 0; y < dstH; ++y)
+                {
+                    const uint32_t sy = (y < srcH) ? y : (srcH - 1u);
+                    const uint32_t *srcRow = src + size_t(sy) * size_t(srcW);
+                    uint32_t *dstRow = padded.data() + size_t(y) * size_t(dstW);
+                    for (uint32_t x = 0; x < dstW; ++x)
+                    {
+                        const uint32_t sx = (x < srcW) ? x : (srcW - 1u);
+                        dstRow[x] = srcRow[sx];
+                    }
+                }
+                GL_CHECK(glTexSubImage3D(
+                    GL_TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    GLint(layer),
+                    GLsizei(dstW),
+                    GLsizei(dstH),
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    padded.data()));
+            }
+        }
+    }
+
+    GL_CHECK(glActiveTexture(GLenum(savedActive)));
+    RenderState_InvalidateArrayUnits();
+
+    place.tier = tier;
+    place.layer = layer;
+    place.generation = generation;
+    place.albedoArray = bucket.arrays[HDArrayChannel_Albedo];
+    place.normalArray = bucket.arrays[HDArrayChannel_Normal];
+    place.emissiveArray = bucket.arrays[HDArrayChannel_Emissive];
+    place.artU = pad.artU;
+    place.artV = pad.artV;
+    place.usedStandaloneFallback = false;
+    return place;
+}
+
+texture_handle_t Render_CreateTexture2DRGBA8(uint32_t width, uint32_t height, const void *rgbaPixels)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_CreateTexture2DRGBA8(width, height, rgbaPixels);
+    }
+#endif
+    if (g_render.shutdown || g_render.context == nullptr || width == 0u || height == 0u)
+    {
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+
+    GLint savedTex = 0;
+    GL_CHECK(glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex));
+
+    texture_handle_t tex = RENDER_TEXTUREHANDLE_INVALID;
+    GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+    GL_CHECK(glGenTextures(1, &tex));
+    if (tex == 0)
+    {
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+    GLTextureTracker_OnBind("CreateTexture2DRGBA8", tex);
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, tex));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+    GL_CHECK(glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        GLsizei(width),
+        GLsizei(height),
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        rgbaPixels));
+
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, GLuint(savedTex)));
+    return tex;
+}
+
+texture_handle_t Render_CreateTexture2DCompressed(
+    uint32_t width,
+    uint32_t height,
+    uint32_t internalFormat,
+    const HDMipLevelUpload *mips,
+    uint32_t mipCount)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_CreateTexture2DCompressed(
+            width, height, internalFormat, mips, mipCount);
+    }
+#endif
+    if (g_render.shutdown || g_render.context == nullptr || width == 0u || height == 0u ||
+        mips == nullptr || mipCount == 0u)
+    {
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+
+    GLint savedTex = 0;
+    GL_CHECK(glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex));
+
+    texture_handle_t tex = RENDER_TEXTUREHANDLE_INVALID;
+    GL_CHECK(glGenTextures(1, &tex));
+    if (tex == 0)
+    {
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+    GLTextureTracker_OnBind("CreateTexture2DCompressed", tex);
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, tex));
+
+    const GLenum fmt =
+        (internalFormat != 0u) ? GLenum(internalFormat) : GLenum(GL_COMPRESSED_RGBA_S3TC_DXT5_EXT);
+    uint32_t uploaded = 0;
+    for (uint32_t m = 0; m < mipCount; ++m)
+    {
+        const HDMipLevelUpload &mip = mips[m];
+        if (mip.data == nullptr || mip.dataSize == 0u)
+        {
+            break;
+        }
+        const uint32_t mw = (mip.paddedWidth > 0u) ? mip.paddedWidth : HDArray_AlignBlock4(mip.width);
+        const uint32_t mh = (mip.paddedHeight > 0u) ? mip.paddedHeight : HDArray_AlignBlock4(mip.height);
+        GL_CHECK(glCompressedTexImage2D(
+            GL_TEXTURE_2D,
+            GLint(m),
+            fmt,
+            GLsizei(mw),
+            GLsizei(mh),
+            0,
+            GLsizei(mip.dataSize),
+            mip.data));
+        ++uploaded;
+    }
+
+    if (uploaded == 0u)
+    {
+        GL_CHECK(glDeleteTextures(1, &tex));
+        GL_CHECK(glBindTexture(GL_TEXTURE_2D, GLuint(savedTex)));
+        return RENDER_TEXTUREHANDLE_INVALID;
+    }
+
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, GLint(uploaded - 1u)));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+    GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+    GL_CHECK(glTexParameteri(
+        GL_TEXTURE_2D,
+        GL_TEXTURE_MIN_FILTER,
+        (uploaded > 1u) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR));
+
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, GLuint(savedTex)));
+    return tex;
 }
 
 
@@ -1664,6 +3279,712 @@ void Render_ResetCmdList(RenderCmdList *cmdList, RenderState state)
 
     cmdList->remainingSize = cmdList->size;
     cmdList->state = state;
+}
+
+struct FrameTimeRing
+{
+    double samples[RENDER_CPU_FRAME_RING_CAPACITY];
+    uint32_t writeIdx = 0;
+    uint32_t ringCount = 0;
+    uint32_t totalSamples = 0;
+    double sumMs = 0.0;
+    double maxMs = 0.0;
+
+    void Record(double ms)
+    {
+        samples[writeIdx] = ms;
+        writeIdx = (writeIdx + 1) % RENDER_CPU_FRAME_RING_CAPACITY;
+        if (ringCount < RENDER_CPU_FRAME_RING_CAPACITY)
+        {
+            ringCount++;
+        }
+        totalSamples++;
+        sumMs += ms;
+        if (ms > maxMs)
+        {
+            maxMs = ms;
+        }
+    }
+
+    void Compute(
+        double *scratch,
+        uint32_t *outSamples,
+        double *outAvgMs,
+        double *outP95Ms,
+        double *outMaxMs) const
+    {
+        if (outSamples != nullptr)
+        {
+            *outSamples = totalSamples;
+        }
+        if (totalSamples == 0 || ringCount == 0)
+        {
+            *outAvgMs = 0.0;
+            *outP95Ms = 0.0;
+            *outMaxMs = 0.0;
+            return;
+        }
+
+        *outAvgMs = sumMs / double(totalSamples);
+        *outMaxMs = maxMs;
+
+        memcpy(scratch, samples, sizeof(double) * ringCount);
+        size_t p95Idx = ((size_t(ringCount) * 95 + 99) / 100) - 1;
+        if (p95Idx >= ringCount)
+        {
+            p95Idx = ringCount - 1;
+        }
+        std::nth_element(scratch, scratch + p95Idx, scratch + ringCount);
+        *outP95Ms = scratch[p95Idx];
+    }
+
+    void Reset()
+    {
+        writeIdx = 0;
+        ringCount = 0;
+        totalSamples = 0;
+        sumMs = 0.0;
+        maxMs = 0.0;
+    }
+};
+
+static FrameTimeRing s_wallFrameRing;
+static FrameTimeRing s_cpuFrameRing;
+static FrameTimeRing s_gpuFrameRing;
+static double s_frameTimeScratch[RENDER_CPU_FRAME_RING_CAPACITY];
+
+// ---------------------------------------------------------------------------
+// Opt-in non-blocking ping-pong GL_TIME_ELAPSED GPU timer queries
+// (XUO_GPU_TIMER=1). Zero overhead when unset; never stalls with synchronous
+// waits (polls GL_QUERY_RESULT_AVAILABLE on prior frames in FIFO order).
+// ---------------------------------------------------------------------------
+static constexpr uint32_t GPU_TIMER_RING_SIZE = 4;
+static bool s_gpuTimerInitialized = false;
+static bool s_gpuTimerEnabled = false;
+static bool s_gpuQueryActive = false;
+static GLuint s_gpuQueries[GPU_TIMER_RING_SIZE] = { 0, 0, 0, 0 };
+static bool s_gpuSlotPending[GPU_TIMER_RING_SIZE] = { false, false, false, false };
+static uint32_t s_gpuWriteSlot = 0;
+static uint32_t s_gpuReadSlot = 0;
+static uint32_t s_gpuPendingCount = 0;
+static uint32_t s_gpuDroppedFrames = 0;
+static double s_gpuLastFrameMs = 0.0;
+static uint64_t s_gpuWindowCounter = 0;
+
+static bool GpuTimerProcsAvailable()
+{
+#if defined(USE_GLES) || defined(XUO_GLES_DESKTOP) || defined(XUO_GL_RUNTIME)
+    return _xuo_glGenQueries != nullptr && _xuo_glDeleteQueries != nullptr &&
+           _xuo_glBeginQuery != nullptr && _xuo_glEndQuery != nullptr &&
+           _xuo_glGetQueryObjectui64v != nullptr;
+#elif defined(USE_GL3W)
+    return glGenQueries != nullptr && glDeleteQueries != nullptr && glBeginQuery != nullptr &&
+           glEndQuery != nullptr && glGetQueryObjectui64v != nullptr;
+#else
+    return false;
+#endif
+}
+
+static bool GpuTimerEnvEnabled()
+{
+    const char *v = getenv("XUO_GPU_TIMER");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+static void Render_GpuTimerEnsureInit()
+{
+    if (s_gpuTimerInitialized)
+    {
+        return;
+    }
+    s_gpuTimerInitialized = true;
+    if (!GpuTimerEnvEnabled())
+    {
+        s_gpuTimerEnabled = false;
+        return;
+    }
+    if (!GpuTimerProcsAvailable())
+    {
+        Warning(
+            Renderer,
+            "XUO_GPU_TIMER=1 requested, but GL timer-query entry points are unavailable on this driver");
+        s_gpuTimerEnabled = false;
+        return;
+    }
+    GL_CHECK(glGenQueries(GPU_TIMER_RING_SIZE, s_gpuQueries));
+    for (uint32_t i = 0; i < GPU_TIMER_RING_SIZE; ++i)
+    {
+        s_gpuSlotPending[i] = false;
+    }
+    s_gpuWriteSlot = 0;
+    s_gpuReadSlot = 0;
+    s_gpuPendingCount = 0;
+    s_gpuDroppedFrames = 0;
+    s_gpuLastFrameMs = 0.0;
+    s_gpuQueryActive = false;
+    s_gpuWindowCounter = SDL_GetPerformanceCounter();
+    s_gpuTimerEnabled = true;
+    Info(
+        Renderer,
+        "GPU timer queries enabled (XUO_GPU_TIMER=1, ping-pong ring=%u, non-blocking GL_TIME_ELAPSED)",
+        GPU_TIMER_RING_SIZE);
+}
+
+static void Render_GpuTimerPollCompleted()
+{
+    if (!s_gpuTimerEnabled || s_gpuPendingCount == 0)
+    {
+        return;
+    }
+    while (s_gpuPendingCount > 0 && s_gpuSlotPending[s_gpuReadSlot])
+    {
+        GLuint64 available = 0;
+        GL_CHECK(glGetQueryObjectui64v(
+            s_gpuQueries[s_gpuReadSlot], GL_QUERY_RESULT_AVAILABLE, &available));
+        if (available == 0)
+        {
+            break; // Never stall waiting for an in-flight GPU frame
+        }
+        GLuint64 elapsedNs = 0;
+        GL_CHECK(glGetQueryObjectui64v(s_gpuQueries[s_gpuReadSlot], GL_QUERY_RESULT, &elapsedNs));
+        const double gpuMs = double(elapsedNs) / 1000000.0;
+        s_gpuLastFrameMs = gpuMs;
+        s_gpuFrameRing.Record(gpuMs);
+        s_gpuSlotPending[s_gpuReadSlot] = false;
+        s_gpuReadSlot = (s_gpuReadSlot + 1) % GPU_TIMER_RING_SIZE;
+        --s_gpuPendingCount;
+    }
+}
+
+bool Render_GpuTimerEnabled()
+{
+    return s_gpuTimerEnabled;
+}
+
+void Render_GpuTimerBeginFrame()
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
+    Render_GpuTimerEnsureInit();
+    if (!s_gpuTimerEnabled || s_gpuQueryActive || g_render.shutdown)
+    {
+        return;
+    }
+    if (s_gpuSlotPending[s_gpuWriteSlot])
+    {
+        // All ring slots are still in flight on the GPU; skip rather than stalling.
+        ++s_gpuDroppedFrames;
+        return;
+    }
+    GL_CHECK(glBeginQuery(GL_TIME_ELAPSED, s_gpuQueries[s_gpuWriteSlot]));
+    s_gpuQueryActive = true;
+}
+
+void Render_GpuTimerEndFrame()
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
+    if (!s_gpuTimerEnabled || !s_gpuQueryActive || g_render.shutdown)
+    {
+        return;
+    }
+    GL_CHECK(glEndQuery(GL_TIME_ELAPSED));
+    s_gpuQueryActive = false;
+    s_gpuSlotPending[s_gpuWriteSlot] = true;
+    s_gpuWriteSlot = (s_gpuWriteSlot + 1) % GPU_TIMER_RING_SIZE;
+    ++s_gpuPendingCount;
+}
+
+static void Render_GpuTimerOnSwapPre()
+{
+    if (!s_gpuTimerEnabled)
+    {
+        return;
+    }
+    Render_GpuTimerEndFrame();
+    Render_GpuTimerPollCompleted();
+
+    static const uint64_t perfFreq = SDL_GetPerformanceFrequency();
+    if (perfFreq == 0)
+    {
+        return;
+    }
+    const uint64_t now = SDL_GetPerformanceCounter();
+    const double elapsedMs = double(now - s_gpuWindowCounter) * 1000.0 / double(perfFreq);
+    if (elapsedMs >= 5000.0)
+    {
+        uint32_t samples = 0;
+        double avgMs = 0.0;
+        double p95Ms = 0.0;
+        double maxMs = 0.0;
+        s_gpuFrameRing.Compute(s_frameTimeScratch, &samples, &avgMs, &p95Ms, &maxMs);
+        printf(
+            "[gpu] %.1fms: samples=%u gpu avg=%.3fms p95=%.3fms max=%.3fms last=%.3fms "
+            "(pending=%u dropped=%u)\n",
+            elapsedMs,
+            (unsigned int)samples,
+            avgMs,
+            p95Ms,
+            maxMs,
+            s_gpuLastFrameMs,
+            (unsigned int)s_gpuPendingCount,
+            (unsigned int)s_gpuDroppedFrames);
+        fflush(stdout);
+        s_gpuFrameRing.Reset();
+        s_gpuDroppedFrames = 0;
+        s_gpuWindowCounter = now;
+    }
+}
+
+static void Render_GpuTimerOnSwapPost()
+{
+    if (!s_gpuTimerEnabled)
+    {
+        return;
+    }
+    Render_GpuTimerBeginFrame();
+}
+
+static void Render_GpuTimerShutdown()
+{
+    if (!s_gpuTimerEnabled)
+    {
+        return;
+    }
+    if (!g_render.shutdown && g_render.context != nullptr)
+    {
+        if (s_gpuQueryActive)
+        {
+            GL_CHECK(glEndQuery(GL_TIME_ELAPSED));
+            s_gpuQueryActive = false;
+            s_gpuSlotPending[s_gpuWriteSlot] = true;
+            s_gpuWriteSlot = (s_gpuWriteSlot + 1) % GPU_TIMER_RING_SIZE;
+            ++s_gpuPendingCount;
+        }
+        Render_GpuTimerPollCompleted();
+        if (s_gpuFrameRing.totalSamples > 0)
+        {
+            uint32_t samples = 0;
+            double avgMs = 0.0;
+            double p95Ms = 0.0;
+            double maxMs = 0.0;
+            s_gpuFrameRing.Compute(s_frameTimeScratch, &samples, &avgMs, &p95Ms, &maxMs);
+            printf(
+                "[gpu] shutdown: samples=%u gpu avg=%.3fms p95=%.3fms max=%.3fms last=%.3fms "
+                "(pending=%u dropped=%u)\n",
+                (unsigned int)samples,
+                avgMs,
+                p95Ms,
+                maxMs,
+                s_gpuLastFrameMs,
+                (unsigned int)s_gpuPendingCount,
+                (unsigned int)s_gpuDroppedFrames);
+            fflush(stdout);
+        }
+        GL_CHECK(glDeleteQueries(GPU_TIMER_RING_SIZE, s_gpuQueries));
+    }
+    for (uint32_t i = 0; i < GPU_TIMER_RING_SIZE; ++i)
+    {
+        s_gpuQueries[i] = 0;
+        s_gpuSlotPending[i] = false;
+    }
+    s_gpuTimerInitialized = false;
+    s_gpuTimerEnabled = false;
+    s_gpuQueryActive = false;
+    s_gpuPendingCount = 0;
+}
+
+void Render_PopulateGpuFrameStats(RenderFrameStats *stats)
+{
+    assert(stats);
+    s_gpuFrameRing.Compute(
+        s_frameTimeScratch,
+        &stats->gpuSamples,
+        &stats->gpuFrameAvgMs,
+        &stats->gpuFrameP95Ms,
+        &stats->gpuFrameMaxMs);
+    stats->gpuLastFrameMs = s_gpuLastFrameMs;
+}
+
+void Render_ResetGpuFrameStats()
+{
+    s_gpuFrameRing.Reset();
+    s_gpuLastFrameMs = 0.0;
+    s_gpuDroppedFrames = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Startup shader-pipeline warm-up & foundation self-check (ADR-001a §3.5).
+// Exercises required/optional GL proc resolution, #version 330 core / 300 es
+// custom ShaderPipeline compilation + 64-byte Mat4 uniform (memcpy), guarded
+// RenderState_SetupCachedState / SetViewParams, feedback-free nested
+// CRenderFrameBuffer (RGBA16F + GL_DEPTH24_STENCIL8 -> RGBA8) with opt-in
+// mipmaps, clean _pProg restoration, and RenderState_InvalidateCache() with
+// zero residual state or frame-stats impact on Classic rendering.
+// ---------------------------------------------------------------------------
+bool Render_WarmUpShaderPipelines()
+{
+    if (g_render.shutdown || g_render.context == nullptr)
+    {
+        return false;
+    }
+
+#if defined(USE_GLES) || defined(XUO_GLES_DESKTOP) || defined(XUO_GL_RUNTIME)
+    const bool requiredProcsOk =
+        _xuo_glRenderbufferStorage != nullptr && _xuo_glFramebufferRenderbuffer != nullptr &&
+        _xuo_glGenRenderbuffers != nullptr && _xuo_glDeleteRenderbuffers != nullptr &&
+        _xuo_glBindRenderbuffer != nullptr && _xuo_glDepthMask != nullptr &&
+        _xuo_glUniform4f != nullptr && _xuo_glUniform4fv != nullptr &&
+        _xuo_glTexSubImage2D != nullptr && _xuo_glTexSubImage3D != nullptr &&
+        _xuo_glDrawArraysInstanced != nullptr && _xuo_glDrawElementsInstanced != nullptr &&
+        _xuo_glVertexAttribDivisor != nullptr && _xuo_glCompressedTexImage2D != nullptr &&
+        _xuo_glCompressedTexSubImage2D != nullptr && _xuo_glCompressedTexImage3D != nullptr &&
+        _xuo_glCompressedTexSubImage3D != nullptr && _xuo_glBlitFramebuffer != nullptr &&
+        _xuo_glDrawBuffers != nullptr && _xuo_glGetUniformBlockIndex != nullptr &&
+        _xuo_glUniformBlockBinding != nullptr && _xuo_glBindBufferBase != nullptr;
+    const bool optTexStorage3D = (_xuo_glTexStorage3D != nullptr);
+#elif defined(USE_GL3W)
+    const bool requiredProcsOk =
+        glRenderbufferStorage != nullptr && glFramebufferRenderbuffer != nullptr &&
+        glGenRenderbuffers != nullptr && glDeleteRenderbuffers != nullptr &&
+        glBindRenderbuffer != nullptr && glDepthMask != nullptr && glUniform4f != nullptr &&
+        glUniform4fv != nullptr && glTexSubImage2D != nullptr && glTexSubImage3D != nullptr &&
+        glDrawArraysInstanced != nullptr && glDrawElementsInstanced != nullptr &&
+        glVertexAttribDivisor != nullptr && glCompressedTexImage2D != nullptr &&
+        glCompressedTexSubImage2D != nullptr && glCompressedTexImage3D != nullptr &&
+        glCompressedTexSubImage3D != nullptr && glBlitFramebuffer != nullptr &&
+        glDrawBuffers != nullptr && glGetUniformBlockIndex != nullptr &&
+        glUniformBlockBinding != nullptr && glBindBufferBase != nullptr;
+    const bool optTexStorage3D = (glTexStorage3D != nullptr);
+#else
+    const bool requiredProcsOk = true;
+    const bool optTexStorage3D = false;
+#endif
+    const bool optTimerQueries = GpuTimerProcsAvailable();
+
+    const RenderFrameStats savedStats = g_frameStats;
+    RenderCmdList *savedCmdList = g_renderCmdList;
+
+    GLint savedViewport[4] = { 0, 0, 0, 0 };
+    GLint savedFb = 0;
+    GLint savedProg = 0;
+    GLint savedTex = 0;
+    GLint savedVao = 0;
+    GLint savedVbo = 0;
+    GL_CHECK(glGetIntegerv(GL_VIEWPORT, savedViewport));
+    GL_CHECK(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFb));
+    GL_CHECK(glGetIntegerv(GL_CURRENT_PROGRAM, &savedProg));
+    GL_CHECK(glGetIntegerv(GL_TEXTURE_BINDING_2D, &savedTex));
+    if (glctx_caps_get()->has_vao)
+    {
+        GL_CHECK(glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &savedVao));
+    }
+    GL_CHECK(glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &savedVbo));
+
+    const glctx_shader_dialect *dialect = glctx_shader_dialect_get();
+    char vsBuf[768];
+    char fsBuf[768];
+    snprintf(
+        vsBuf,
+        sizeof(vsBuf),
+        "#version %s\n"
+        "%s"
+        "layout (location = 0) in vec3 inPos;\n"
+        "uniform mat4 uCustomMvp;\n"
+        "void main()\n"
+        "{\n"
+        "    gl_Position = uCustomMvp * vec4(inPos, 1.0);\n"
+        "}\n",
+        dialect->version,
+        dialect->header_extra);
+    snprintf(
+        fsBuf,
+        sizeof(fsBuf),
+        "#version %s\n"
+        "%s"
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+        "precision highp float;\n"
+        "#else\n"
+        "precision mediump float;\n"
+        "#endif\n"
+        "out highp vec4 xuo_fragColor;\n"
+        "uniform int uMode;\n"
+        "uniform float uGain;\n"
+        "uniform vec2 uScale2;\n"
+        "uniform vec3 uTint3;\n"
+        "uniform vec4 uBias4;\n"
+        "void main()\n"
+        "{\n"
+        "    vec3 c = uTint3 * uGain * (uScale2.x + uScale2.y + float(uMode));\n"
+        "    xuo_fragColor = vec4(c, 1.0) + uBias4;\n"
+        "}\n",
+        dialect->version,
+        dialect->header_extra);
+
+    bool ok = requiredProcsOk;
+    bool feedbackFreeOk = false;
+    bool fboStackOk = false;
+    bool mat4UniformOk = false;
+    bool restoreProgOk = false;
+    bool flushAfterInvalidateOk = false;
+    bool freeWhileBoundOk = false;
+
+    ShaderPipeline pip;
+    if (ok && Render_CreateShaderPipeline(vsBuf, fsBuf, &pip))
+    {
+        const uint32_t uMvp = Render_GetUniformId(&pip, "uCustomMvp");
+        const uint32_t uMode = Render_GetUniformId(&pip, "uMode");
+        const uint32_t uGain = Render_GetUniformId(&pip, "uGain");
+        const uint32_t uScale2 = Render_GetUniformId(&pip, "uScale2");
+        const uint32_t uTint3 = Render_GetUniformId(&pip, "uTint3");
+        const uint32_t uBias4 = Render_GetUniformId(&pip, "uBias4");
+        ok = (uMvp != RENDER_SHADERUNIFORMID_INVALID && uMode != RENDER_SHADERUNIFORMID_INVALID &&
+              uGain != RENDER_SHADERUNIFORMID_INVALID && uScale2 != RENDER_SHADERUNIFORMID_INVALID &&
+              uTint3 != RENDER_SHADERUNIFORMID_INVALID && uBias4 != RENDER_SHADERUNIFORMID_INVALID);
+
+        char scratchBuf[4096];
+        RenderState initState = Render_DefaultState();
+        initState.viewport = { 0, 16, 0, 0, -150, 150, 16, 1.f, false };
+        RenderCmdList tmpList(scratchBuf, sizeof(scratchBuf), initState, true);
+        g_renderCmdList = &tmpList;
+
+        CRenderFrameBuffer outerFbo;
+        CRenderFrameBuffer innerFbo;
+        const bool outerInit =
+            outerFbo.Init(16, 16, TextureGPUFormat::TextureGPUFormat_RGBA16F, true);
+        const bool innerInit =
+            innerFbo.Init(8, 8, TextureGPUFormat::TextureGPUFormat_RGBA8, false);
+        if (ok && outerInit && innerInit)
+        {
+            // Verify feedback-free FBO binding: bind _whiteTex on GL_TEXTURE_2D,
+            // then bind outerFbo and confirm GL_TEXTURE_BINDING_2D != outerFbo.texture.
+            GL_CHECK(glBindTexture(GL_TEXTURE_2D, _whiteTex));
+            if (outerFbo.Use())
+            {
+                GLint boundTexDuringFbo = 0;
+                GL_CHECK(glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexDuringFbo));
+                feedbackFreeOk = ((GLuint)boundTexDuringFbo != outerFbo.GetTexture());
+
+                if (innerFbo.Use())
+                {
+                    const bool depthAtInner = (CRenderFrameBuffer::GetStackDepth() == 2);
+                    innerFbo.Release(false);
+                    const bool restoredOuter =
+                        (CRenderFrameBuffer::GetStackDepth() == 1 &&
+                         tmpList.state.framebuffer.handle == outerFbo.GetFrameBuffer().handle);
+
+                    // Bind custom ShaderPipeline and upload all 6 fixed uniform types
+                    // including 64-byte Mat4 via memcpy(cmd.value.data, ...).
+                    RenderState_SetShaderPipeline(&tmpList.state, &pip, true);
+
+                    ShaderUniformCmd matCmd;
+                    matCmd.id = uMvp;
+                    matCmd.uniform_type = ShaderUniformType::ShaderUniformType_Mat4;
+                    const glm::mat4 mvp(1.0f);
+                    memcpy(matCmd.value.data, glm::value_ptr(mvp), 16 * sizeof(float));
+                    mat4UniformOk = RenderState_SetShaderUniform(
+                        &tmpList.state,
+                        matCmd.id,
+                        matCmd.value.data,
+                        matCmd.uniform_type,
+                        true);
+
+                    const int32_t modeVal = 1;
+                    const float gainVal = 1.0f;
+                    const float scale2Val[2] = { 0.5f, 0.5f };
+                    const float tint3Val[3] = { 1.0f, 1.0f, 1.0f };
+                    const float bias4Val[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    RenderState_SetShaderUniform(
+                        &tmpList.state, uMode, &modeVal, ShaderUniformType::ShaderUniformType_Int1);
+                    RenderState_SetShaderUniform(
+                        &tmpList.state, uGain, &gainVal, ShaderUniformType::ShaderUniformType_Float1);
+                    RenderState_SetShaderUniform(
+                        &tmpList.state,
+                        uScale2,
+                        scale2Val,
+                        ShaderUniformType::ShaderUniformType_Float2);
+                    RenderState_SetShaderUniform(
+                        &tmpList.state,
+                        uTint3,
+                        tint3Val,
+                        ShaderUniformType::ShaderUniformType_Float3);
+                    RenderState_SetShaderUniform(
+                        &tmpList.state,
+                        uBias4,
+                        bias4Val,
+                        ShaderUniformType::ShaderUniformType_Float4);
+
+                    // Verify guarded SetViewParams & SetupCachedState with custom pipeline active.
+                    RenderState_SetViewParams(
+                        &tmpList.state, 0, 0, 16, 16, 16, 16, -150, 150, 1.0f, true, true);
+                    RenderState_SetupCachedState(&tmpList.state, glm::mat4(1.0f));
+
+                    // Warm-up 1-triangle draw into RGBA16F + depth/stencil FBO with glDepthMask.
+                    const GenericVertex warmupTri[3] = {
+                        { { -1.0f, -1.0f }, 0.0f, { 0.0f, 0.0f }, 0xffffffff, { 0.0f, 0.0f, 1.0f }, -1.0f },
+                        { {  1.0f, -1.0f }, 0.0f, { 1.0f, 0.0f }, 0xffffffff, { 0.0f, 0.0f, 1.0f }, -1.0f },
+                        { {  0.0f,  1.0f }, 0.0f, { 0.5f, 1.0f }, 0xffffffff, { 0.0f, 0.0f, 1.0f }, -1.0f },
+                    };
+                    const size_t warmupOffset =
+                        Render_UploadVertices(warmupTri, sizeof(warmupTri));
+                    Render_BindVertexRange(warmupOffset);
+                    GL_CHECK(glDepthMask(GL_FALSE));
+                    GL_CHECK(glDrawArrays(GL_TRIANGLES, 0, 3));
+                    GL_CHECK(glDepthMask(GL_TRUE));
+                    g_vboOffset = 0;
+
+                    RenderState_DisableShaderPipeline(&tmpList.state, true);
+                    GLint activeAfterDisable = 0;
+                    GL_CHECK(glGetIntegerv(GL_CURRENT_PROGRAM, &activeAfterDisable));
+                    restoreProgOk =
+                        (activeAfterDisable == _pProg &&
+                         tmpList.state.currentProgram == (uint32_t)_pProg);
+
+                    outerFbo.Release(false);
+                    fboStackOk =
+                        (depthAtInner && restoredOuter &&
+                         CRenderFrameBuffer::GetStackDepth() == 0 &&
+                         tmpList.state.framebuffer.handle == RENDER_FRAMEBUFFER_INVALID);
+                }
+                else
+                {
+                    outerFbo.Release(false);
+                }
+            }
+        }
+
+        outerFbo.Free();
+        innerFbo.Free();
+
+        // Exercise Free()-while-bound (nested outer+inner FBOs freed while active)
+        // and confirm clean stack unlink + stale-handle clearing.
+        CRenderFrameBuffer boundOuter;
+        CRenderFrameBuffer boundInner;
+        if (boundOuter.Init(8, 8, TextureGPUFormat::TextureGPUFormat_RGBA8, false) &&
+            boundInner.Init(4, 4, TextureGPUFormat::TextureGPUFormat_RGBA8, false) &&
+            boundOuter.Use() && boundInner.Use())
+        {
+            // Free buried outer while inner is active, then free active inner.
+            boundOuter.Free();
+            const bool afterOuterFree = (CRenderFrameBuffer::GetStackDepth() == 1);
+            boundInner.Free();
+            freeWhileBoundOk =
+                (afterOuterFree && CRenderFrameBuffer::GetStackDepth() == 0 &&
+                 tmpList.state.framebuffer.handle == RENDER_FRAMEBUFFER_INVALID);
+        }
+        else
+        {
+            boundInner.Free();
+            boundOuter.Free();
+        }
+
+        // Exercise RenderState_InvalidateCache() -> RenderState_FlushState()
+        // (including with a custom ShaderPipeline active to verify no memcpy overlap
+        // and no TextureType_Invalid GL_INVALID_ENUM).
+        RenderState_SetShaderPipeline(&tmpList.state, &pip, true);
+        RenderState_InvalidateCache();
+        flushAfterInvalidateOk = RenderState_FlushState(&tmpList.state);
+        RenderState_DisableShaderPipeline(&tmpList.state, true);
+
+        Render_DestroyShaderPipeline(&pip);
+        RenderState_InvalidateCache();
+        g_renderCmdList = savedCmdList;
+    }
+    else
+    {
+        ok = false;
+    }
+
+    // Restore original GL bindings and stats so Classic rendering is untouched.
+    GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)savedFb));
+    GL_CHECK(glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]));
+    GL_CHECK(glUseProgram((GLuint)savedProg));
+    GL_CHECK(glBindTexture(GL_TEXTURE_2D, (GLuint)savedTex));
+    if (glctx_caps_get()->has_vao)
+    {
+        GL_CHECK(glBindVertexArray((GLuint)savedVao));
+    }
+    GL_CHECK(glBindBuffer(GL_ARRAY_BUFFER, (GLuint)savedVbo));
+    g_frameStats = savedStats;
+    RenderState_InvalidateCache();
+
+    const GLenum finalErr = glGetError();
+    const bool allOk =
+        (ok && feedbackFreeOk && fboStackOk && mat4UniformOk && restoreProgOk &&
+         flushAfterInvalidateOk && freeWhileBoundOk && finalErr == GL_NO_ERROR);
+    Info(
+        Renderer,
+        "MOD-004 warm-up: dialect='#version %s' reqProcs=%d optTexStorage3D=%d optTimerQueries=%d "
+        "mat4=%d fboStack=%d feedbackFree=%d restoreProg=%d flushAfterInv=%d freeWhileBound=%d "
+        "glErr=0x%04x",
+        dialect->version,
+        requiredProcsOk ? 1 : 0,
+        optTexStorage3D ? 1 : 0,
+        optTimerQueries ? 1 : 0,
+        mat4UniformOk ? 1 : 0,
+        fboStackOk ? 1 : 0,
+        feedbackFreeOk ? 1 : 0,
+        restoreProgOk ? 1 : 0,
+        flushAfterInvalidateOk ? 1 : 0,
+        freeWhileBoundOk ? 1 : 0,
+        (unsigned int)finalErr);
+    return allOk;
+}
+
+void Render_RecordWallFrameMs(double frameMs)
+{
+    s_wallFrameRing.Record(frameMs);
+}
+
+void Render_RecordCpuFrameMs(double cpuMs)
+{
+    s_cpuFrameRing.Record(cpuMs);
+}
+
+double Render_ConsumeSwapWaitMs()
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUDevice_ConsumeSwapWaitMs();
+    }
+#endif
+    const double ms = s_lastSwapWaitMs;
+    s_lastSwapWaitMs = 0.0;
+    return ms;
+}
+
+void Render_PopulateCpuFrameStats(RenderFrameStats *stats)
+{
+    assert(stats);
+    s_wallFrameRing.Compute(
+        s_frameTimeScratch,
+        &stats->frameSamples,
+        &stats->frameAvgMs,
+        &stats->frameP95Ms,
+        &stats->frameMaxMs);
+    s_cpuFrameRing.Compute(
+        s_frameTimeScratch,
+        nullptr,
+        &stats->cpuFrameAvgMs,
+        &stats->cpuFrameP95Ms,
+        &stats->cpuFrameMaxMs);
+    Render_PopulateGpuFrameStats(stats);
+}
+
+void Render_ResetCpuFrameStats()
+{
+    s_wallFrameRing.Reset();
+    s_cpuFrameRing.Reset();
+    s_lastSwapWaitMs = 0.0;
 }
 
 #endif // #if defined(USE_GL3) || defined(USE_GLES)

@@ -6,6 +6,7 @@
 #include <common/utils.h> // checked_cast
 #include <cstddef>
 #include "Packets.h"
+#include "ModernProtocol.h"
 #include "../Globals.h" // g_ServerLanguageReport (0xB3 language field)
 #include "../Config.h"
 #include "../CrossUO.h"
@@ -1162,13 +1163,27 @@ CPacketClientViewRange::CPacketClientViewRange(uint8_t range)
 {
     WriteUInt8(0xC8);
 
+    int maxAllowed = g_MaxViewRange;
+    if (ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange))
+    {
+        const int negotiatedMax = static_cast<int>(ModernProtocol::MaxViewRange());
+        if (negotiatedMax > maxAllowed)
+        {
+            maxAllowed = negotiatedMax;
+        }
+        if (maxAllowed > MAX_VISUAL_VIEW_RANGE)
+        {
+            maxAllowed = MAX_VISUAL_VIEW_RANGE;
+        }
+    }
+
     if (range < MIN_VIEW_RANGE)
     {
         range = MIN_VIEW_RANGE;
     }
-    else if (range > g_MaxViewRange)
+    else if (range > maxAllowed)
     {
-        range = g_MaxViewRange;
+        range = static_cast<uint8_t>(maxAllowed);
     }
 
     WriteUInt8(range);
@@ -2239,4 +2254,27 @@ CPacketChatCommand::CPacketChatCommand(uint16_t type, const wstr_t &text, const 
         Info(Network, "CHATTEST: send 0xB3 type=0x%04X size=%d", type, (int)size);
         INFO_DUMP(Network, "CHATTEST 0xB3:", &m_Data[0], (int)m_Data.size());
     }
+}
+
+CPacketModernProtocol::CPacketModernProtocol(const uint8_t *data, size_t len)
+    : CPacket(len)
+{
+    if (data != nullptr && len > 0u)
+    {
+        WriteDataLE(data, len);
+    }
+}
+
+void ModernProtocol_InstallClientSendCallback()
+{
+    ModernProtocol::SetSendCallback([](const uint8_t *frameData, size_t frameLen) -> bool {
+        if (frameData == nullptr || frameLen < ModernProtocol::HeaderSize ||
+            !g_ConnectionManager.Connected())
+        {
+            return false;
+        }
+
+        CPacketModernProtocol packet(frameData, frameLen);
+        return g_Game.Send(packet.Data()) == static_cast<int>(frameLen);
+    });
 }

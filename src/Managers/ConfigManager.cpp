@@ -28,6 +28,7 @@
 #include "../Gumps/GumpPropertyIcon.h"
 #include "../GameObjects/GameWorld.h"
 #include "../GameObjects/GamePlayer.h"
+#include "../Network/ModernProtocol.h"
 #include "../Network/Packets.h"
 #include "../ScreenStages/GameScreen.h"
 #include "../Renderer/RenderAPI.h"
@@ -369,6 +370,77 @@ void CConfigManager::Init()
     }
 
     UpdateRange = g_MaxViewRange;
+    MaxNegotiatedVisualViewRange = MAX_VIEW_RANGE_OLD;
+    VisualViewRange = MAX_VIEW_RANGE_OLD;
+}
+
+int CConfigManager::GetEffectiveVisualViewRange() const
+{
+    // When Cap_DynamicViewRange is not negotiated, respect the stock client version's
+    // g_MaxViewRange ceiling (18 pre-7.0.33.1, 24 on CV_70331+) instead of clamping at 18.
+    int ceiling = ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange)
+                      ? MaxNegotiatedVisualViewRange
+                      : g_MaxViewRange;
+    if (ceiling < MIN_VIEW_RANGE)
+    {
+        ceiling = MIN_VIEW_RANGE;
+    }
+    else if (ceiling > MAX_VISUAL_VIEW_RANGE)
+    {
+        ceiling = MAX_VISUAL_VIEW_RANGE;
+    }
+
+    int range = VisualViewRange;
+    if (range < MIN_VIEW_RANGE)
+    {
+        range = MIN_VIEW_RANGE;
+    }
+    else if (range > ceiling)
+    {
+        range = ceiling;
+    }
+    return range;
+}
+
+void CConfigManager::ApplyNegotiatedVisualViewRange(int serverMaxRange, int desiredRange)
+{
+    int ceiling = serverMaxRange;
+    if (ceiling < MAX_VIEW_RANGE_OLD)
+    {
+        ceiling = MAX_VIEW_RANGE_OLD;
+    }
+    else if (ceiling > MAX_VISUAL_VIEW_RANGE)
+    {
+        ceiling = MAX_VISUAL_VIEW_RANGE;
+    }
+
+    int range = desiredRange;
+    if (range < MIN_VIEW_RANGE)
+    {
+        range = MIN_VIEW_RANGE;
+    }
+    else if (range > ceiling)
+    {
+        range = ceiling;
+    }
+
+    MaxNegotiatedVisualViewRange = ceiling;
+    VisualViewRange = range;
+}
+
+void CConfigManager::ResetVisualViewRange()
+{
+    MaxNegotiatedVisualViewRange = MAX_VIEW_RANGE_OLD;
+    int fallback = UpdateRange;
+    if (fallback < MIN_VIEW_RANGE)
+    {
+        fallback = MIN_VIEW_RANGE;
+    }
+    else if (fallback > MAX_VIEW_RANGE_OLD)
+    {
+        fallback = MAX_VIEW_RANGE_OLD;
+    }
+    VisualViewRange = fallback;
 }
 
 void CConfigManager::DefaultPage1()
@@ -1021,6 +1093,8 @@ bool CConfigManager::Load(const fs_path &path)
     int windowWidth = -1;
     int windowHeight = -1;
     UpdateRange = g_MaxViewRange;
+    MaxNegotiatedVisualViewRange = MAX_VIEW_RANGE_OLD;
+    VisualViewRange = MAX_VIEW_RANGE_OLD;
     auto &contPos = ContainerDefaultPosition();
 
     while (!file.IsEOF())

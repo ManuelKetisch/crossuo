@@ -26,6 +26,7 @@
 #include "../Gumps/GumpMinimap.h"
 #include "../Gumps/GumpCustomHouse.h"
 #include "../Renderer/RenderAPI.h"
+#include "../Renderer/HD2DPassHost.h"
 #include "../Utility/PerfMarker.h"
 #include "xuocore/enumlist.h"
 
@@ -123,7 +124,8 @@ void CGameItem::OnGraphicChange(int direction)
     else if (m_Items == nullptr || WantUpdateMulti)
     {
         if ((MultiDistanceBonus == 0) ||
-            CheckMultiDistance(g_RemoveRangeXY, this, g_ConfigManager.UpdateRange))
+            CheckMultiDistance(
+                g_RemoveRangeXY, this, g_ConfigManager.GetEffectiveVisualViewRange()))
         {
             LoadMulti(m_Items == nullptr);
         }
@@ -261,7 +263,7 @@ void CGameItem::Draw(int x, int y)
                 }
             }
 
-            if (IsLightSource() && g_GameScreen.UseLight)
+            if (IsLightSource() && (g_GameScreen.UseLight || HD2DPassHost_IsActive()))
             {
                 g_GameScreen.AddLight(this, this, x, y);
             }

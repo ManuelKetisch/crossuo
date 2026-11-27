@@ -68,6 +68,34 @@ uint32_t uo_hue_partial_color16(uint16_t c, uint16_t color)
     return 0;
 }
 
+uint32_t uo_hue_apply_rgba32(uint16_t rgb555, uint16_t hue, bool partialHue)
+{
+    if (rgb555 == 0u)
+    {
+        return 0u;
+    }
+    int g = 0;
+    int e = 0;
+    if (hue != 0u && uo_hue_index(hue, g, e))
+    {
+        const uint16_t r = uint16_t((rgb555 >> 10) & 0x1F);
+        if (partialHue)
+        {
+            const uint16_t gg = uint16_t((rgb555 >> 5) & 0x1F);
+            const uint16_t b = uint16_t(rgb555 & 0x1F);
+            if (r == gg && b == gg)
+            {
+                const uint16_t hued16 = g_FileManager.m_Hues[g].Entries[e].ColorTable[r];
+                return uo_color16_to_32(hued16) | 0xFF000000u;
+            }
+            return uo_color16_to_32(rgb555) | 0xFF000000u;
+        }
+        const uint16_t hued16 = g_FileManager.m_Hues[g].Entries[e].ColorTable[r];
+        return uo_color16_to_32(hued16) | 0xFF000000u;
+    }
+    return uo_color16_to_32(rgb555) | 0xFF000000u;
+}
+
 uint32_t uo_hue_get_color_poly(uint16_t c, uint16_t color)
 {
     int g = 0;

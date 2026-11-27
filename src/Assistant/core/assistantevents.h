@@ -16,6 +16,7 @@
 
 #include "global.h"
 #include "../model/commonitems/journalmessage.h"
+#include "../script/scriptstate.h"
 
 namespace xuoassist {
 
@@ -80,13 +81,17 @@ public:
     virtual void OnClientPrint(const astr_t &text, uint16_t color = g_MessagesColor);
 
     // --- buffs --------------------------------------------------------------------
+    // Inline base implementation populates the shared ScriptBuffs mirror so 0xDF
+    // buffs and countdown timers remain live even when AssistantEnabled=false,
+    // without requiring xuoassist-script-test harness stubs to link assistantevents.cpp.
     virtual void OnBuffAdd(uint16_t graphic, uint32_t timer, const astr_t &name)
     {
-        (void)graphic;
-        (void)timer;
-        (void)name;
+        ScriptBuffs_Add(graphic, timer, name);
     }
-    virtual void OnBuffRemove(uint16_t graphic) { (void)graphic; }
+    virtual void OnBuffRemove(uint16_t graphic)
+    {
+        ScriptBuffs_Remove(graphic);
+    }
     // --- corpses (auto-open bookkeeping) ------------------------------------------
     // expireTicks is an absolute g_Ticks stamp.
     virtual void OnCorpseAdd(uint32_t serial, uint32_t expireTicks)

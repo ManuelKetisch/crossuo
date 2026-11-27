@@ -23,5 +23,13 @@ bool uo_hue_index(uint16_t color, int &group, int &entry);
 // 0xAABBGGRR), 0 when the hue is invalid.
 uint32_t uo_hue_partial_color16(uint16_t c, uint16_t color);
 
+// Applies a 1-based UO hue to a 16-bit RGB555 pixel and returns packed
+// RGBA32 (0xAABBGGRR with alpha 0xFF; 0 when rgb555 == 0).
+// - hue == 0 or out of range: straight RGB555 -> RGBA32 conversion.
+// - partialHue == true: only greyscale (R == G == B) pixels are recolored;
+//   non-grey pixels keep their original RGB555 color.
+// - partialHue == false: all non-zero pixels are recolored via the red channel.
+uint32_t uo_hue_apply_rgba32(uint16_t rgb555, uint16_t hue, bool partialHue);
+
 // radarcol.mul entry for a graphic (0 when out of range).
 uint16_t uo_radar_color(int id);

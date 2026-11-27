@@ -4,11 +4,17 @@
 #include "SoundManager.h"
 #include "ConfigManager.h"
 #include <cassert>
+#include <cmath>
 #include <xuocore/uodata.h>
 #include <xuocore/vfs.h> // vfs_music_stream_bytes (music data lane)
 #include <common/utils.h>
 #include "../CrossUO.h"
+#include "../Globals.h"
 #include "../GameWindow.h"
+#include "../GameObjects/GamePlayer.h"
+#if defined(XUO_ASSISTANT)
+#include "../Assistant/core/modernconfig.h"
+#endif
 #include "common/logging/logging.h"
 #include <unordered_map>
 
@@ -50,7 +56,164 @@ namespace ass
 #endif
 
 using namespace ass::SoLoud;
+// Declare parent filters BEFORE s_backend so reverse-order static teardown
+// destroys s_backend (and its audio thread/filter instances) first.
+static BiquadResonantFilter s_dungeonLowpass;
+static EchoFilter s_dungeonEcho;
 static Soloud s_backend;
+static bool s_backendInitialized = false;
+static bool s_dungeonDspAttached = false;
+static bool s_dungeonDspFadingOut = false;
+static float s_lastAcousticFactor = -1.0f;
+
+static constexpr unsigned int kDungeonLowpassSlot = 0;
+static constexpr unsigned int kDungeonEchoSlot = 1;
+
+static void WorldToAudio3D(int x, int y, int z, float &outX, float &outY, float &outZ)
+{
+    static const float kInvSqrt2 = 0.70710678f;
+    const float fx = static_cast<float>(x);
+    const float fy = static_cast<float>(y);
+    const float fz = static_cast<float>(z);
+    // SoLoud's default right-handed 2-channel layout places speaker 0 (Left) at
+    // (+2, 0, 1) and speaker 1 (Right) at (-2, 0, 1). With listener at=(0,0,1)
+    // and up=(0,1,0), +X maps to Left and -X maps to Right.
+    // In isometric UO, screen-right is (+x - y) and screen-up is (-x - y).
+    outX = -(fx - fy) * kInvSqrt2;
+    outY = fz * 0.1f;
+    outZ = (-fx - fy) * kInvSqrt2;
+}
+
+static bool IsInFacetDungeonBounds(uint8_t mapIndex, int x, int y)
+{
+    switch (mapIndex)
+    {
+        case 0: // Felucca
+        case 1: // Trammel
+            return x >= 5120;
+        case 2: // Ilshenar
+            return (x >= 1760) || (x >= 48 && x <= 260 && y >= 720 && y <= 1050);
+        case 3: // Malas
+            return (x >= 250 && x <= 512 && y >= 0 && y <= 550) || (x <= 512 && y >= 1500);
+        case 4: // Tokuno
+            return (x <= 260 && y <= 680);
+        case 5: // Ter Mur
+            return (x >= 256 && x <= 1280 && y >= 0 && y <= 1280);
+        default:
+            return false;
+    }
+}
+
+static float ComputeDungeonAcousticFactor(uint8_t mapIndex, int x, int y, uint8_t lightLevel)
+{
+    const bool inDungeon = IsInFacetDungeonBounds(mapIndex, x, y);
+    if (inDungeon)
+    {
+        if (lightLevel >= 12)
+        {
+            const float boost = static_cast<float>(lightLevel - 12) / 16.0f;
+            const float factor = 0.75f + (boost > 1.0f ? 0.25f : boost * 0.25f);
+            return factor > 1.0f ? 1.0f : factor;
+        }
+        return 0.75f;
+    }
+
+    // Dark interiors / caves outside explicit dungeon boxes (g_LightLevel: 0=day, ~26-30=pitch dark)
+    if (lightLevel >= 18)
+    {
+        const float t = static_cast<float>(lightLevel - 16) / 14.0f;
+        const float clamped = t > 1.0f ? 1.0f : t;
+        return clamped * 0.55f;
+    }
+
+    return 0.0f;
+}
+
+static void SyncListenerToPlayer()
+{
+    if (g_Player == nullptr)
+    {
+        return;
+    }
+    float lx = 0.0f;
+    float ly = 0.0f;
+    float lz = 0.0f;
+    WorldToAudio3D(g_Player->GetX(), g_Player->GetY(), g_Player->GetZ(), lx, ly, lz);
+    s_backend.set3dListenerParameters(lx, ly, lz, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f);
+}
+
+static void DetachDungeonDsp()
+{
+    if (!s_dungeonDspAttached)
+    {
+        return;
+    }
+    s_backend.setGlobalFilter(kDungeonLowpassSlot, nullptr);
+    s_backend.setGlobalFilter(kDungeonEchoSlot, nullptr);
+    s_dungeonDspAttached = false;
+    s_dungeonDspFadingOut = false;
+    s_lastAcousticFactor = 0.0f;
+}
+
+static void UpdateDungeonDsp(float acousticFactor)
+{
+    if (acousticFactor <= 0.01f)
+    {
+        if (!s_dungeonDspAttached)
+        {
+            return;
+        }
+        if (!s_dungeonDspFadingOut)
+        {
+            s_backend.fadeFilterParameter(
+                0, kDungeonLowpassSlot, BiquadResonantFilter::WET, 0.0f, 0.35);
+            s_backend.fadeFilterParameter(0, kDungeonEchoSlot, 0 /* WET */, 0.0f, 0.35);
+            s_dungeonDspFadingOut = true;
+            s_lastAcousticFactor = 0.0f;
+        }
+        const float lpWet =
+            s_backend.getFilterParameter(0, kDungeonLowpassSlot, BiquadResonantFilter::WET);
+        const float echoWet = s_backend.getFilterParameter(0, kDungeonEchoSlot, 0 /* WET */);
+        if (lpWet <= 0.005f && echoWet <= 0.005f)
+        {
+            DetachDungeonDsp();
+        }
+        return;
+    }
+
+    const float lowpassWet = 0.25f * acousticFactor;
+    const float echoWet = 0.22f * acousticFactor;
+
+    if (!s_dungeonDspAttached)
+    {
+        float sampleRate = static_cast<float>(s_backend.getBackendSamplerate());
+        if (sampleRate <= 0.0f)
+        {
+            sampleRate = 44100.0f;
+        }
+        s_dungeonLowpass.setParams(BiquadResonantFilter::LOWPASS, sampleRate, 3200.0f, 1.0f);
+        s_dungeonEcho.setParams(0.14f, 0.28f, 0.55f);
+        s_backend.setGlobalFilter(kDungeonLowpassSlot, &s_dungeonLowpass);
+        s_backend.setGlobalFilter(kDungeonEchoSlot, &s_dungeonEcho);
+        // Start dry (0.0f) and fade smoothly to target wet mix to avoid attach clicks.
+        s_backend.setFilterParameter(0, kDungeonLowpassSlot, BiquadResonantFilter::WET, 0.0f);
+        s_backend.setFilterParameter(0, kDungeonEchoSlot, 0 /* WET */, 0.0f);
+        s_backend.fadeFilterParameter(
+            0, kDungeonLowpassSlot, BiquadResonantFilter::WET, lowpassWet, 0.35);
+        s_backend.fadeFilterParameter(0, kDungeonEchoSlot, 0 /* WET */, echoWet, 0.35);
+        s_dungeonDspAttached = true;
+        s_dungeonDspFadingOut = false;
+        s_lastAcousticFactor = acousticFactor;
+    }
+    else if (s_dungeonDspFadingOut || std::fabs(acousticFactor - s_lastAcousticFactor) > 0.05f)
+    {
+        s_dungeonDspFadingOut = false;
+        s_backend.fadeFilterParameter(
+            0, kDungeonLowpassSlot, BiquadResonantFilter::WET, lowpassWet, 0.35);
+        s_backend.fadeFilterParameter(0, kDungeonEchoSlot, 0 /* WET */, echoWet, 0.35);
+        s_lastAcousticFactor = acousticFactor;
+    }
+}
 
 //static SoundFont s_Sf2;
 //static Midi s_MusicMidi[2];
@@ -200,6 +363,7 @@ CSoundManager::CSoundManager()
 
 CSoundManager::~CSoundManager()
 {
+    Free();
 }
 
 #if defined(XUO_EMSC)
@@ -265,10 +429,14 @@ bool CSoundManager::Init()
     // thread) and CSoundManager::Update pumps its mix() into the page's
     // AudioContext through a SharedArrayBuffer ring
     web_audio_init();
+    s_backendInitialized = true;
 #else
-    s_backend.init();
+    s_backendInitialized = (s_backend.init() == SO_NO_ERROR);
 #endif
-    s_backend.setGlobalVolume(0.30f);
+    if (s_backendInitialized)
+    {
+        s_backend.setGlobalVolume(0.30f);
+    }
     Info(Client, "sound init successfull");
 
     return true;
@@ -278,11 +446,43 @@ void CSoundManager::Free()
 {
     SOUND_DEBUG_TRACE;
     StopMusic();
-    s_backend.deinit();
+    if (s_backendInitialized)
+    {
+        DetachDungeonDsp();
+        s_lastAcousticFactor = -1.0f;
+        s_backend.deinit();
+        s_backendInitialized = false;
+    }
 }
 
-void CSoundManager::Update() const
+bool CSoundManager::IsSpatialAudioEnabled() const
 {
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.SpatialAudio;
+#else
+    return false;
+#endif
+}
+
+void CSoundManager::Update()
+{
+    if (s_backendInitialized)
+    {
+        if (IsSpatialAudioEnabled() && g_GameState >= GS_GAME && g_Player != nullptr)
+        {
+            SyncListenerToPlayer();
+            s_backend.update3dAudio();
+
+            const float acousticFactor = ComputeDungeonAcousticFactor(
+                g_CurrentMap, g_Player->GetX(), g_Player->GetY(), g_LightLevel);
+            UpdateDungeonDsp(acousticFactor);
+        }
+        else
+        {
+            DetachDungeonDsp();
+        }
+    }
+
     // XUO_MUSIC_TEST: prove the music voice is producing output
     if (getenv("XUO_MUSIC_TEST") != nullptr && s_Music[0] != 0)
     {
@@ -434,6 +634,55 @@ void CSoundManager::PlaySoundEffect(SoundHandle stream, float volume)
     {
         Error(Client, "trying to play unallocated sound");
     }
+}
+
+void CSoundManager::PlaySoundEffect3D(SoundHandle stream, float volume, int x, int y, int z)
+{
+    SOUND_DEBUG_TRACE;
+    if (stream == SOUND_NULL || (!g_GameWindow.IsActive() && !g_ConfigManager.BackgroundSound))
+    {
+        return;
+    }
+
+    if (!IsSpatialAudioEnabled() || g_GameState < GS_GAME || g_Player == nullptr)
+    {
+        PlaySoundEffect(stream, volume);
+        return;
+    }
+
+    if (stream->source == nullptr)
+    {
+        Error(Client, "trying to play unallocated sound");
+        return;
+    }
+
+    // Centered playback for global/UI (0,0) sounds or sounds directly on the player
+    if ((x == 0 && y == 0) ||
+        (x == g_Player->GetX() && y == g_Player->GetY() && z == g_Player->GetZ()))
+    {
+        stream->h = s_backend.play(*stream->source, VOLUME_FACTOR * volume);
+        return;
+    }
+
+    float maxDist = static_cast<float>(g_ConfigManager.UpdateRange);
+    if (maxDist < 8.0f)
+    {
+        maxDist = 18.0f;
+    }
+
+    stream->source->set3dMinMaxDistance(1.5f, maxDist);
+    stream->source->set3dAttenuation(AudioSource::LINEAR_DISTANCE, 1.0f);
+    stream->source->set3dDopplerFactor(1.0f);
+
+    // Sync listener before play3d so login frame 0 / teleport frames use current player coords.
+    SyncListenerToPlayer();
+
+    float sx = 0.0f;
+    float sy = 0.0f;
+    float sz = 0.0f;
+    WorldToAudio3D(x, y, z, sx, sy, sz);
+    stream->h = s_backend.play3d(
+        *stream->source, sx, sy, sz, 0.0f, 0.0f, 0.0f, VOLUME_FACTOR * volume);
 }
 
 void CSoundManager::FreeSound(SoundHandle stream)

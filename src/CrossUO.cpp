@@ -27,6 +27,7 @@
 #endif
 
 #include "revision.h"
+#include "ArtReplacer.h"
 #include "Config.h"
 #include "Misc.h"
 
@@ -369,13 +370,84 @@ void DestroySprite(CIndexObject *obj)
         {
             fprintf(
                 stderr,
-                "[artarray] destroy tex=%u layer=%d\n",
+                "[artarray] destroy tex=%u tier=%d layer=%d\n",
                 spr->Texture->Texture,
+                int(spr->Texture->ArrayTier),
                 spr->Texture->ArrayLayer);
         }
         spr->Clear();
         delete spr;
         obj->UserData = nullptr;
+    }
+}
+
+static void EvictIndexObjectFromList(std::deque<CIndexObject *> &list, CIndexObject *target)
+{
+    if (target == nullptr)
+    {
+        return;
+    }
+    DestroySprite(target);
+    for (auto it = list.begin(); it != list.end();)
+    {
+        if (*it == target)
+        {
+            it = list.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+// Invoked by ArtPackManifest rebuilds (VFS patch completion / ExternalImages mtime change)
+// to evict cached native sprites whose IDs gained, modified, or removed replacements.
+static void OnArtReplacerEvict(
+    int kind, uint32_t id, bool isAnimFrame, uint16_t animGraphic, void *userData)
+{
+    (void)isAnimFrame;
+    (void)animGraphic;
+    auto *game = static_cast<CGame *>(userData);
+    if (game == nullptr)
+    {
+        return;
+    }
+    switch (kind)
+    {
+        case ART_REPLACER_GUMP:
+            if (id < MAX_GUMP_DATA_INDEX_COUNT && g_Index.m_Gump[id].UserData != nullptr)
+            {
+                EvictIndexObjectFromList(game->m_UsedGumpList, &g_Index.m_Gump[id]);
+            }
+            break;
+        case ART_REPLACER_ART:
+            if (int(id) < MAX_STATIC_DATA_INDEX_COUNT && g_Index.m_Static[id].UserData != nullptr)
+            {
+                EvictIndexObjectFromList(game->m_UsedStaticList, &g_Index.m_Static[id]);
+            }
+            break;
+        case ART_REPLACER_LAND:
+            if (id < MAX_LAND_DATA_INDEX_COUNT && g_Index.m_Land[id].UserData != nullptr)
+            {
+                EvictIndexObjectFromList(game->m_UsedLandList, &g_Index.m_Land[id]);
+            }
+            break;
+        case ART_REPLACER_TEXMAP:
+            if (id < MAX_LAND_TEXTURES_DATA_INDEX_COUNT &&
+                g_Index.m_Texture[id].UserData != nullptr)
+            {
+                EvictIndexObjectFromList(game->m_UsedTextureList, &g_Index.m_Texture[id]);
+            }
+            break;
+        case ART_REPLACER_LIGHT:
+            if (id < MAX_LIGHTS_DATA_INDEX_COUNT && g_Index.m_Light[id].UserData != nullptr)
+            {
+                EvictIndexObjectFromList(game->m_UsedLightList, &g_Index.m_Light[id]);
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -491,6 +563,13 @@ bool CGame::InstallContinue()
     // persistence handled by RunFrame + vfs_boot_web_mirror_run
     Splash_Render();
 #endif
+    // VFS patch-installer completion hook (ADR-003 §3.4 & §3.6 #5):
+    // bind native-sprite eviction callback and rebuild the O(1) ArtPackManifest now that
+    // ExternalImages/ files materialized by vfs_boot() are present on disk.
+    art_replacer_set_evict_callback(OnArtReplacerEvict, this);
+    art_replacer_update_root();
+    art_replacer_rebuild_manifest();
+
     Info(Client, "loading file manager");
     if (!g_FileManager.Load())
     {
@@ -726,6 +805,10 @@ void CGame::Uninstall()
 
 void CGame::InitScreen(GAME_STATE state)
 {
+    // Stage-transition mtime check (ADR-003 §3.4): catches ExternalImages/ changes
+    // landed by background VFS patch installs and evicts stale native sprites.
+    art_replacer_check_mtime();
+
     g_GameState = state;
     g_SelectedObject.Clear();
     g_LastSelectedObject.Clear();
@@ -1043,6 +1126,10 @@ void CGame::ProcessDelayedClicks()
 
 void CGame::Process(bool rendering)
 {
+    if (rendering)
+    {
+        CRenderTexture::BeginFrame();
+    }
 #if defined(XUO_ASSISTANT)
     // auto-close watcher: the assistant is an in-game-only tool and
     // this runs before the render pass, which the overlay draw checks too
@@ -1149,6 +1236,7 @@ void CGame::Process(bool rendering)
         if (g_GameState == GS_GAME)
         {
             g_MouseManager.ProcessWalking();
+            g_MouseManager.ProcessWasdWalking();
             g_MacroManager.Execute();
             ProcessDelayedClicks();
             canRenderSelect = true;
@@ -3056,7 +3144,7 @@ int CGame::ValueInt(const VALUE_KEY_INT &key, int value)
         }
         case VKI_VIEW_RANGE:
         {
-            value = g_ConfigManager.UpdateRange;
+            value = g_ConfigManager.GetEffectiveVisualViewRange();
 
             break;
         }
@@ -4095,10 +4183,56 @@ void CGame::PlayMusic(int index, bool warmode)
     }
 }
 
-void CGame::PlaySoundEffectAtPosition(uint16_t id, int x, int y)
+void CGame::PlaySoundEffectAtPosition(uint16_t id, int x, int y, int z)
 {
-    auto distance = GetDistance(g_Player, CPoint2Di(x, y));
-    g_Game.PlaySoundEffect(id, g_SoundManager.GetVolumeValue(distance));
+    if (!g_SoundManager.IsSpatialAudioEnabled())
+    {
+        auto distance = GetDistance(g_Player, CPoint2Di(x, y));
+        g_Game.PlaySoundEffect(id, g_SoundManager.GetVolumeValue(distance));
+        return;
+    }
+
+    if (id >= 0x0800 || !g_ConfigManager.GetSound())
+    {
+        return;
+    }
+
+    CIndexSound &is = g_Index.m_Sound[id];
+    vfs_refresh_index(&is, DestroySoundCache); // hot-swap a placeholder wave
+    if (is.Address == 0)
+    {
+        return;
+    }
+
+    if (is.UserData == SOUND_NULL)
+    {
+        is.UserData = g_SoundManager.LoadSoundEffect(is);
+        if (is.UserData == SOUND_NULL)
+        {
+            return;
+        }
+        m_UsedSoundList.push_back(&g_Index.m_Sound[id]);
+    }
+    else
+    {
+        if (is.LastAccessTime + is.Delay > g_Ticks)
+        {
+            return;
+        }
+        g_SoundManager.FreeSound((SoundHandle)is.UserData);
+        is.UserData = g_SoundManager.LoadSoundEffect(is);
+        if (is.UserData == SOUND_NULL)
+        {
+            return;
+        }
+    }
+
+    float volume = g_SoundManager.GetVolumeValue(-1);
+    if (volume > 0.0f)
+    {
+        g_SoundManager.PlaySoundEffect3D((SoundHandle)is.UserData, volume, x, y, z);
+        is.LastAccessTime = g_Ticks;
+    }
 }
 
 void CGame::PlaySoundEffect(uint16_t id, float volume)
@@ -4181,6 +4315,16 @@ void CGame::ResumeSound() const
     g_SoundManager.ResumeSound();
 }
 
+static bool IsEvictedHollowSprite(const CIndexObject &io)
+{
+    if (io.UserData == nullptr)
+    {
+        return false;
+    }
+    const auto *spr = static_cast<const CSprite *>(io.UserData);
+    return spr->Texture == nullptr || spr->Texture->IsEvictedOrEmpty();
+}
+
 CSprite *CGame::ExecuteGump(uint16_t id)
 {
     g_DebugContext.lastGumpId = id;
@@ -4191,6 +4335,10 @@ CSprite *CGame::ExecuteGump(uint16_t id)
     CIndexObject &io = g_Index.m_Gump[id];
     vfs_refresh_index(&io, DestroySprite); // hot-swap a placeholder gump
     vfs_gump_dims_resolve(&io); // streamed hole-baked gumps resolve dims on first use
+    if (IsEvictedHollowSprite(io))
+    {
+        EvictIndexObjectFromList(m_UsedGumpList, &io);
+    }
     if (io.UserData == nullptr)
     {
         // a disk replacement is the whole graphic: it needs no index entry
@@ -4232,6 +4380,10 @@ CSprite *CGame::ExecuteLandArt(uint16_t id)
     }
     CIndexObject &io = g_Index.m_Land[id];
     vfs_refresh_index(&io, DestroySprite); // hot-swap a placeholder tile
+    if (IsEvictedHollowSprite(io))
+    {
+        EvictIndexObjectFromList(m_UsedLandList, &io);
+    }
     if (io.UserData == nullptr)
     {
         // nodraw tiles banned - unless a disk replacement supplies the pixels
@@ -4266,6 +4418,10 @@ CSprite *CGame::ExecuteStaticArt(uint16_t id)
 
     CIndexObject &io = g_Index.m_Static[id];
     vfs_refresh_index(&io, DestroySprite); // hot-swap a placeholder art
+    if (IsEvictedHollowSprite(io))
+    {
+        EvictIndexObjectFromList(m_UsedStaticList, &io);
+    }
     if (io.UserData == nullptr)
     {
         // nodraw tiles banned - unless a disk replacement supplies the pixels
@@ -4278,6 +4434,8 @@ CSprite *CGame::ExecuteStaticArt(uint16_t id)
         if (io.UserData != nullptr)
         {
             auto *spr = (CSprite *)io.UserData;
+            // ADR-003 §3.3: CSprite::Width/Height are locked strictly to logical 1x UO pixels,
+            // so static anchor offsets remain identical for 1x, 2x, and 4x art.
             io.Width = ((spr->Width / 2) + 1);
             io.Height = spr->Height - 20;
             m_UsedStaticList.push_back(&g_Index.m_Static[id]);
@@ -4298,14 +4456,18 @@ CSprite *CGame::ExecuteTexture(uint16_t id)
 
     CIndexObject &io = g_Index.m_Texture[id];
     vfs_refresh_index(&io, DestroySprite); // hot-swap a placeholder texture
+    if (IsEvictedHollowSprite(io))
+    {
+        EvictIndexObjectFromList(m_UsedTextureList, &io);
+    }
     if (io.UserData == nullptr)
     {
-        if (io.Address == 0u)
+        if (io.Address == 0u && !g_UOFileReader.HasTextureReplacement(id))
         {
             return nullptr;
         }
 
-        io.UserData = g_UOFileReader.ReadTexture(io);
+        io.UserData = g_UOFileReader.ReadTexture(id, io);
         if (io.UserData != nullptr)
         {
             m_UsedTextureList.push_back(&g_Index.m_Texture[id]);
@@ -4325,14 +4487,18 @@ CSprite *CGame::ExecuteLight(uint8_t id)
 
     CIndexObject &io = g_Index.m_Light[id];
     vfs_refresh_index(&io, DestroySprite); // hot-swap a placeholder light
+    if (IsEvictedHollowSprite(io))
+    {
+        EvictIndexObjectFromList(m_UsedLightList, &io);
+    }
     if (io.UserData == nullptr)
     {
-        if (io.Address == 0u)
+        if (io.Address == 0u && !g_UOFileReader.HasLightReplacement(id))
         {
             return nullptr;
         }
 
-        io.UserData = g_UOFileReader.ReadLight(io);
+        io.UserData = g_UOFileReader.ReadLight(id, io);
         if (io.UserData != nullptr)
         {
             m_UsedLightList.push_back(&g_Index.m_Light[id]);
@@ -4529,15 +4695,31 @@ static void DrawResizepicGump_Internal(uint16_t id, int x, int y, int width, int
             continue;
         }
 
-        RenderAdd_DrawQuad(
-            g_renderCmdList,
-            DrawQuadCmd{ th[i]->Texture,
-                         drawX,
-                         drawY,
-                         uint32_t(drawWidth),
-                         uint32_t(drawHeight),
-                         drawCountX,
-                         drawCountY });
+        const bool hdPlaced = th[i]->IsHDArrayPlaced();
+        if (th[i]->Texture == RENDER_TEXTUREHANDLE_INVALID && !hdPlaced)
+        {
+            continue;
+        }
+        if (hdPlaced || th[i]->StandaloneU < 1.0f || th[i]->StandaloneV < 1.0f)
+        {
+            th[i]->Draw(drawX, drawY, drawWidth, drawHeight, false);
+        }
+        else
+        {
+            if (th[i]->TrackedStandaloneVramBytes > 0)
+            {
+                th[i]->TouchStandaloneSlot();
+            }
+            RenderAdd_DrawQuad(
+                g_renderCmdList,
+                DrawQuadCmd{ th[i]->Texture,
+                             drawX,
+                             drawY,
+                             uint32_t(drawWidth),
+                             uint32_t(drawHeight),
+                             drawCountX,
+                             drawCountY });
+        }
     }
 }
 
@@ -4595,6 +4777,10 @@ void CGame::DrawLandTexture(CLandObject *land, uint16_t color, int x, int y)
             drawMode = SDM_LAND_COLORED;
         }
         assert(spr->Texture != nullptr);
+        if (spr->Texture->Texture == RENDER_TEXTUREHANDLE_INVALID && !spr->Texture->IsHDArrayPlaced())
+        {
+            return;
+        }
         RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{drawMode});
         if (drawMode == SDM_LAND_COLORED)
         {
@@ -4602,14 +4788,25 @@ void CGame::DrawLandTexture(CLandObject *land, uint16_t color, int x, int y)
         }
 #if defined(USE_GL3) || defined(USE_GLES)
         const int arrayLayer = spr->Texture->ArtArrayPlace();
+        const texture_handle_t landArrayTex =
+            (arrayLayer >= 0) ? spr->Texture->GetArrayTexture() : RENDER_TEXTUREHANDLE_INVALID;
+        const bool useArray = (arrayLayer >= 0 && landArrayTex != RENDER_TEXTUREHANDLE_INVALID);
+        if (!useArray && spr->Texture->Texture == RENDER_TEXTUREHANDLE_INVALID)
+        {
+            return;
+        }
+        if (!useArray && spr->Texture->TrackedStandaloneVramBytes > 0)
+        {
+            spr->Texture->TouchStandaloneSlot();
+        }
 #endif
         DrawLandTileCmd cmd{
-            // the texture the tile actually samples: the shared array once the
+            // the texture the tile actually samples: the shared or tiered HD array once the
             // sprite has a layer (the per-vertex layer index selects it), the
             // per-sprite texture otherwise. Both the batcher key and the
             // unbatched fallback bind this, so it must be the real one
 #if defined(USE_GL3) || defined(USE_GLES)
-            (arrayLayer >= 0) ? Render_ArtArrayTexture() : spr->Texture->Texture,
+            useArray ? landArrayTex : spr->Texture->Texture,
 #else
             spr->Texture->Texture,
 #endif
@@ -4633,9 +4830,9 @@ void CGame::DrawLandTexture(CLandObject *land, uint16_t color, int x, int y)
             drawMode
 #if defined(USE_GL3) || defined(USE_GLES)
             ,
-            arrayLayer,
-            spr->Texture->ArtU,
-            spr->Texture->ArtV
+            useArray ? arrayLayer : -1,
+            useArray ? spr->Texture->ArtU : spr->Texture->StandaloneU,
+            useArray ? spr->Texture->ArtV : spr->Texture->StandaloneV
 #endif
         };
         RenderAdd_DrawLandTile(g_renderCmdList, cmd);
@@ -4664,26 +4861,36 @@ void CGame::DrawLandArt(uint16_t id, uint16_t color, int x, int y)
         }
         assert(spr->Texture != nullptr);
 #if defined(USE_GL3) || defined(USE_GLES)
-        // flat land draws as a regular quad: array-place it like the sloped
-        // DrawLandTexture tiles so same-state tiles merge (placement falls
-        // back to the individual texture when not possible)
-        if (spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID)
+        // flat land draws as a regular quad in strictly logical 1x UO pixel dimensions
+        // (e.g. 44x44 even for 2x 88x88 HD art, ADR-003 §3.3): array-place it like the
+        // sloped DrawLandTexture tiles so same-state tiles merge (placement falls back
+        // to the individual texture when not possible)
+        if (spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID || spr->Texture->IsHDArrayPlaced())
         {
             auto cmd = DrawQuadCmd{
                 spr->Texture->Texture,
                 x - 22,
                 y - 22,
-                spr->Texture->Width,
-                spr->Texture->Height
+                uint32_t(spr->Width),
+                uint32_t(spr->Height),
+                spr->Texture->StandaloneU,
+                spr->Texture->StandaloneV
             };
             if (spr->Texture->ArtArrayPlace() >= 0)
             {
-                cmd.texture = Render_ArtArrayTexture();
+                cmd.texture = spr->Texture->GetArrayTexture();
                 cmd.u = spr->Texture->ArtU;
                 cmd.v = spr->Texture->ArtV;
                 cmd.layer = float(spr->Texture->ArrayLayer);
             }
-            RenderAdd_DrawQuad(g_renderCmdList, cmd);
+            else if (spr->Texture->TrackedStandaloneVramBytes > 0)
+            {
+                spr->Texture->TouchStandaloneSlot();
+            }
+            if (cmd.texture != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                RenderAdd_DrawQuad(g_renderCmdList, cmd);
+            }
         }
 #else
         spr->Texture->Draw(x - 22, y - 22);
@@ -4717,24 +4924,33 @@ void CGame::DrawStaticArt(uint16_t id, uint16_t color, int x, int y, bool select
 #if defined(USE_GL3) || defined(USE_GLES)
         // world statics: array-place so same-state runs merge across the
         // isometric interleave (per-vertex layer keeps the painter order);
-        // falls back to the individual texture when placement is not possible
-        if (spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID)
+        // quad footprint stays locked to logical 1x CSprite::Width/Height (ADR-003 §3.3).
+        if (spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID || spr->Texture->IsHDArrayPlaced())
         {
             auto cmd = DrawQuadCmd{
                 spr->Texture->Texture,
                 x - g_Index.m_Static[id].Width,
                 y - g_Index.m_Static[id].Height,
-                spr->Texture->Width,
-                spr->Texture->Height
+                uint32_t(spr->Width),
+                uint32_t(spr->Height),
+                spr->Texture->StandaloneU,
+                spr->Texture->StandaloneV
             };
             if (spr->Texture->ArtArrayPlace() >= 0)
             {
-                cmd.texture = Render_ArtArrayTexture();
+                cmd.texture = spr->Texture->GetArrayTexture();
                 cmd.u = spr->Texture->ArtU;
                 cmd.v = spr->Texture->ArtV;
                 cmd.layer = float(spr->Texture->ArrayLayer);
             }
-            RenderAdd_DrawQuad(g_renderCmdList, cmd);
+            else if (spr->Texture->TrackedStandaloneVramBytes > 0)
+            {
+                spr->Texture->TouchStandaloneSlot();
+            }
+            if (cmd.texture != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                RenderAdd_DrawQuad(g_renderCmdList, cmd);
+            }
         }
 #else
         spr->Texture->Draw(x - g_Index.m_Static[id].Width, y - g_Index.m_Static[id].Height);
@@ -5872,7 +6088,7 @@ void CGame::RemoveRangedObjects()
 {
     if (g_World != nullptr)
     {
-        int objectsRange = g_ConfigManager.UpdateRange;
+        int objectsRange = g_ConfigManager.GetEffectiveVisualViewRange();
 
         CGameObject *go = g_World->m_Items;
 

@@ -13,6 +13,7 @@
 #include "Platform.h"
 #include "Renderer/RenderAPI.h"
 #include "Renderer/RenderCommands.h"
+#include <external/gfx/hd2d_upscale.h>
 
 #define STBIWDEF static inline
 #define STB_IMAGE_WRITE_STATIC
@@ -23,19 +24,36 @@ CScreenshotBuilder g_ScreenshotBuilder;
 
 void CScreenshotBuilder::GetScenePixels(int x, int y, int width, int height)
 {
-    m_Pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
-    m_Width = width;
-    m_Height = height;
+    const float pixelScale = g_GameWindow.GetPixelDensity();
+    const CSize drawableSize = g_GameWindow.GetDrawableSize();
+    int physRect[4] = { x, y, width, height };
+    if (pixelScale > 1.0f)
+    {
+        hd2d_pixel_scale_rect(x, y, width, height, pixelScale, physRect);
+    }
 
-    const auto windowSize = g_GameWindow.GetSize();
-    auto window_width = uint32_t(windowSize.Width);
-    auto window_height = uint32_t(windowSize.Height);
+    const int physX = std::max(0, std::min(physRect[0], drawableSize.Width));
+    const int physY = std::max(0, std::min(physRect[1], drawableSize.Height));
+    const int physW = std::max(0, std::min(physRect[2], drawableSize.Width - physX));
+    const int physH = std::max(0, std::min(physRect[3], drawableSize.Height - physY));
+    if (physW <= 0 || physH <= 0)
+    {
+        m_WaitingForGPUData = false;
+        return;
+    }
+
+    m_Pixels.resize(static_cast<size_t>(physW) * static_cast<size_t>(physH));
+    m_Width = physW;
+    m_Height = physH;
+
+    auto window_width = uint32_t(drawableSize.Width);
+    auto window_height = uint32_t(drawableSize.Height);
     m_WaitingForGPUData = RenderAdd_GetFrameBufferPixels(
         g_renderCmdList,
-        GetFrameBufferPixelsCmd{ x,
-                                 y,
-                                 uint32_t(width),
-                                 uint32_t(height),
+        GetFrameBufferPixelsCmd{ physX,
+                                 physY,
+                                 uint32_t(physW),
+                                 uint32_t(physH),
                                  window_width,
                                  window_height,
                                  &m_Pixels[0],

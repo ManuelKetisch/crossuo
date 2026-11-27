@@ -36,6 +36,9 @@ public:
     bool OnWindowProc(SDL_Event &ev);
     CSize GetSize() { return m_Size; };
     void SetSize(const CSize &size);
+    bool IsRetinaHiDpiEnabled() const { return m_RetinaHiDpi; }
+    float GetPixelDensity() const;
+    CSize GetDrawableSize() const;
     void GetPositionSize(int *x, int *y, int *width, int *height) const;
     void SetPositionSize(int x, int y, int width, int height) const;
     void MaximizeWindow();
@@ -100,6 +103,8 @@ private:
     CSize m_MinSize = CSize(640, 480);
     CSize m_MaxSize = CSize(640, 480);
     int m_iRenderDelay = 0;
+    bool m_RetinaHiDpi = false;
+    mutable float m_PixelDensity = 1.0f;
 };
 
 extern CGameWindow g_GameWindow;

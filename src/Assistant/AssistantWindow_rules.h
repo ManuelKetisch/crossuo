@@ -77,11 +77,38 @@ inline uint32_t AssistantOverlay_ReadableTextOnDark(uint32_t rgba)
     return (nr & 0xFFu) | ((ng & 0xFFu) << 8) | ((nb & 0xFFu) << 16) | 0xFF000000u;
 }
 
+struct AssistantHostLifecycleInput
+{
+    bool AtGameStage = false;
+    bool AssistantEnabled = false;
+    bool ModernHudEnabled = false;
+    bool AssetViewerOpen = false;
+};
+
+inline bool AssistantHost_ShouldInitImGui(const AssistantHostLifecycleInput &in)
+{
+    return in.AtGameStage && (in.AssistantEnabled || in.ModernHudEnabled || in.AssetViewerOpen);
+}
+
+inline bool AssistantHost_ShouldInitAssistant(const AssistantHostLifecycleInput &in)
+{
+    return in.AtGameStage && in.AssistantEnabled;
+}
+
+inline bool AssistantHost_ShouldKeepImGuiOnAssistantShutdown(const AssistantHostLifecycleInput &in)
+{
+    // AssistantWindow_Shutdown() is full host teardown (logout, all-surfaces-off,
+    // or in-game process exit before Render_Shutdown()); only an open standalone
+    // Asset Viewer window keeps the ImGui context alive past it.
+    return in.AssetViewerOpen;
+}
+
 struct AssistantOverlayInputState
 {
     bool ShellVisible = false;
     bool HudVisible = false;
     bool AssetViewerOpen = false;
+    bool ModernHudActive = false;
     bool WantCaptureMouse = false;
     bool WantCaptureKeyboard = false;
     bool WantTextInput = false;
@@ -89,7 +116,8 @@ struct AssistantOverlayInputState
 
 inline bool AssistantOverlay_AnySurfaceVisible(const AssistantOverlayInputState &state)
 {
-    return state.ShellVisible || state.HudVisible || state.AssetViewerOpen;
+    return state.ShellVisible || state.HudVisible || state.AssetViewerOpen ||
+           state.ModernHudActive;
 }
 
 inline bool AssistantOverlay_ShouldShowSystemCursor(const AssistantOverlayInputState &state)
@@ -104,13 +132,19 @@ inline bool AssistantOverlay_ShouldCaptureMouse(const AssistantOverlayInputState
 
 inline bool AssistantOverlay_ShouldCaptureKeyboard(const AssistantOverlayInputState &state)
 {
+    if (!AssistantOverlay_AnySurfaceVisible(state))
+    {
+        return false;
+    }
+
     if (state.WantTextInput)
     {
         return true;
     }
 
-    // The standalone HUD has no text or keyboard widgets, so dragging or clicking it
-    // must not swallow game chat or hotkeys while the shell and viewer are closed.
+    // The standalone HUD and Modern HUD badge have no keyboard navigation, so
+    // dragging or clicking them must not swallow game chat or hotkeys while
+    // no text field is active and the shell/viewer are closed.
     const bool keyboardSurface = state.ShellVisible || state.AssetViewerOpen;
     return keyboardSurface && state.WantCaptureKeyboard;
 }

@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL_stdinc.h>
 #include <cmath> // hypotf
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_video.h>
 #include <xuocore/uodata_color.h>
@@ -19,7 +20,11 @@
 #include "../Target.h"
 #include "../PressedObject.h"
 #include "../SelectedObject.h"
+#include "../TextEngine/EntryText.h"
 #include "../GameObjects/ObjectOnCursor.h"
+#include "../GameObjects/GameWorld.h"
+#include "../GameObjects/GameCharacter.h"
+#include "../GameObjects/GameItem.h"
 #include "../GameObjects/GamePlayer.h"
 #include "../Gumps/GumpCustomHouse.h"
 #include "../Network/Packets.h"
@@ -28,6 +33,11 @@
 #include "../Renderer/RenderShader.h" // g_ColorizerShader and friends
 #include "../Utility/PerfMarker.h"
 #include "xuocore/enumlist.h"
+#if defined(XUO_ASSISTANT)
+#include "../Assistant/core/modernconfig.h"
+#include "../Assistant/ModernHudHost.h"
+#include "../Assistant/AssistantWindow.h"
+#endif
 
 CMouseManager g_MouseManager;
 
@@ -277,6 +287,186 @@ void CMouseManager::ProcessWalking()
             }
         }
     }
+}
+
+bool CMouseManager::IsWasdEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.WasdEnabled;
+#else
+    return false;
+#endif
+}
+
+bool CMouseManager::IsContextualInteractEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.ContextualInteractEnabled;
+#else
+    return false;
+#endif
+}
+
+ModernInputGate::SafetyGateState CMouseManager::CaptureModernInputGateState()
+{
+    ModernInputGate::SafetyGateState gate;
+    gate.inGameState = (g_GameState == GS_GAME);
+    gate.hasPlayerAndWorld = (g_Player != nullptr && g_World != nullptr);
+    gate.windowActive = g_GameWindow.IsActive();
+    gate.consoleNeedEnter = g_ConfigManager.GetConsoleNeedEnter();
+    gate.hasTextEntryFocus = (g_EntryPointer != nullptr);
+    gate.isTargeting = g_Target.IsTargeting();
+#if defined(XUO_ASSISTANT)
+    gate.modernHudWantsKeyboard = ModernHud_WantsKeyboard();
+    gate.assistantWindowVisible = AssistantWindow_IsVisible();
+#else
+    gate.modernHudWantsKeyboard = false;
+    gate.assistantWindowVisible = false;
+#endif
+    const SDL_Keymod mod = SDL_GetModState();
+    gate.hasBlockingModifier =
+        ((mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0);
+    return gate;
+}
+
+void CMouseManager::ProcessWasdWalking()
+{
+    const ModernInputGate::SafetyGateState gate = CaptureModernInputGateState();
+    if (!ModernInputGate::CanProcessWasdMovement(
+            IsWasdEnabled(),
+            gate,
+            g_MovingFromMouse,
+            g_AutoMoving,
+            g_PathFinder.AutoWalking))
+    {
+        return;
+    }
+
+    int numKeys = 0;
+    const auto *keys = SDL_GetKeyboardState(&numKeys);
+    if (keys == nullptr || numKeys <= SDL_SCANCODE_W)
+    {
+        return;
+    }
+
+    const bool w = (keys[SDL_SCANCODE_W] != 0);
+    const bool a = (keys[SDL_SCANCODE_A] != 0);
+    const bool s = (keys[SDL_SCANCODE_S] != 0);
+    const bool d = (keys[SDL_SCANCODE_D] != 0);
+
+    const int dir = ModernInputGate::ComputeWasdDirection(w, a, s, d);
+    if (dir < 0)
+    {
+        return;
+    }
+
+    const bool shiftHeld = ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0);
+    const bool run = ModernInputGate::ComputeWasdRunState(g_ConfigManager.AlwaysRun, shiftHeld);
+
+    if (g_Player->IsDrivingBoat())
+    {
+        CPacketMouseMovementRequest(run, static_cast<uint8_t>(dir)).Send();
+    }
+    else
+    {
+        const bool savedAlwaysRun = g_ConfigManager.AlwaysRun;
+        if (!run && savedAlwaysRun)
+        {
+            g_ConfigManager.AlwaysRun = false;
+        }
+        g_PathFinder.Walk(run, static_cast<uint8_t>(dir));
+        g_ConfigManager.AlwaysRun = savedAlwaysRun;
+    }
+}
+
+bool CMouseManager::TryContextualInteract(uint32_t nowTicks)
+{
+    const ModernInputGate::SafetyGateState gate = CaptureModernInputGateState();
+    if (!ModernInputGate::CanProcessContextualInteract(
+            IsContextualInteractEnabled(), gate, g_ObjectInHand.Enabled, false))
+    {
+        return false;
+    }
+    if (!ModernInputGate::ShouldAllowInteractDebounce(
+            nowTicks, m_LastContextualInteractTicks, m_HasContextualInteractTicks))
+    {
+        return false;
+    }
+
+    const int playerX = g_Player->GetX();
+    const int playerY = g_Player->GetY();
+    const int playerZ = g_Player->GetZ();
+
+    ModernInputGate::InteractPriority bestPrio = ModernInputGate::INTERACT_NONE;
+    ModernInputGate::InteractCandidate bestCand;
+
+    for (WORLD_MAP::const_iterator it = g_World->m_Map.begin(); it != g_World->m_Map.end(); ++it)
+    {
+        CGameObject *obj = it->second;
+        if (obj == nullptr || obj == g_Player)
+        {
+            continue;
+        }
+
+        ModernInputGate::InteractCandidate cand;
+        cand.serial = obj->Serial;
+        cand.dx = static_cast<int>(obj->GetX()) - playerX;
+        cand.dy = static_cast<int>(obj->GetY()) - playerY;
+        cand.dz = static_cast<int>(obj->GetZ()) - playerZ;
+        cand.sameMap = (obj->MapIndex == g_Player->MapIndex);
+        cand.isNpc = obj->NPC;
+        cand.isPlayer = obj->IsPlayer();
+        cand.isContained = (obj->Container != 0xFFFFFFFFu);
+        cand.isHidden = obj->Hidden();
+
+        if (obj->NPC)
+        {
+            CGameCharacter *gc = obj->GameCharacterPtr();
+            if (gc != nullptr)
+            {
+                cand.isDead = gc->IsDead();
+                cand.isHostileNpc =
+                    (gc->Notoriety == NT_SOMEONE_GRAY ||
+                     gc->Notoriety == NT_CRIMINAL ||
+                     gc->Notoriety == NT_ENEMY ||
+                     gc->Notoriety == NT_MURDERER);
+            }
+        }
+        else
+        {
+            CGameItem *item = static_cast<CGameItem *>(obj);
+            cand.isCorpse = obj->IsCorpse();
+            cand.isMultiBody = item->MultiBody;
+            if (obj->GetStaticData() != nullptr)
+            {
+                cand.isDoor = obj->IsDoor();
+                cand.isContainer = obj->IsContainer();
+                cand.isInternal = obj->IsInternal() || obj->NoDrawTile;
+            }
+            else
+            {
+                cand.isInternal = !cand.isCorpse;
+            }
+        }
+
+        const ModernInputGate::InteractPriority prio =
+            ModernInputGate::ClassifyInteractCandidate(cand);
+        if (ModernInputGate::IsBetterInteractCandidate(prio, cand, bestPrio, bestCand))
+        {
+            bestPrio = prio;
+            bestCand = cand;
+        }
+    }
+
+    if (bestPrio == ModernInputGate::INTERACT_NONE || bestCand.serial == 0u)
+    {
+        return false;
+    }
+
+    m_LastContextualInteractTicks = nowTicks;
+    m_HasContextualInteractTicks = true;
+    g_Game.DoubleClick(bestCand.serial);
+    return true;
 }
 
 bool CMouseManager::LoadCursorTextures()

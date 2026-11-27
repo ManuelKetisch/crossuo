@@ -8,4 +8,5 @@ CWeatherEffect::CWeatherEffect()
 {
     ID = RandomInt(2000);
     ScaleRatio = (float)(ID % 20) / 13.0f;
+    DepthParallax = 0.65f + (float)(ID % 10) * 0.08f;
 }

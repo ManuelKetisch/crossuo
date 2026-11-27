@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <common/utils.h> // countof
 #include "Renderer/RenderAPI.h"
+#if defined(XUO_SDL_GPU)
+#include "Renderer/GPU/RenderGPUDevice.h"
+#endif
 #include "icon_client.h"
 #include "xuocore/enumlist.h"
 
@@ -107,6 +110,10 @@ EM_JS(void, web_hook_webgl_events, (), {
 #include "ScreenStages/MainScreen.h"
 #include "Gumps/Gump.h"
 #include "Splash.h"
+#include <external/gfx/hd2d_upscale.h>
+#if defined(XUO_ASSISTANT)
+#include "Assistant/core/modernconfig.h"
+#endif
 
 CGameWindow g_GameWindow;
 
@@ -117,6 +124,36 @@ CGameWindow::CGameWindow()
 
 CGameWindow::~CGameWindow() = default;
 
+float CGameWindow::GetPixelDensity() const
+{
+    if (!m_RetinaHiDpi || m_window == nullptr)
+    {
+        m_PixelDensity = 1.0f;
+        return 1.0f;
+    }
+    const float density = hd2d_pixel_scale_clamp(SDL_GetWindowPixelDensity(m_window));
+    m_PixelDensity = density;
+    return density;
+}
+
+CSize CGameWindow::GetDrawableSize() const
+{
+    if (!m_RetinaHiDpi || m_window == nullptr)
+    {
+        return m_Size;
+    }
+    int pixW = 0;
+    int pixH = 0;
+    if (SDL_GetWindowSizeInPixels(m_window, &pixW, &pixH) && pixW > 0 && pixH > 0)
+    {
+        return CSize(pixW, pixH);
+    }
+    const float density = GetPixelDensity();
+    return CSize(
+        hd2d_pixel_scale_round(m_Size.Width, density),
+        hd2d_pixel_scale_round(m_Size.Height, density));
+}
+
 void CGameWindow::SetRenderTimerDelay(int delay)
 {
     m_iRenderDelay = delay;
@@ -126,6 +163,14 @@ bool CGameWindow::OnCreate()
 {
     if (!Render_Init(m_window))
     {
+#if defined(XUO_SDL_GPU)
+        if (Render_IsGPUBackendRequested())
+        {
+            Error(Client, "error initializing SDL_GPU backend");
+            ShowMessage("Error initializing SDL_GPU backend", "Error");
+            return false;
+        }
+#endif
         Error(Client, "error initializing OpenGL");
         ShowMessage("Error initializing OpenGL", "Error");
         return false;
@@ -1418,54 +1463,87 @@ bool CGameWindow::Create(const char *title, bool showCursor, int width, int heig
     {
         return false;
     }
-    // The context flavour has to be settled before the first window with
-    // SDL_WINDOW_OPENGL exists: SDL chooses the GL/EGL library the first time
-    // it sees one and never revisits that choice. glctx_probe creates and
-    // destroys a hidden 1x1 window for each candidate, which is why it must
-    // run here, after video init and before the game window.
-    const enum glctx_flavor preferred =
-        glctx_flavor_from_name(getenv("XUO_RENDER"));
-    (void)preferred;
-#if defined(USE_GL1)
-    const enum glctx_flavor flavor = GLCTX_FLAVOR_NONE;
-    glctx_mark_flavor(flavor);
-#elif defined(USE_GL3) && !defined(XUO_GL_RUNTIME)
-    const enum glctx_flavor flavor = GLCTX_FLAVOR_GL3;
-    glctx_mark_flavor(flavor);
-    win_gfx_context_attrbutes(false);
-#elif defined(USE_GLES2) && !defined(XUO_GL_RUNTIME)
-    const enum glctx_flavor flavor = GLCTX_FLAVOR_GLES3;
-    glctx_mark_flavor(flavor);
-    win_gfx_context_attrbutes(false);
-#else
-    const enum glctx_flavor flavor = glctx_probe(preferred);
+    bool useGpuBackend = false;
+#if defined(XUO_SDL_GPU)
+    useGpuBackend = Render_IsGPUBackendRequested();
 #endif
-    if (flavor == GLCTX_FLAVOR_NONE)
+    if (!useGpuBackend)
     {
-        SDL_ShowSimpleMessageBox(
-            SDL_MESSAGEBOX_ERROR,
-            "Error",
-            "This system does not provide a usable OpenGL context.\n"
-            "CrossUO needs either desktop OpenGL 3.2 (core profile) or "
-            "OpenGL ES 3.",
-            nullptr);
-        return false;
-    }
-    Info(
-        Client,
-        "GL flavour: %s (%d.%d%s)",
-        glctx_flavor_name(flavor),
-        glctx_caps_get()->version_major,
-        glctx_caps_get()->version_minor,
-        glctx_caps_get()->is_es ? " ES" : "");
-#if defined(XUO_EMSC)
-    web_watch_webgl_context();
-    web_hook_webgl_events();
+        // The context flavour has to be settled before the first window with
+        // SDL_WINDOW_OPENGL exists: SDL chooses the GL/EGL library the first time
+        // it sees one and never revisits that choice. glctx_probe creates and
+        // destroys a hidden 1x1 window for each candidate, which is why it must
+        // run here, after video init and before the game window.
+        const enum glctx_flavor preferred =
+            glctx_flavor_from_name(getenv("XUO_RENDER"));
+        (void)preferred;
+#if defined(USE_GL1)
+        const enum glctx_flavor flavor = GLCTX_FLAVOR_NONE;
+        glctx_mark_flavor(flavor);
+#elif defined(USE_GL3) && !defined(XUO_GL_RUNTIME)
+        const enum glctx_flavor flavor = GLCTX_FLAVOR_GL3;
+        glctx_mark_flavor(flavor);
+        win_gfx_context_attrbutes(false);
+#elif defined(USE_GLES2) && !defined(XUO_GL_RUNTIME)
+        const enum glctx_flavor flavor = GLCTX_FLAVOR_GLES3;
+        glctx_mark_flavor(flavor);
+        win_gfx_context_attrbutes(false);
+#else
+        const enum glctx_flavor flavor = glctx_probe(preferred);
 #endif
+        if (flavor == GLCTX_FLAVOR_NONE)
+        {
+            SDL_ShowSimpleMessageBox(
+                SDL_MESSAGEBOX_ERROR,
+                "Error",
+                "This system does not provide a usable OpenGL context.\n"
+                "CrossUO needs either desktop OpenGL 3.2 (core profile) or "
+                "OpenGL ES 3.",
+                nullptr);
+            return false;
+        }
+        Info(
+            Client,
+            "GL flavour: %s (%d.%d%s)",
+            glctx_flavor_name(flavor),
+            glctx_caps_get()->version_major,
+            glctx_caps_get()->version_minor,
+            glctx_caps_get()->is_es ? " ES" : "");
+#if defined(XUO_EMSC)
+        web_watch_webgl_context();
+        web_hook_webgl_events();
+#endif
+    }
+    else
+    {
+        const char *reqRender = getenv("XUO_RENDER");
+        Info(
+            Client,
+            "Renderer backend: SDL_GPU (XUO_RENDER=%s)",
+            reqRender != nullptr ? reqRender : "gpu");
+    }
 
     m_Size.Width = width;
     m_Size.Height = height;
-    Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL;
+    m_RetinaHiDpi = false;
+#if defined(XUO_ASSISTANT)
+    m_RetinaHiDpi = xuoassist::g_ModernConfig.RetinaHiDpi;
+#endif
+    Uint32 window_flags = SDL_WINDOW_RESIZABLE;
+    if (useGpuBackend)
+    {
+#if defined(__APPLE__)
+        window_flags |= SDL_WINDOW_METAL;
+#endif
+    }
+    else
+    {
+        window_flags |= SDL_WINDOW_OPENGL;
+    }
+    if (m_RetinaHiDpi)
+    {
+        window_flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    }
 #if defined(XUO_EMSC)
     // the renderer asks for the attributes of the WebGL2 context the
     // emscripten bootstrap already created and made current on the canvas, so
@@ -1480,6 +1558,25 @@ bool CGameWindow::Create(const char *title, bool showCursor, int width, int heig
         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Coult not create window: %s\n", SDL_GetError());
         return false;
     }
+
+    int actualW = width;
+    int actualH = height;
+    if (SDL_GetWindowSize(m_window, &actualW, &actualH) && actualW > 0 && actualH > 0)
+    {
+        m_Size.Width = actualW;
+        m_Size.Height = actualH;
+    }
+    const float pixelDensity = GetPixelDensity();
+    const CSize drawableSize = GetDrawableSize();
+    Info(
+        Client,
+        "HiDPI: RetinaHiDpi=%d pixelDensity=%.2f logical=%dx%d physical=%dx%d",
+        m_RetinaHiDpi ? 1 : 0,
+        pixelDensity,
+        m_Size.Width,
+        m_Size.Height,
+        drawableSize.Width,
+        drawableSize.Height);
 
     // SDL3: text input is disabled by default (SDL2 enabled it from video
     // init). The game console and entry gumps consume SDL_EVENT_TEXT_INPUT,
@@ -1566,6 +1663,7 @@ bool CGameWindow::OnWindowProc(SDL_Event &ev)
         case SDL_EVENT_WINDOW_MOVED:
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         case SDL_EVENT_WINDOW_MINIMIZED:
         case SDL_EVENT_WINDOW_MAXIMIZED:
         case SDL_EVENT_WINDOW_RESTORED:
@@ -1622,7 +1720,6 @@ bool CGameWindow::OnWindowProc(SDL_Event &ev)
         }
         break;
 
-        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED:
         {
 #if defined(XUO_EMSC)
@@ -1632,6 +1729,29 @@ bool CGameWindow::OnWindowProc(SDL_Event &ev)
             }
 #endif
             m_Size = { ev.window.data1, ev.window.data2 };
+            (void)GetPixelDensity();
+            OnResize();
+        }
+        break;
+
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        {
+            // SDL3 delivers physical pixels in PIXEL_SIZE_CHANGED; keep m_Size strictly
+            // in logical points so all UO UI, gumps, and mouse picking stay in logical space.
+            int logicalW = m_Size.Width;
+            int logicalH = m_Size.Height;
+            if (SDL_GetWindowSize(m_window, &logicalW, &logicalH) && logicalW > 0 && logicalH > 0)
+            {
+#if defined(XUO_EMSC)
+                if (logicalW < 50 || logicalH < 50)
+                {
+                    TOUCH_LOG("SIZE-DEGENERATE windowevent %dx%d", logicalW, logicalH);
+                }
+#endif
+                m_Size = { logicalW, logicalH };
+            }
+            (void)GetPixelDensity();
             OnResize();
         }
         break;

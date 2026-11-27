@@ -16,6 +16,9 @@
 #include "../GameObjects/GameCharacter.h"
 #include "../GameObjects/GamePlayer.h"
 #include "xuocore/enumlist.h"
+#if defined(XUO_ASSISTANT)
+#include "../Assistant/ModernHudHost.h"
+#endif
 
 namespace
 {
@@ -223,6 +226,112 @@ void CObjectPropertiesManager::Reset()
     g_ToolTip.Reset();
 }
 
+void CObjectPropertiesManager::ClearAll()
+{
+    m_Map.clear();
+    m_PendingCompareRequests.clear();
+    m_Object = nullptr;
+    g_ToolTip.Reset();
+}
+
+void CObjectPropertiesManager::Remove(uint32_t serial)
+{
+    if (serial == 0u)
+    {
+        return;
+    }
+    m_Map.erase(serial);
+    m_PendingCompareRequests.erase(serial);
+    if (g_ToolTip.IsComparingSerial(serial))
+    {
+        g_ToolTip.InvalidateComparison();
+    }
+}
+
+bool CObjectPropertiesManager::IsPrefetchableEquipmentLayer(int layer)
+{
+    return IsPaperdollEquipmentLayer(layer) && layer != OL_HAIR && layer != OL_BEARD &&
+           layer != OL_BACKPACK;
+}
+
+bool CObjectPropertiesManager::PrefetchEquippedSerial(
+    uint32_t serial,
+    uint32_t expectedRevision,
+    bool hasExpectedRevision)
+{
+    if (!g_TooltipsEnabled || serial == 0u)
+    {
+        return false;
+    }
+
+    const CObjectProperty *existing = Find(serial);
+    if (existing != nullptr && !existing->Empty())
+    {
+        if (!hasExpectedRevision || existing->Revision == expectedRevision)
+        {
+            return false;
+        }
+    }
+
+    if (m_PendingCompareRequests.size() > 16u)
+    {
+        for (auto reqIt = m_PendingCompareRequests.begin();
+             reqIt != m_PendingCompareRequests.end();)
+        {
+            const bool expired = (g_Ticks - reqIt->second) >= kCompareOplPruneMs;
+            const bool gone =
+                (g_World == nullptr || g_World->FindWorldObject(reqIt->first) == nullptr);
+            if (expired || gone)
+            {
+                reqIt = m_PendingCompareRequests.erase(reqIt);
+            }
+            else
+            {
+                ++reqIt;
+            }
+        }
+    }
+
+    const auto reqIt = m_PendingCompareRequests.find(serial);
+    if (reqIt != m_PendingCompareRequests.end() &&
+        (g_Ticks - reqIt->second) < kCompareOplRetryMs)
+    {
+        return false;
+    }
+
+    m_PendingCompareRequests[serial] = g_Ticks;
+    g_PacketManager.AddMegaClilocRequest(static_cast<int>(serial));
+    return true;
+}
+
+int CObjectPropertiesManager::PrefetchEquippedPaperdoll(CGameCharacter *player)
+{
+    if (player == nullptr || !g_TooltipsEnabled)
+    {
+        return 0;
+    }
+
+    int queuedCount = 0;
+    for (int layer = 1; layer < OL_EXTENDED_COUNT; ++layer)
+    {
+        if (!IsPrefetchableEquipmentLayer(layer))
+        {
+            continue;
+        }
+
+        CGameItem *equipped = player->FindLayer(layer);
+        if (equipped != nullptr && equipped->Serial != 0u)
+        {
+            if (PrefetchEquippedSerial(equipped->Serial))
+            {
+                ++queuedCount;
+            }
+        }
+    }
+
+    return queuedCount;
+}
+
 bool CObjectPropertiesManager::RevisionCheck(int serial, int revision) const
 {
     const auto it = m_Map.find(serial);
@@ -288,6 +397,15 @@ void CObjectPropertiesManager::Display(int serial)
     if (!g_ConfigManager.GetItemPropertiesIcon() ||
         g_ConfigManager.GetItemPropertiesMode() == OPM_FOLLOW_MOUSE)
     {
+#if defined(XUO_ASSISTANT)
+        // When Modern HUD is active, ItemTooltipHud renders the dark gothic
+        // ImGui tooltip card; suppress the classic bitmap tooltip to avoid overlap.
+        if (ModernHud_IsActive())
+        {
+            g_ToolTip.Reset();
+            return;
+        }
+#endif
         const uint32_t itemSerial = static_cast<uint32_t>(serial);
         const CObjectProperty &hoveredProp = it->second;
         CGameItem *item = (g_ConfigManager.CompareEquipmentOnCtrl && g_World != nullptr)

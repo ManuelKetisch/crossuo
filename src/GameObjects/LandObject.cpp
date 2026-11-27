@@ -6,6 +6,8 @@
 #include <xuocore/uodata.h>
 #include "../CrossUO.h"
 #include "../SelectedObject.h"
+#include "../Renderer/HD2DPassHost.h"
+#include "../Renderer/HD2DWater.h"
 #include "../Utility/PerfMarker.h"
 #include "GameObjects/MapObject.h"
 
@@ -127,6 +129,38 @@ void CLandObject::Draw(int x, int y)
         else
         {
             g_Game.DrawLandTexture(this, objColor, x, y);
+        }
+
+        if (HD2DPassHost_IsActive() && OriginalGraphic < g_Data.m_Land.size() &&
+            ::IsWet(g_Data.m_Land[OriginalGraphic].Flags))
+        {
+            float corners[4];
+            if (IsStretched)
+            {
+                const float baseY = float(y + (m_Z * 4));
+                corners[0] = (baseY - 22.0f) - float(m_Rect.x);
+                corners[1] = baseY - float(m_Rect.y);
+                corners[2] = baseY - float(m_Rect.h);
+                corners[3] = (baseY + 22.0f) - float(m_Rect.w);
+            }
+            else
+            {
+                corners[0] = float(y - 22);
+                corners[1] = float(y);
+                corners[2] = float(y);
+                corners[3] = float(y + 22);
+            }
+            const int8_t surfZ = int8_t(IsStretched ? AverageZ : m_Z);
+            HD2DWater_RecordTile(
+                int16_t(GetX()),
+                int16_t(GetY()),
+                surfZ,
+                float(PriorityZ),
+                g_WorldObjectDepth,
+                float(x),
+                corners,
+                IsStretched,
+                false);
         }
     }
 }

@@ -9,10 +9,24 @@
 #define RENDERER_INTERNAL
 #include "RenderInternal.h"
 #include "RenderCommands.h"
+#include "RenderTexture.h"
+#if defined(XUO_SDL_GPU)
+#include "GPU/RenderGPUDevice.h"
+#endif
 #include <external/gfx/gfx.h>
 #include <stdio.h> // fprintf (XUO_BATCH_LOG)
 #include <stdlib.h> // getenv
 #include <string.h> // memcmp
+
+// Implemented in RenderState.cpp (MOD-033: binds standalone 2D _n/_e and uploads
+// GL3 uMaterialParams for both 2D-array and standalone 2D HD material draws).
+void RenderState_SetMaterialState(
+    RenderState *state,
+    TextureType textureType,
+    texture_handle_t normalTex,
+    texture_handle_t emissiveTex,
+    uint8_t materialFlags,
+    bool forced = false);
 
 namespace {
 
@@ -28,7 +42,11 @@ static bool BatchDisabled()
 
 struct alignas(4) RenderBatchKey
 {
-    texture_handle_t texture;
+    texture_handle_t texture;         // Unit 0 (2D) or Unit 1 (albedo 2D array)
+    texture_handle_t normalTexture;   // Unit 2 (_n 2D array) or Unit 4 (2D _n)
+    texture_handle_t emissiveTexture; // Unit 3 (_e 2D array) or Unit 5 (2D _e)
+    TextureType textureType;
+    uint8_t materialFlags;            // RenderMaterialFlags (normal/emissive/DXT5nm)
     int drawMode;
     uint32_t paletteVersion;
     float circleTrans[3];
@@ -42,6 +60,107 @@ struct alignas(4) RenderBatchKey
     ColorMask colorMask;
     uint32_t program;
 };
+
+static void ResolveBatchMaterial(
+    TextureType texType,
+    texture_handle_t batchTexture,
+    texture_handle_t cmdNormalTex,
+    texture_handle_t cmdEmissiveTex,
+    uint8_t cmdMaterialFlags,
+    texture_handle_t &outNormalTex,
+    texture_handle_t &outEmissiveTex,
+    uint8_t &outFlags)
+{
+    outNormalTex = RENDER_TEXTUREHANDLE_INVALID;
+    outEmissiveTex = RENDER_TEXTUREHANDLE_INVALID;
+    outFlags = RenderMaterial_None;
+
+    if (texType == TextureType::TextureType_Texture2DArray)
+    {
+        Render_GetPairedMaterialArrays(batchTexture, outNormalTex, outEmissiveTex);
+        if (outNormalTex == RENDER_TEXTUREHANDLE_INVALID &&
+            outEmissiveTex == RENDER_TEXTUREHANDLE_INVALID)
+        {
+            return;
+        }
+        if ((cmdMaterialFlags & RenderMaterial_Explicit) != 0u)
+        {
+            uint8_t f = RenderMaterial_None;
+            if ((cmdMaterialFlags & RenderMaterial_HasNormal) != 0u &&
+                outNormalTex != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                f |= RenderMaterial_HasNormal;
+                if ((cmdMaterialFlags & RenderMaterial_NormalDXT5nm) != 0u)
+                {
+                    f |= RenderMaterial_NormalDXT5nm;
+                }
+            }
+            if ((cmdMaterialFlags & RenderMaterial_HasEmissive) != 0u &&
+                outEmissiveTex != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                f |= RenderMaterial_HasEmissive;
+            }
+            outFlags = f;
+        }
+        else
+        {
+            // Direct array draws (e.g. CrossUO::DrawStaticArt/DrawLandArt) against an HD
+            // tiered bucket: omitted layers are initialized with neutral flat normal (0,0,1)
+            // and neutral emissive (0,0,0,1), so enabling paired shading is seam-free.
+            uint8_t f = RenderMaterial_None;
+            if (outNormalTex != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                f |= RenderMaterial_HasNormal;
+                if (CRenderTexture::IsArrayNormalDxt5nm(batchTexture))
+                {
+                    f |= RenderMaterial_NormalDXT5nm;
+                }
+            }
+            if (outEmissiveTex != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                f |= RenderMaterial_HasEmissive;
+            }
+            outFlags = f;
+        }
+        return;
+    }
+
+    // Standalone 2D texture (stock 1x sprite, or >512px / overflow HD sprite)
+    if (cmdNormalTex != RENDER_TEXTUREHANDLE_INVALID ||
+        cmdEmissiveTex != RENDER_TEXTUREHANDLE_INVALID ||
+        (cmdMaterialFlags & RenderMaterial_Explicit) != 0u)
+    {
+        outNormalTex = cmdNormalTex;
+        outEmissiveTex = cmdEmissiveTex;
+        uint8_t f = RenderMaterial_None;
+        if (outNormalTex != RENDER_TEXTUREHANDLE_INVALID &&
+            ((cmdMaterialFlags & RenderMaterial_HasNormal) != 0u ||
+             (cmdMaterialFlags & RenderMaterial_Explicit) == 0u))
+        {
+            f |= RenderMaterial_HasNormal;
+            if ((cmdMaterialFlags & RenderMaterial_NormalDXT5nm) != 0u)
+            {
+                f |= RenderMaterial_NormalDXT5nm;
+            }
+        }
+        if (outEmissiveTex != RENDER_TEXTUREHANDLE_INVALID &&
+            ((cmdMaterialFlags & RenderMaterial_HasEmissive) != 0u ||
+             (cmdMaterialFlags & RenderMaterial_Explicit) == 0u))
+        {
+            f |= RenderMaterial_HasEmissive;
+        }
+        outFlags = f;
+    }
+    else
+    {
+        uint8_t lookupFlags = RenderMaterial_None;
+        if (CRenderTexture::LookupStandaloneMaterial(
+                batchTexture, outNormalTex, outEmissiveTex, lookupFlags))
+        {
+            outFlags = uint8_t(lookupFlags & ~RenderMaterial_Explicit);
+        }
+    }
+}
 
 // pending batch state (4 vertices per quad in strip order, expanded to
 // 6 triangle-list vertices at flush time only when the batch actually merges)
@@ -61,10 +180,20 @@ static float s_layerMin = 1e9f;
 static float s_layerMax = -1e9f;
 static BatchKind s_kind = BatchKind::NoBatch;
 
-RenderBatchKey MakeKey(RenderState *state, texture_handle_t texture)
+RenderBatchKey MakeKey(
+    RenderState *state,
+    texture_handle_t texture,
+    TextureType textureType = TextureType::TextureType_Texture2D,
+    texture_handle_t normalTexture = RENDER_TEXTUREHANDLE_INVALID,
+    texture_handle_t emissiveTexture = RENDER_TEXTUREHANDLE_INVALID,
+    uint8_t materialFlags = RenderMaterial_None)
 {
     RenderBatchKey key = {}; // zero-init: keeps memcmp padding-stable
     key.texture = texture;
+    key.normalTexture = normalTexture;
+    key.emissiveTexture = emissiveTexture;
+    key.textureType = textureType;
+    key.materialFlags = materialFlags;
     key.drawMode = state->currentDrawMode;
     key.paletteVersion = state->paletteVersion;
     key.circleTrans[0] = state->circleTrans[0];
@@ -132,14 +261,41 @@ static void AppendStripQuad(
 
 void RenderBatch_AddQuad(RenderState *state, const DrawQuadCmd &cmd)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
     // the depth buffer (world pass enables it) - not the pending slots - now
     // keeps ground-under-objects order, so land/quads accumulate independently
     // and flush on real state changes only
-    // array-placed sprites key on the shared array texture so they merge
-    // with each other; the per-sprite handle is irrelevant
-    const texture_handle_t batchTexture =
-        (cmd.layer >= 0.0f) ? Render_ArtArrayTexture() : cmd.texture;
-    RenderBatchKey key = MakeKey(state, batchTexture);
+    // array-placed sprites key on their paired array handles (unit 1 albedo +
+    // unit 2 _n + unit 3 _e) so same-tier sprites merge cleanly.
+    texture_handle_t batchTexture = cmd.texture;
+    TextureType batchTexType = TextureType::TextureType_Texture2D;
+    if (cmd.layer >= 0.0f)
+    {
+        batchTexType = TextureType::TextureType_Texture2DArray;
+        batchTexture = (cmd.texture != RENDER_TEXTUREHANDLE_INVALID &&
+                        Render_IsArtArrayTexture(cmd.texture))
+                           ? cmd.texture
+                           : Render_ArtArrayTexture();
+    }
+    texture_handle_t normalTex = RENDER_TEXTUREHANDLE_INVALID;
+    texture_handle_t emissiveTex = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t matFlags = RenderMaterial_None;
+    ResolveBatchMaterial(
+        batchTexType,
+        batchTexture,
+        cmd.normalTexture,
+        cmd.emissiveTexture,
+        cmd.materialFlags,
+        normalTex,
+        emissiveTex,
+        matFlags);
+    RenderBatchKey key =
+        MakeKey(state, batchTexture, batchTexType, normalTex, emissiveTex, matFlags);
     if (s_pending && (memcmp(&key, &s_key, sizeof(key)) != 0 || s_quadCount >= MAX_BATCH_QUADS))
     {
         RenderBatch_Flush(state);
@@ -197,6 +353,12 @@ void RenderBatch_AddQuad(RenderState *state, const DrawQuadCmd &cmd)
 
 void RenderBatch_AddUntexturedQuad(RenderState *state, const DrawUntexturedQuadCmd &cmd)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
     RenderBatchKey key = MakeKey(state, _whiteTex);
     if (s_pending && (memcmp(&key, &s_key, sizeof(key)) != 0 || s_quadCount >= MAX_BATCH_QUADS))
     {
@@ -237,9 +399,36 @@ void RenderBatch_AddUntexturedQuad(RenderState *state, const DrawUntexturedQuadC
 
 void RenderBatch_AddLandTile(RenderState *state, const DrawLandTileCmd &cmd)
 {
-    const texture_handle_t batchTexture =
-        (cmd.layer >= 0) ? Render_ArtArrayTexture() : cmd.texture;
-    RenderBatchKey key = MakeKey(state, batchTexture);
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
+    texture_handle_t batchTexture = cmd.texture;
+    TextureType batchTexType = TextureType::TextureType_Texture2D;
+    if (cmd.layer >= 0)
+    {
+        batchTexType = TextureType::TextureType_Texture2DArray;
+        batchTexture = (cmd.texture != RENDER_TEXTUREHANDLE_INVALID &&
+                        Render_IsArtArrayTexture(cmd.texture))
+                           ? cmd.texture
+                           : Render_ArtArrayTexture();
+    }
+    texture_handle_t normalTex = RENDER_TEXTUREHANDLE_INVALID;
+    texture_handle_t emissiveTex = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t matFlags = RenderMaterial_None;
+    ResolveBatchMaterial(
+        batchTexType,
+        batchTexture,
+        cmd.normalTexture,
+        cmd.emissiveTexture,
+        cmd.materialFlags,
+        normalTex,
+        emissiveTex,
+        matFlags);
+    RenderBatchKey key =
+        MakeKey(state, batchTexture, batchTexType, normalTex, emissiveTex, matFlags);
     if (s_pending && (memcmp(&key, &s_key, sizeof(key)) != 0 || s_quadCount >= MAX_BATCH_QUADS))
     {
         RenderBatch_Flush(state);
@@ -304,6 +493,12 @@ void RenderBatch_AddLandTile(RenderState *state, const DrawLandTileCmd &cmd)
 
 void RenderBatch_OnCommand(RenderState *state, RenderCommandType type, const void *cmd)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return;
+    }
+#endif
     if (!s_pending)
     {
         return;
@@ -315,8 +510,8 @@ void RenderBatch_OnCommand(RenderState *state, RenderCommandType type, const voi
         // actual change (no-op commands are frequent and keep batches alive)
         case RenderCommandType::Cmd_SetTexture:
         {
-            auto texture = ((const SetTextureCmd *)cmd)->texture;
-            if (texture != s_key.texture)
+            const auto *texCmd = (const SetTextureCmd *)cmd;
+            if (texCmd->texture != s_key.texture || texCmd->type != s_key.textureType)
             {
                 RenderBatch_Flush(state);
             }
@@ -490,6 +685,15 @@ void RenderBatch_OnCommand(RenderState *state, RenderCommandType type, const voi
 
 void RenderBatch_Flush(RenderState *state)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        s_quadCount = 0;
+        s_pending = false;
+        s_kind = BatchKind::NoBatch;
+        return;
+    }
+#endif
     if (s_pending && g_batchLog)
     {
         fprintf(
@@ -507,12 +711,24 @@ void RenderBatch_Flush(RenderState *state)
         return;
     }
 
-    // the land array lives persistently on texture unit 1; skip the sampler2D
-    // bind for it (binding it to the GL_TEXTURE_2D target would be invalid)
-    if (s_key.texture != Render_ArtArrayTexture())
+    // Bind either the paired 2D texture arrays (Unit 1 albedo + Unit 2 _n + Unit 3 _e)
+    // or the standalone sampler2D on Unit 0 (+ optional Unit 4 _n / Unit 5 _e), and
+    // sync the GL3 material flags uniform so stock sprites never bleed into HD batches.
+    if (s_key.textureType == TextureType::TextureType_Texture2DArray)
+    {
+        RenderState_SetMaterialArrays(
+            state, s_key.texture, s_key.normalTexture, s_key.emissiveTexture);
+    }
+    else
     {
         RenderState_SetTexture(state, TextureType::TextureType_Texture2D, s_key.texture);
     }
+    RenderState_SetMaterialState(
+        state,
+        s_key.textureType,
+        s_key.normalTexture,
+        s_key.emissiveTexture,
+        s_key.materialFlags);
 
     // vertex positions are baked with the model translation at add time
     const glm::mat4 model(1.0f);

@@ -6,6 +6,13 @@
 #include <external/gfx/gfx.h>
 #include "RenderAPI.h"
 
+enum RenderShaderType : int
+{
+    RenderShaderType_Death = 0,
+    RenderShaderType_Colorize = 1,
+    RenderShaderType_Custom = 2,
+};
+
 struct CRenderShader
 {
 #if defined(USE_GL1)
@@ -17,13 +24,13 @@ struct CRenderShader
     GLuint m_ColorTablePointer = 0;
     GLuint m_DrawModePointer = 0;
 #else
-    ShaderPipeline m_ShaderPipeline;
-    uint32_t m_TexturePointer = 0;
+    mutable ShaderPipeline m_ShaderPipeline;
+    uint32_t m_TexturePointer = RENDER_SHADERUNIFORMID_INVALID;
     // Colorize
-    uint32_t m_ColorTablePointer = 0;
-    uint32_t m_DrawModePointer = 0;
+    uint32_t m_ColorTablePointer = RENDER_SHADERUNIFORMID_INVALID;
+    uint32_t m_DrawModePointer = RENDER_SHADERUNIFORMID_INVALID;
 #endif
-    int m_Type = 1;
+    int m_Type = RenderShaderType_Colorize;
     bool Init(const char *vertexShaderData, const char *fragmentShaderData, int type);
     void Enable() const;
     void Disable();

@@ -15,9 +15,166 @@
 #include "../ArtReplacer.h"
 #include "../StumpsData.h"
 #include "../Sprite.h"
+#include "../Renderer/RenderAPI.h"
+#include "../Renderer/RenderTexture.h"
 #include "xuocore/mulstruct.h"
 
 UOFileReader g_UOFileReader;
+
+namespace
+{
+
+void FillMipUploadArray(
+    const std::vector<ArtReplacerHDMip> &src, std::vector<HDMipLevelUpload> &dst)
+{
+    dst.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+    {
+        dst[i].width = src[i].width;
+        dst[i].height = src[i].height;
+        dst[i].paddedWidth = src[i].paddedWidth;
+        dst[i].paddedHeight = src[i].paddedHeight;
+        dst[i].data = src[i].bytes.empty() ? nullptr : src[i].bytes.data();
+        dst[i].dataSize = uint32_t(src[i].bytes.size());
+    }
+}
+
+// Uploads an HD replacement asset (KTX2 compressed mips or 32bpp RGBA8 + optional
+// _n/_e sidecars) into MOD-031's tiered 3-array buckets (or budgeted standalone 2D)
+// while locking CSprite::Width/Height strictly to logical 1x UO pixels (ADR-003 §3.3).
+CSprite *LoadHDSpriteReplacement(
+    int kind,
+    uint16_t id,
+    int expectedLogicalW,
+    int expectedLogicalH,
+    bool skipHitMask,
+    bool computeContentBounds)
+{
+    if (!art_replacer_is_hd_asset(kind, id))
+    {
+        return nullptr;
+    }
+
+    ArtReplacerHDAsset asset;
+    if (!art_replacer_decode_hd_asset(
+            kind, id, expectedLogicalW, expectedLogicalH, !skipHitMask, asset))
+    {
+        return nullptr;
+    }
+
+    std::vector<HDMipLevelUpload> albedoMips;
+    std::vector<HDMipLevelUpload> normalMips;
+    std::vector<HDMipLevelUpload> emissiveMips;
+    FillMipUploadArray(asset.albedoMips, albedoMips);
+    if (asset.hasNormal)
+    {
+        FillMipUploadArray(asset.normalMips, normalMips);
+    }
+    if (asset.hasEmissive)
+    {
+        FillMipUploadArray(asset.emissiveMips, emissiveMips);
+    }
+    if (albedoMips.empty())
+    {
+        return nullptr;
+    }
+
+    HDArrayUploadDesc desc = {};
+    desc.logicalWidth = uint32_t(asset.logicalWidth);
+    desc.logicalHeight = uint32_t(asset.logicalHeight);
+    desc.physicalWidth = uint32_t(asset.physicalWidth);
+    desc.physicalHeight = uint32_t(asset.physicalHeight);
+    desc.texScale = asset.texScale;
+    desc.compressed = asset.compressed;
+    desc.internalFormatAlbedo = asset.internalFormatAlbedo;
+    desc.internalFormatNormal = asset.internalFormatNormal;
+    desc.internalFormatEmissive = asset.internalFormatEmissive;
+    desc.mipCount = uint32_t(albedoMips.size());
+    desc.albedoMips = albedoMips.data();
+    desc.normalMips = normalMips.empty() ? nullptr : normalMips.data();
+    desc.emissiveMips = emissiveMips.empty() ? nullptr : emissiveMips.data();
+
+    auto *spr = new CSprite();
+    spr->Texture = new CRenderTexture();
+    if (!spr->Texture->UploadHD(desc, true))
+    {
+        delete spr;
+        return nullptr;
+    }
+
+    spr->AttachHDMetadata(
+        asset.logicalWidth,
+        asset.logicalHeight,
+        asset.physicalWidth,
+        asset.physicalHeight,
+        asset.texScale);
+
+    if (!skipHitMask && !asset.albedoRgbaForHitMap.empty())
+    {
+        spr->BuildHitMaskDownsampled(
+            asset.logicalWidth,
+            asset.logicalHeight,
+            asset.physicalWidth,
+            asset.physicalHeight,
+            asset.albedoRgbaForHitMap.data());
+    }
+    else
+    {
+        spr->m_HitMap.clear();
+    }
+
+    if (computeContentBounds)
+    {
+        int minX = spr->Width;
+        int minY = spr->Height;
+        int maxX = 0;
+        int maxY = 0;
+        bool anyOpaque = false;
+        if (!spr->m_HitMap.empty() && spr->Width > 0 && spr->Height > 0)
+        {
+            for (int y = 0; y < spr->Height; ++y)
+            {
+                const size_t row = size_t(y) * size_t(spr->Width);
+                for (int x = 0; x < spr->Width; ++x)
+                {
+                    if (spr->m_HitMap[row + size_t(x)])
+                    {
+                        minX = std::min(minX, x);
+                        maxX = std::max(maxX, x);
+                        minY = std::min(minY, y);
+                        maxY = std::max(maxY, y);
+                        anyOpaque = true;
+                    }
+                }
+            }
+        }
+        if (anyOpaque)
+        {
+            spr->ImageOffsetX = int16_t(minX);
+            spr->ImageOffsetY = int16_t(minY);
+            spr->ImageWidth = int16_t(maxX - minX);
+            spr->ImageHeight = int16_t(maxY - minY);
+        }
+        else
+        {
+            spr->ImageOffsetX = 0;
+            spr->ImageOffsetY = 0;
+            spr->ImageWidth = spr->Width;
+            spr->ImageHeight = spr->Height;
+        }
+    }
+    else
+    {
+        spr->ImageOffsetX = 0;
+        spr->ImageOffsetY = 0;
+        spr->ImageWidth = spr->Width;
+        spr->ImageHeight = spr->Height;
+    }
+
+    return spr;
+}
+
+} // namespace
 
 std::vector<uint16_t> UOFileReader::GetGumpPixels(CIndexObject &io)
 {
@@ -36,9 +193,26 @@ bool UOFileReader::HasArtReplacement(uint16_t id, bool run) const
     return art_replacer_has(run ? ART_REPLACER_ART : ART_REPLACER_LAND, id);
 }
 
+bool UOFileReader::HasTextureReplacement(uint16_t id) const
+{
+    return art_replacer_has(ART_REPLACER_TEXMAP, id);
+}
+
+bool UOFileReader::HasLightReplacement(uint16_t id) const
+{
+    return art_replacer_has(ART_REPLACER_LIGHT, id);
+}
+
 CSprite *UOFileReader::ReadGump(CIndexObject &io, uint16_t graphic)
 {
     {
+        if (CSprite *hdSpr = LoadHDSpriteReplacement(
+                ART_REPLACER_GUMP, graphic, io.Width, io.Height, false, false))
+        {
+            io.Width = hdSpr->Width;
+            io.Height = hdSpr->Height;
+            return hdSpr;
+        }
         // a disk replacement shadows the mul/uop data entirely: the png's
         // dimensions become the index dimensions so every dimension consumer
         // (GetGumpDimension, layout) tracks the replacement
@@ -117,6 +291,18 @@ std::vector<uint16_t> UOFileReader::GetArtPixels(
 CSprite *UOFileReader::ReadArt(uint16_t id, CIndexObject &io, bool run)
 {
     {
+        const int replKind = run ? ART_REPLACER_ART : ART_REPLACER_LAND;
+        const int logicalHintW = run ? 0 : 44;
+        const int logicalHintH = run ? 0 : 44;
+        if (CSprite *hdSpr =
+                LoadHDSpriteReplacement(replKind, id, logicalHintW, logicalHintH, false, run))
+        {
+            if (!run)
+            {
+                ((CIndexObjectLand *)&io)->AllBlack = false;
+            }
+            return hdSpr;
+        }
         // replacement art/land: world art keeps the same layout contract as
         // the native path (full-content bounds), land replacements load at
         // the png's own size (the diamond draw maps the whole surface) and
@@ -124,7 +310,7 @@ CSprite *UOFileReader::ReadArt(uint16_t id, CIndexObject &io, bool run)
         short width = 0;
         short height = 0;
         std::vector<uint16_t> replacement;
-        if (art_replacer_pixels(run ? ART_REPLACER_ART : ART_REPLACER_LAND, id, replacement, width, height))
+        if (art_replacer_pixels(replKind, id, replacement, width, height))
         {
             auto *spr = new CSprite();
             spr->ImageOffsetX = 0;
@@ -223,8 +409,25 @@ CSprite *UOFileReader::ReadArt(uint16_t id, CIndexObject &io, bool run)
     return spr;
 }
 
-CSprite *UOFileReader::ReadTexture(CIndexObject &io)
+CSprite *UOFileReader::ReadTexture(uint16_t id, CIndexObject &io)
 {
+    {
+        const int hintDim = (io.DataSize == 0x8000) ? 128 : 64;
+        if (CSprite *hdSpr =
+                LoadHDSpriteReplacement(ART_REPLACER_TEXMAP, id, hintDim, hintDim, true, false))
+        {
+            return hdSpr;
+        }
+        short replW = 0;
+        short replH = 0;
+        std::vector<uint16_t> replacement;
+        if (art_replacer_pixels(ART_REPLACER_TEXMAP, id, replacement, replW, replH))
+        {
+            auto *spr = new CSprite();
+            spr->LoadSprite16(replW, replH, replacement.data(), true);
+            return spr;
+        }
+    }
     uint16_t color = io.Color;
     uint16_t w = 64;
     uint16_t h = 64;
@@ -295,8 +498,24 @@ CSprite *UOFileReader::ReadTexture(CIndexObject &io)
     return spr;
 }
 
-CSprite *UOFileReader::ReadLight(CIndexObject &io)
+CSprite *UOFileReader::ReadLight(uint16_t id, CIndexObject &io)
 {
+    {
+        if (CSprite *hdSpr = LoadHDSpriteReplacement(
+                ART_REPLACER_LIGHT, id, io.Width, io.Height, true, false))
+        {
+            return hdSpr;
+        }
+        short replW = 0;
+        short replH = 0;
+        std::vector<uint16_t> replacement;
+        if (art_replacer_pixels(ART_REPLACER_LIGHT, id, replacement, replW, replH))
+        {
+            auto *spr = new CSprite();
+            spr->LoadSprite16(replW, replH, replacement.data(), true);
+            return spr;
+        }
+    }
     std::vector<uint16_t> pixels(io.Width * io.Height);
 #if defined(XUO_EMSC)
     std::vector<uint8_t> lightBlock;

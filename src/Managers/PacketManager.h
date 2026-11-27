@@ -276,6 +276,8 @@ public:
     void SetSeason(uint8_t season, uint8_t music);                                           // 0xBC
     void DeleteObject(uint32_t serial);                                                      // 0x1D
     void PlaySoundEffect(uint16_t index, uint16_t volume, uint16_t xCoord, uint16_t yCoord); // 0x54
+    void PlaySoundEffect(
+        uint16_t index, uint16_t volume, uint16_t xCoord, uint16_t yCoord, int16_t zCoord); // 0x54 (3D)
     void DisplayQuestArrow(bool enabled, uint16_t x, uint16_t y); // 0xBA (both layouts)
 };
 

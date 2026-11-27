@@ -349,6 +349,11 @@ const char *ShaderUniformTypeAsString(ShaderUniformType type)
 {
     static const char *s_uniformTypeAsStr[] = {
         "Int1",    // ShaderUniformType::ShaderUniformType_Int1
+        "Float1",  // ShaderUniformType::ShaderUniformType_Float1
+        "Float2",  // ShaderUniformType::ShaderUniformType_Float2
+        "Float3",  // ShaderUniformType::ShaderUniformType_Float3
+        "Float4",  // ShaderUniformType::ShaderUniformType_Float4
+        "Mat4",    // ShaderUniformType::ShaderUniformType_Mat4
         "Float1V", // ShaderUniformType::ShaderUniformType_Float1V
     };
     static_assert(
@@ -366,8 +371,47 @@ void ShaderUniformValueAsString(ShaderUniformType type, void *value, char *str, 
         switch (type)
         {
             case ShaderUniformType::ShaderUniformType_Int1:
-                snprintf(str, str_capacity, "%d", *(int *)value);
+                snprintf(str, str_capacity, "%d", *(const int32_t *)value);
                 break;
+
+            case ShaderUniformType::ShaderUniformType_Float1:
+                snprintf(str, str_capacity, "%f", *(const float *)value);
+                break;
+
+            case ShaderUniformType::ShaderUniformType_Float2:
+            {
+                const float *fv = (const float *)value;
+                snprintf(str, str_capacity, "(%f, %f)", fv[0], fv[1]);
+                break;
+            }
+
+            case ShaderUniformType::ShaderUniformType_Float3:
+            {
+                const float *fv = (const float *)value;
+                snprintf(str, str_capacity, "(%f, %f, %f)", fv[0], fv[1], fv[2]);
+                break;
+            }
+
+            case ShaderUniformType::ShaderUniformType_Float4:
+            {
+                const float *fv = (const float *)value;
+                snprintf(str, str_capacity, "(%f, %f, %f, %f)", fv[0], fv[1], fv[2], fv[3]);
+                break;
+            }
+
+            case ShaderUniformType::ShaderUniformType_Mat4:
+            {
+                const float *mv = (const float *)value;
+                snprintf(
+                    str,
+                    str_capacity,
+                    "mat4[(%f,%f,%f,%f), ...]",
+                    mv[0],
+                    mv[1],
+                    mv[2],
+                    mv[3]);
+                break;
+            }
 
             case ShaderUniformType::ShaderUniformType_Invalid:
             case ShaderUniformType::ShaderUniformType_Count:
@@ -387,14 +431,19 @@ void ShaderUniformValueAsString(ShaderUniformType type, void *value, char *str, 
         {
             case ShaderUniformType::ShaderUniformType_Float1V:
             {
-                snprintf(str, str_capacity, "%f, ...", *(float *)value);
+                snprintf(str, str_capacity, "%f, ...", *(const float *)value);
                 break;
             }
 
             case ShaderUniformType::ShaderUniformType_Invalid:
             case ShaderUniformType::ShaderUniformType_Count:
-            // Small uniform
+            // Small uniforms
             case ShaderUniformType::ShaderUniformType_Int1:
+            case ShaderUniformType::ShaderUniformType_Float1:
+            case ShaderUniformType::ShaderUniformType_Float2:
+            case ShaderUniformType::ShaderUniformType_Float3:
+            case ShaderUniformType::ShaderUniformType_Float4:
+            case ShaderUniformType::ShaderUniformType_Mat4:
             default:
                 assert(false);
                 break;
@@ -629,7 +678,7 @@ void RenderDraw_ShaderUniformDebug(ShaderUniformCmd *cmd, RenderState *state)
         cmd->uniform_type <= ShaderUniformType::ShaderUniformType_FixedLast);
 
     const auto *typeAsStr = ShaderUniformTypeAsString(cmd->uniform_type);
-    char valueAsStr[64] = "<invalid>";
+    char valueAsStr[128] = "<invalid>";
     ShaderUniformValueAsString(
         cmd->uniform_type, &cmd->value.data[0], valueAsStr, countof(valueAsStr));
 
@@ -779,7 +828,7 @@ void RenderDraw_ClearRTDebug(ClearRTCmd *cmd, RenderState *)
 
 void RenderDraw_SetFrameBufferDebug(SetFrameBufferCmd *cmd, RenderState *)
 {
-    DumpInfo("SetFrameBufferCmd: frameBuffer: %u", cmd->frameBuffer);
+    DumpInfo("SetFrameBufferCmd: frameBuffer: %u", cmd->frameBuffer.handle);
 }
 
 void RenderDraw_AlphaTestDebug(AlphaTestCmd *cmd, RenderState *)
@@ -910,6 +959,20 @@ void RenderDraw_PopDebugMarkerDebug(const PopDebugMarkerCmd *cmd, RenderState *s
     DumpInfo("PopDebugMarker");
 }
 
+void RenderDraw_DepthMaskDebug(DepthMaskCmd *cmd, RenderState *)
+{
+    DumpInfo("DepthMaskCmd: writeEnabled: %s", cmd->writeEnabled ? "true" : "false");
+}
+
+void RenderDraw_CustomPassDebug(CustomPassCmd *cmd, RenderState *)
+{
+    DumpInfo(
+        "CustomPassCmd: label: %s - callback: %s - invalidateState: %s",
+        cmd->label ? cmd->label : "(null)",
+        cmd->callback != nullptr ? "set" : "null",
+        cmd->invalidateState ? "true" : "false");
+}
+
 void RenderDraw_DumpCmdList(RenderCmdList *cmdList)
 {
     DumpInfo(
@@ -973,6 +1036,8 @@ void RenderDraw_DumpCmdList(RenderCmdList *cmdList)
             MATCH_CASE_DRAW_DEBUG(GetFrameBufferPixels, cmd, &cmdList->state)
             MATCH_CASE_DRAW_DEBUG(PushDebugMarker, cmd, &cmdList->state)
             MATCH_CASE_DRAW_DEBUG(PopDebugMarker, cmd, &cmdList->state)
+            MATCH_CASE_DRAW_DEBUG(DepthMask, cmd, &cmdList->state)
+            MATCH_CASE_DRAW_DEBUG(CustomPass, cmd, &cmdList->state)
 
             case RenderCommandType_Invalid:
                 DumpInfo("Invalid type.");

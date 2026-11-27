@@ -145,10 +145,18 @@ public:
     int GameWindowX = 0;
     int GameWindowY = 0;
     int UpdateRange = g_MaxViewRange;
+    // Decoupled visual entity streaming range (5..28) negotiated via 0xF0 0xB0 Cap_DynamicViewRange.
+    // Gameplay UpdateRange stays invariant for SoundManager, GumpManager, and stock servers.
+    int VisualViewRange = MAX_VIEW_RANGE_OLD;
+    int MaxNegotiatedVisualViewRange = MAX_VIEW_RANGE_OLD;
 
 public:
     CConfigManager();
     ~CConfigManager() = default;
+
+    int GetEffectiveVisualViewRange() const;
+    void ApplyNegotiatedVisualViewRange(int serverMaxRange, int desiredRange);
+    void ResetVisualViewRange();
 
     bool GetSound() const { return m_Sound; };
     void SetSound(bool val);

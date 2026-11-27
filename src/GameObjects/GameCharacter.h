@@ -3,6 +3,127 @@
 
 #pragma once
 
+#include <cmath>
+#include <cstdint>
+
+namespace SmoothStepMath
+{
+
+struct StepOffsetResult
+{
+    float floatX = 0.0f;
+    float floatY = 0.0f;
+    float floatZ = 0.0f;
+    int intX = 0;
+    int intY = 0;
+    int intZ = 0;
+};
+
+// Pure C++14 sub-pixel step offset computation for a single isometric tile step.
+// Progress is clamped strictly to [0, 1] so moving mobiles never overshoot their
+// destination tile before m_Steps.pop_front().
+inline StepOffsetResult ComputeSubPixelStepOffsets(
+    uint8_t direction, int deltaZ, double elapsedMs, double maxDelayMs, bool roundIntegers)
+{
+    StepOffsetResult out;
+    if (maxDelayMs <= 0.0)
+    {
+        return out;
+    }
+
+    double t = elapsedMs / maxDelayMs;
+    if (t < 0.0)
+    {
+        t = 0.0;
+    }
+    else if (t > 1.0)
+    {
+        t = 1.0;
+    }
+
+    const float tf = static_cast<float>(t);
+    float fx = 0.0f;
+    float fy = 0.0f;
+
+    switch (direction & 7u)
+    {
+        case 0: // North (screen NE)
+            fx = 22.0f * tf;
+            fy = -22.0f * tf;
+            break;
+        case 1: // Northeast (screen E)
+            fx = 44.0f * tf;
+            fy = 0.0f;
+            break;
+        case 2: // East (screen SE)
+            fx = 22.0f * tf;
+            fy = 22.0f * tf;
+            break;
+        case 3: // Southeast (screen S)
+            fx = 0.0f;
+            fy = 44.0f * tf;
+            break;
+        case 4: // South (screen SW)
+            fx = -22.0f * tf;
+            fy = 22.0f * tf;
+            break;
+        case 5: // Southwest (screen W)
+            fx = -44.0f * tf;
+            fy = 0.0f;
+            break;
+        case 6: // West (screen NW)
+            fx = -22.0f * tf;
+            fy = -22.0f * tf;
+            break;
+        case 7: // Northwest (screen N)
+            fx = 0.0f;
+            fy = -44.0f * tf;
+            break;
+        default:
+            break;
+    }
+
+    const float fz = static_cast<float>(deltaZ) * 4.0f * tf;
+
+    out.floatX = fx;
+    out.floatY = fy;
+    out.floatZ = fz;
+    if (roundIntegers)
+    {
+        out.intX = static_cast<int>(std::lround(fx));
+        out.intY = static_cast<int>(std::lround(fy));
+        out.intZ = static_cast<int>(std::lround(fz));
+    }
+    else
+    {
+        out.intX = static_cast<int>(fx);
+        out.intY = static_cast<int>(fy);
+        out.intZ = static_cast<int>(fz);
+    }
+    return out;
+}
+
+// Clamped overshoot carryover (in ms) across m_Steps.pop_front() when another
+// movement step is already queued, eliminating tile-boundary snap-back/pauses.
+inline double ComputeStepOvershootMs(double elapsedMs, double maxDelayMs, double nextMaxDelayMs)
+{
+    if (maxDelayMs <= 0.0 || nextMaxDelayMs <= 0.0 || elapsedMs <= maxDelayMs)
+    {
+        return 0.0;
+    }
+    double overshoot = elapsedMs - maxDelayMs;
+    const double cap = nextMaxDelayMs * 0.5;
+    if (overshoot > cap)
+    {
+        overshoot = cap;
+    }
+    return overshoot;
+}
+
+} // namespace SmoothStepMath
+
+#if !defined(XUO_MOD018_MATH_ONLY)
+
 #include "GameObject.h"
 #include "Globals.h"
 #include "GameItem.h"
@@ -38,6 +159,10 @@ public:
     int OffsetX = 0; // Sprite Offset
     int OffsetY = 0;
     int OffsetZ = 0;
+    float FloatOffsetX = 0.0f; // Continuous sub-pixel step offset (MOD-018)
+    float FloatOffsetY = 0.0f;
+    float FloatOffsetZ = 0.0f;
+    uint32_t PositionResetGeneration = 0; // Incremented on DenyWalk / teleport / external step reset
     uint32_t LastStepTime = 0;
     astr_t Title;
     astr_t Profile;
@@ -52,6 +177,19 @@ protected:
     uint32_t m_OffHandSwingStart = 0;
     uint16_t m_OffHandSwingFrames = 0;
     uint8_t m_OffHandSwingGroup = AG_INVALID;
+
+    // MOD-018: High-resolution step interpolation & external reset detection
+    double m_StepStartTimeMs = 0.0;
+    uint32_t m_TrackedLastStepTime = 0;
+    bool m_StepTimerActive = false;
+    bool m_StepValidated = false;
+    bool m_HasProcessedPos = false;
+    short m_LastProcessedX = 0;
+    short m_LastProcessedY = 0;
+    char m_LastProcessedZ = 0;
+    short m_TrackedStepTargetX = 0;
+    short m_TrackedStepTargetY = 0;
+    char m_TrackedStepTargetZ = 0;
 
 public:
     CGameCharacter(int serial);
@@ -133,4 +271,7 @@ public:
     virtual CGameCharacter *GameCharacterPtr() override { return this; }
     virtual CGameItem *FindSecureTradeBox() override;
     void SetDead(bool &dead);
+    void ClearStepOffsets();
 };
+
+#endif // !defined(XUO_MOD018_MATH_ONLY)

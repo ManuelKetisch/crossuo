@@ -14,6 +14,9 @@
 #include "../TextEngine/TextContainer.h"
 #include "../TextEngine/TextData.h"
 #include "../Renderer/RenderAPI.h"
+#include "../Renderer/HD2DPassHost.h"
+#include "../Renderer/HD2DShadows.h"
+#include "../Renderer/HD2DWater.h"
 #include "../Utility/PerfMarker.h"
 #include "xuocore/enumlist.h"
 
@@ -27,6 +30,8 @@ CRenderStaticObject::CRenderStaticObject(
     char z)
     : CMapObject(renderType, serial, graphic, color, x, y, z)
 {
+    RenderGraphic = graphic;
+    RenderColor = color;
     m_TiledataPtr = &g_Data.m_Static[graphic];
 
     if (m_TiledataPtr->Height > 5)
@@ -252,9 +257,42 @@ void CRenderStaticObject::Draw(int x, int y)
         RenderAdd_DisableBlend(g_renderCmdList);
     }
 
-    if (IsLightSource() && g_GameScreen.UseLight)
+    if (IsLightSource() && (g_GameScreen.UseLight || HD2DPassHost_IsActive()))
     {
         g_GameScreen.AddLight(this, this, x, y);
+    }
+
+    if (HD2DPassHost_IsActive() && m_TiledataPtr != nullptr && m_DrawTextureColor[3] != 0 &&
+        IsWet() && HD2DWater_IsWetStaticFlags(m_TiledataPtr->Flags, m_TiledataPtr->Height))
+    {
+        const float flatCorners[4] = { float(y - 22), float(y), float(y), float(y + 22) };
+        HD2DWater_RecordTile(
+            int16_t(GetX()),
+            int16_t(GetY()),
+            int8_t(GetZ()),
+            float(PriorityZ),
+            g_WorldObjectDepth,
+            float(x),
+            flatCorners,
+            false,
+            true);
+    }
+
+    if (HD2DShadows_NeedsFallbackStaticCaster() && m_TiledataPtr != nullptr &&
+        m_DrawTextureColor[3] != 0 &&
+        HD2DShadows_ShouldCastStaticShadow(m_TiledataPtr->Flags, m_TiledataPtr->Height))
+    {
+        const uint16_t gfx = (RenderGraphic != 0u) ? RenderGraphic : Graphic;
+        const CSize dims = g_Game.GetStaticArtDimension(gfx);
+        HD2DShadowCaster caster = {};
+        caster.worldX = float(GetX());
+        caster.worldY = float(GetY());
+        caster.worldZ = float(GetZ());
+        caster.halfWidth = (dims.Width > 0) ? (float(dims.Width) * 0.5f) : 16.0f;
+        caster.height = (dims.Height > 0) ? float(dims.Height) : float(GetStaticHeight() * 4);
+        caster.spriteId = uint32_t(gfx);
+        caster.kind = IsFoliage() ? HD2DShadowCasterKind_TreeFoliage : HD2DShadowCasterKind_Static;
+        HD2DPassHost_AddShadowCaster(caster);
     }
 }
 

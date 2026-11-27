@@ -3,6 +3,7 @@
 
 #include "ConnectionManager.h"
 #include "Network/Connection.h"
+#include "Network/ModernProtocol.h"
 #include "PacketManager.h"
 #include <cstdint>
 #include <xuocore/mappedfile.h>
@@ -30,6 +31,8 @@ CConnectionManager::CConnectionManager()
 
 CConnectionManager::~CConnectionManager()
 {
+    ModernProtocol::Reset();
+
     if (m_LoginSocket.Connected)
     {
         m_LoginSocket.Disconnect();
@@ -48,6 +51,7 @@ void CConnectionManager::Init()
         return;
     }
 
+    ModernProtocol::Reset();
     m_LoginSocket.Init();
     m_GameSocket.Init();
 
@@ -69,6 +73,7 @@ void CConnectionManager::Init(uint8_t *gameSeed)
         return;
     }
 
+    ModernProtocol::Reset();
     m_IsLoginSocket = false;
     Crypt::Init(false, gameSeed);
 }
@@ -195,6 +200,8 @@ bool CConnectionManager::Connect(const astr_t &address, int port, uint8_t *gameS
 
 void CConnectionManager::Disconnect()
 {
+    ModernProtocol::Reset();
+
     if (m_LoginSocket.Connected)
     {
         m_LoginSocket.Disconnect();
@@ -228,6 +235,7 @@ void CConnectionManager::Recv()
                     return;
                 }
                 Info(Network, "Failed to Recv()...Disconnecting...");
+                ModernProtocol::Reset();
                 g_Game.InitScreen(GS_MAIN_CONNECT);
                 g_ConnectionScreen.SetType(CST_CONLOST);
             }
@@ -248,6 +256,7 @@ void CConnectionManager::Recv()
             if (m_GameSocket.DataReady == -1)
             {
                 Info(Network, "Failed to Recv()...Disconnecting...");
+                ModernProtocol::Reset();
                 if (g_GameState == GS_GAME ||
                     (g_GameState == GS_GAME_BLOCKED && (g_GameBlockedScreen.Code != 0u)))
                 {

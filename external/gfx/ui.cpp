@@ -6,6 +6,9 @@
 #include "gfx.h"
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_sdl3.h"
+#if !defined(XUO_EMSC)
+#include "imgui/imgui_impl_sdlgpu3.h"
+#endif
 #include "imgui/IconsForkAwesomeData.h"
 #include "imgui/bui/imgui_bui_style.h"
 
@@ -23,9 +26,61 @@
 #error "SOKOL 3D API not defined / unknown"
 #endif
 
-ui_context ui_init(win_context &win, bool enable_viewports)
+static float ui_compute_content_scale(SDL_Window *window)
 {
-    // Setup Dear ImGui context
+    if (window == nullptr)
+    {
+        return 1.0f;
+    }
+#if defined(__APPLE__)
+    // macOS handles Retina scaling strictly via backing pixel density
+    // (io.DisplayFramebufferScale); logical UI points always remain 1x so
+    // toggling RetinaHiDpi never double-scales ImGui fonts.
+    return 1.0f;
+#else
+    const float pixel_density = SDL_GetWindowPixelDensity(window);
+    const float display_scale = SDL_GetWindowDisplayScale(window);
+    if (pixel_density > 0.0f && display_scale > 0.0f)
+    {
+        // On Windows/Linux HiDPI where pixel_density == 1.0 and display_scale > 1.0,
+        // scale logical fonts cleanly via ImGui 1.92 style.FontScaleDpi.
+        const float content_scale = display_scale / pixel_density;
+        if (content_scale >= 0.5f && content_scale <= 4.0f)
+        {
+            return content_scale;
+        }
+    }
+    return 1.0f;
+#endif
+}
+
+static void ui_sync_hidpi_scale(ui_context &ctx)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    ImGuiStyle &style = ImGui::GetStyle();
+    if (ctx.win != nullptr && ctx.win->window != nullptr)
+    {
+        style.FontScaleDpi = ui_compute_content_scale(ctx.win->window);
+        // Ensure DisplayFramebufferScale reflects the actual SDL drawable/logical
+        // pixel density so ImGui 1.92's dynamic font atlas bakes native Retina glyphs.
+        if ((SDL_GetWindowFlags(ctx.win->window) & SDL_WINDOW_MINIMIZED) == 0)
+        {
+            int log_w = 0, log_h = 0;
+            int pix_w = 0, pix_h = 0;
+            SDL_GetWindowSize(ctx.win->window, &log_w, &log_h);
+            SDL_GetWindowSizeInPixels(ctx.win->window, &pix_w, &pix_h);
+            if (log_w > 0 && log_h > 0 && pix_w > 0 && pix_h > 0)
+            {
+                io.DisplaySize = ImVec2((float)log_w, (float)log_h);
+                io.DisplayFramebufferScale =
+                    ImVec2((float)pix_w / (float)log_w, (float)pix_h / (float)log_h);
+            }
+        }
+    }
+}
+
+static void ui_setup_common_context(win_context &win, bool enable_viewports)
+{
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
@@ -36,8 +91,6 @@ ui_context ui_init(win_context &win, bool enable_viewports)
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;   // Enable Docking
     if (enable_viewports)
         io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable; // Enable Multi-Viewport / Platform Windows
-    //io.ConfigViewportsNoAutoMerge = true;
-    //io.ConfigViewportsNoTaskBarIcon = true;
 
     // Setup Dear ImGui style: the shared Blender (BUI) theme for xuolauncher,
     // xuoassist and assetviewer (external/gfx/imgui/bui/README.md)
@@ -50,6 +103,41 @@ ui_context ui_init(win_context &win, bool enable_viewports)
         style.WindowRounding = 0.0f;
         style.Colors[ImGuiCol_WindowBg].w = 1.0f;
     }
+}
+
+static void ui_load_default_fonts(ui_context &ctx)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    const auto fontSize = bui::BlenderFontSize(1.0f);
+    static const ImWchar icons_ranges[] = { ICON_MIN_FK, ICON_MAX_FK, 0 };
+    ImFontConfig config;
+    config.MergeMode = true;
+    // both fonts must carry an explicit reference size for MergeMode
+    ImFontConfig baseConfig;
+    baseConfig.SizePixels = fontSize;
+    // Blender's UI font (Inter) as the base, Fork Awesome icons merged on top
+    ImFont *blender_font = bui::AddBlenderFont(fontSize);
+    if (blender_font == nullptr)
+        io.Fonts->AddFontDefault(&baseConfig); // fall back if the font is unavailable
+    io.Fonts->AddFontFromMemoryCompressedTTF(
+        iconsforkawesome_compressed_data,
+        iconsforkawesome_compressed_size,
+        fontSize,
+        &config,
+        icons_ranges);
+    // ImGui 1.92 dynamic font atlas (ImGuiBackendFlags_RendererHasTextures) builds
+    // glyphs on demand at each viewport's exact FramebufferScale (e.g. 2x Retina).
+    // Only invoke the legacy static Build() when the backend lacks texture support.
+    if ((io.BackendFlags & ImGuiBackendFlags_RendererHasTextures) == 0)
+    {
+        io.Fonts->Build();
+    }
+    ui_sync_hidpi_scale(ctx);
+}
+
+ui_context ui_init(win_context &win, bool enable_viewports)
+{
+    ui_setup_common_context(win, enable_viewports);
 
     // Setup Platform/Renderer bindings
 
@@ -173,26 +261,114 @@ ui_context ui_init(win_context &win, bool enable_viewports)
     ui_context ctx;
     ctx.win = &win;
     ctx.viewports_enabled = enable_viewports;
-    const auto fontSize = bui::BlenderFontSize(1.0f);
-    static const ImWchar icons_ranges[] = { ICON_MIN_FK, ICON_MAX_FK, 0 };
-    ImFontConfig config;
-    config.MergeMode = true;
-    // both fonts must carry an explicit reference size for MergeMode
-    ImFontConfig baseConfig;
-    baseConfig.SizePixels = fontSize;
-    // Blender's UI font (Inter) as the base, Fork Awesome icons merged on top
-    ImFont *blender_font = bui::AddBlenderFont(fontSize);
-    if (blender_font == nullptr)
-        io.Fonts->AddFontDefault(&baseConfig); // fall back if the font is unavailable
-    io.Fonts->AddFontFromMemoryCompressedTTF(
-        iconsforkawesome_compressed_data,
-        iconsforkawesome_compressed_size,
-        fontSize,
-        &config,
-        icons_ranges);
-    //io.Fonts->AddFontFromFileTTF("forkawesome-webfont.ttf", 18.0f, &config, icons_ranges);
-    io.Fonts->Build();
+    ctx.use_sdlgpu = false;
+    ui_load_default_fonts(ctx);
     return ctx;
+}
+
+ui_context ui_init_sdlgpu(
+    win_context &win,
+    SDL_GPUDevice *gpu_device,
+    uint32_t color_target_format,
+    uint32_t depth_stencil_format,
+    bool enable_viewports)
+{
+#if defined(XUO_EMSC)
+    (void)win;
+    (void)gpu_device;
+    (void)color_target_format;
+    (void)depth_stencil_format;
+    (void)enable_viewports;
+    return {};
+#else
+    if (win.window == nullptr || gpu_device == nullptr)
+    {
+        return {};
+    }
+
+    // Multi-viewport platform windows are not enabled on the SDL_GPU backend yet.
+    (void)enable_viewports;
+    ui_setup_common_context(win, false);
+
+    if (!ImGui_ImplSDL3_InitForSDLGPU(win.window))
+    {
+        ImGui::DestroyContext();
+        return {};
+    }
+
+    ImGui_ImplSDLGPU3_InitInfo init_info = {};
+    init_info.Device = gpu_device;
+    init_info.ColorTargetFormat = static_cast<SDL_GPUTextureFormat>(color_target_format);
+    init_info.DepthStencilFormat = static_cast<SDL_GPUTextureFormat>(depth_stencil_format);
+    init_info.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
+    init_info.SwapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+    init_info.PresentMode = SDL_GPU_PRESENTMODE_VSYNC;
+    if (!ImGui_ImplSDLGPU3_Init(&init_info))
+    {
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        return {};
+    }
+
+    ui_context ctx;
+    ctx.win = &win;
+    ctx.viewports_enabled = false;
+    ctx.use_sdlgpu = true;
+    ui_load_default_fonts(ctx);
+    return ctx;
+#endif
+}
+
+void ui_sdlgpu_prepare(ui_context &ctx, ImDrawData *draw_data, SDL_GPUCommandBuffer *cmd_buf)
+{
+#if !defined(XUO_EMSC)
+    if (!ctx.use_sdlgpu || draw_data == nullptr || cmd_buf == nullptr)
+    {
+        return;
+    }
+    ImGui_ImplSDLGPU3_PrepareDrawData(draw_data, cmd_buf);
+#else
+    (void)ctx;
+    (void)draw_data;
+    (void)cmd_buf;
+#endif
+}
+
+void ui_sdlgpu_render(
+    ui_context &ctx,
+    ImDrawData *draw_data,
+    SDL_GPUCommandBuffer *cmd_buf,
+    SDL_GPURenderPass *render_pass,
+    uint32_t target_width,
+    uint32_t target_height)
+{
+#if !defined(XUO_EMSC)
+    if (!ctx.use_sdlgpu || draw_data == nullptr || cmd_buf == nullptr || render_pass == nullptr)
+    {
+        return;
+    }
+    ImGui_ImplSDLGPU3_RenderDrawData(
+        draw_data, cmd_buf, render_pass, nullptr, target_width, target_height);
+#else
+    (void)ctx;
+    (void)draw_data;
+    (void)cmd_buf;
+    (void)render_pass;
+    (void)target_width;
+    (void)target_height;
+#endif
+}
+
+void ui_sdlgpu_detach_device(ui_context &ctx)
+{
+#if !defined(XUO_EMSC)
+    if (ctx.use_sdlgpu)
+    {
+        ImGui_ImplSDLGPU3_DetachDevice();
+    }
+#else
+    (void)ctx;
+#endif
 }
 
 // Shared CrossUO launcher/assistant ImGui theme: the Blender (BUI) theme from
@@ -210,8 +386,14 @@ void ui_process_event(ui_context &, const SDL_Event *event)
 
 void ui_draw(ui_context &ui)
 {
-    (void)ui;
     ImGui::Render();
+    if (ui.use_sdlgpu)
+    {
+        // SDL_GPU rendering is split into two explicit command-buffer phases:
+        // ui_sdlgpu_prepare() before the swapchain render pass and
+        // ui_sdlgpu_render() inside the swapchain render pass.
+        return;
+    }
 #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL2) || defined(USE_GL1)
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 #elif defined(USE_DX11)
@@ -261,17 +443,27 @@ void ui_draw(ui_context &ui)
 
 void ui_newframe(ui_context &ctx)
 {
+#if !defined(XUO_EMSC)
+    if (ctx.use_sdlgpu)
+    {
+        ImGui_ImplSDLGPU3_NewFrame();
+    }
+    else
+#endif
+    {
 #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL2) || defined(USE_GL1)
-    ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplOpenGL3_NewFrame();
 #elif defined(USE_DX11)
-    ImGui_ImplDX11_NewFrame();
+        ImGui_ImplDX11_NewFrame();
 #elif defined(USE_METAL)
-    //ImGui_ImplMetal_NewFrame(...);
+        //ImGui_ImplMetal_NewFrame(...);
 #else
 #error "Unknown backend for imgui"
 #endif
+    }
 
     ImGui_ImplSDL3_NewFrame();
+    ui_sync_hidpi_scale(ctx);
     ImGui::NewFrame();
 
     ImGuiIO &io = ImGui::GetIO();
@@ -331,8 +523,20 @@ void ui_update(ui_context &ctx)
     }
 }
 
-void ui_shutdown(ui_context &)
+void ui_shutdown(ui_context &ctx)
 {
+#if !defined(XUO_EMSC)
+    if (ctx.use_sdlgpu)
+    {
+        ImGui_ImplSDLGPU3_Shutdown();
+        ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        ctx.use_sdlgpu = false;
+        return;
+    }
+#else
+    (void)ctx;
+#endif
 #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL2) || defined(USE_GL1)
     ImGui_ImplOpenGL3_Shutdown();
 #elif defined(USE_DX11)

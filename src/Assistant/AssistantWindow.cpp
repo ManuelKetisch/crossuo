@@ -5,6 +5,7 @@
 
 #include "AssistantWindow.h"
 #include "AssistantWindow_rules.h"
+#include "ModernHudHost.h"
 
 #if defined(XUO_ASSISTANT)
 
@@ -23,6 +24,7 @@
 #include "ui/assistantui.h" // AssistantUI_Draw/Init/Tick/Shutdown (xuoassist)
 #include "ui/widgets.h"     // Icons_Init/Icons_Shutdown (icon atlas lifecycle)
 #include "../AssetViewer/AssetViewer.h" // AssetViewer_Draw (the viewer shares this frame)
+#include "../AssetViewer/AssetTextureCache.h" // AssetTextureCache_Shutdown (reclaim CPU textures after ui_shutdown)
 #include "core/global.h"    // g_Connected (xuoassist)
 #include "core/itemcounters.h" // the gameplay HUD
 #include "config/assistantconfig.h" // g_AssistantConfig (UI scale)
@@ -34,6 +36,10 @@
 #include "../GameWindow.h" // g_GameWindow
 #include "../Managers/MouseManager.h"
 #include "../Config.h"      // g_Config.AssistantEnabled (the Assistant= crossuo.cfg key)
+#if !defined(XUO_EMSC) && (defined(USE_GL3) || defined(USE_GLES2) || defined(XUO_SDL_GPU))
+#define XUO_ASSISTANT_SDL_GPU 1
+#include "../Renderer/GPU/RenderGPUDevice.h"
+#endif
 
 // X11 (pulled in by SDL_syswm.h on Linux) defines `Status` as a macro, which
 // collides with ImGui's ImTextureData::Status member below
@@ -44,10 +50,57 @@
 // rendered and destroyed by the ImGui SDL2 backend inside ui_draw.
 static win_context s_assistantWin;
 static ui_context s_ctx;
-static bool s_initialized = false;
+static bool s_imguiInitialized = false;
+static bool s_assistantInitialized = false;
 static bool s_visible = false;
 static uint32_t s_sessionStartTicks = 0;
 static bool s_textInputActive = false;
+#if defined(XUO_ASSISTANT_SDL_GPU)
+static bool s_gpuDrawDataReady = false;
+static uint32_t s_gpuPreparedFrames = 0;
+static uint32_t s_gpuRenderedFrames = 0;
+static int s_gpuDebugWarmupState = 0; // 0=idle, 1=armed, 2=done
+
+static void AssistantGpu_PreRenderPassHook(SDL_GPUCommandBuffer *cmdBuf, void *)
+{
+    if (!s_imguiInitialized || !s_ctx.use_sdlgpu || !s_gpuDrawDataReady || cmdBuf == nullptr)
+    {
+        return;
+    }
+    if (RenderGPUDevice_GetCurrentSwapchainTexture() == nullptr)
+    {
+        return;
+    }
+    ImDrawData *drawData = ImGui::GetDrawData();
+    if (drawData != nullptr)
+    {
+        ui_sdlgpu_prepare(s_ctx, drawData, cmdBuf);
+        ++s_gpuPreparedFrames;
+    }
+}
+
+static void AssistantGpu_SwapchainOverlayHook(
+    SDL_GPUCommandBuffer *cmdBuf,
+    SDL_GPURenderPass *swapchainPass,
+    uint32_t width,
+    uint32_t height,
+    void *)
+{
+    if (!s_imguiInitialized || !s_ctx.use_sdlgpu || !s_gpuDrawDataReady || cmdBuf == nullptr ||
+        swapchainPass == nullptr)
+    {
+        s_gpuDrawDataReady = false;
+        return;
+    }
+    ImDrawData *drawData = ImGui::GetDrawData();
+    if (drawData != nullptr)
+    {
+        ui_sdlgpu_render(s_ctx, drawData, cmdBuf, swapchainPass, width, height);
+        ++s_gpuRenderedFrames;
+    }
+    s_gpuDrawDataReady = false;
+}
+#endif
 // io.IniFilename keeps the pointer handed over in win_context.inifile, so the
 // buffer must outlive the ImGui context: it lives for the process lifetime.
 static char s_iniFile[512] = {};
@@ -61,7 +114,8 @@ static bool at_game_stage()
 
 // the Assistant= crossuo.cfg key ("no") forbids launching the assistant at
 // all: every lazy-init path (overlay draw, the ToggleAssistant macro) checks
-// here first and never brings the ImGui host up
+// here first and never brings the X:UO Assist subsystem up (the shared ImGui
+// host may still initialize independently for opt-in Modern HUD or Asset Viewer)
 static bool assistant_enabled()
 {
     return g_Config.AssistantEnabled;
@@ -71,9 +125,10 @@ static xuoassist::AssistantOverlayInputState current_overlay_input_state()
 {
     const ImGuiIO &io = ImGui::GetIO();
     xuoassist::AssistantOverlayInputState state;
-    state.ShellVisible = s_visible;
-    state.HudVisible = xuoassist::ItemCounters_IsHUDVisible();
+    state.ShellVisible = s_assistantInitialized && s_visible;
+    state.HudVisible = s_assistantInitialized && xuoassist::ItemCounters_IsHUDVisible();
     state.AssetViewerOpen = AssetViewer_IsWindowOpen();
+    state.ModernHudActive = ModernHud_IsActive();
     state.WantCaptureMouse = io.WantCaptureMouse;
     state.WantCaptureKeyboard = io.WantCaptureKeyboard;
     state.WantTextInput = io.WantTextInput;
@@ -167,30 +222,35 @@ static void sync_text_input(bool assistantWantsText, bool gameStage)
     }
 }
 
-static bool init()
+static bool init_imgui()
 {
-    if (s_initialized)
+    if (s_imguiInitialized)
         return true;
 
-    // the game owns the GL context on the main thread: initialization may run
-    // from AssistantWindow_DrawOverlay (in-game render pass) or from the
-    // ToggleAssistant game macro (AssistantWindow_Toggle); both run on the
-    // main thread with the game GL context current at the in-game stage
+    // the game owns the GL context (or SDL_GPU device) on the main thread:
+    // initialization may run from AssistantWindow_DrawOverlay (in-game render pass)
+    // or from the ToggleAssistant game macro (AssistantWindow_Toggle)
     SDL_Window *window =
         g_GameWindow.m_window != nullptr ? g_GameWindow.m_window : nullptr;
-    SDL_GLContext context = SDL_GL_GetCurrentContext();
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    const bool useGpuBackend = Render_IsGPUBackend();
+#else
+    const bool useGpuBackend = false;
+#endif
+    SDL_GLContext context = useGpuBackend ? nullptr : SDL_GL_GetCurrentContext();
 #if defined(XUO_EMSC)
-    // SDL does not track the WebGL context: the renderer binds it directly on
-    // the canvas (not through SDL_GL_MakeCurrent), so SDL_GL_GetCurrentContext
-    // returns null even though the GL is current and functional. The init call
-    // sites only run from the in-game render pass with the context current,
-    // so skip the SDL context gate entirely (DrawOverlay would otherwise
-    // re-attempt init every frame and spam this error)
     (void)context;
 #else
-    if (window == nullptr || context == nullptr)
+    if (window == nullptr || (!useGpuBackend && context == nullptr))
     {
-        Error(Assistant, "could not initialize: no game window/context");
+        Error(Assistant, "could not initialize ImGui host: no game window/context");
+        return false;
+    }
+#endif
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    if (useGpuBackend && RenderGPUDevice_GetDevice() == nullptr)
+    {
+        Error(Assistant, "could not initialize ImGui host: no SDL_GPU device");
         return false;
     }
 #endif
@@ -210,9 +270,23 @@ static bool init()
     s_iniFile[iniSize] = '\0';
     s_assistantWin.inifile = s_iniFile;
 
-    // docking + multi-viewport (pop-out, ADR D11): ui_draw saves/restores the
-    // game context around the platform windows it renders (external/gfx/ui.cpp)
-    s_ctx = ui_init(s_assistantWin, /*enable_viewports=*/true);
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    if (useGpuBackend)
+    {
+        s_ctx = ui_init_sdlgpu(
+            s_assistantWin,
+            RenderGPUDevice_GetDevice(),
+            uint32_t(RenderGPUDevice_GetSwapchainFormat()),
+            uint32_t(RenderGPUDevice_GetDepthStencilFormat()),
+            /*enable_viewports=*/false);
+    }
+    else
+#endif
+    {
+        // docking + multi-viewport (pop-out, ADR D11): ui_draw saves/restores the
+        // game context around the platform windows it renders (external/gfx/ui.cpp)
+        s_ctx = ui_init(s_assistantWin, /*enable_viewports=*/true);
+    }
     if (ImGui::GetCurrentContext() == nullptr)
     {
         // ui_init created only ImGui/backend resources: ui_shutdown destroys
@@ -230,6 +304,14 @@ static bool init()
         }
         return false;
     }
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    if (s_ctx.use_sdlgpu)
+    {
+        s_gpuDrawDataReady = false;
+        RenderGPUDevice_RegisterPreRenderPassHook(&AssistantGpu_PreRenderPassHook, nullptr);
+        RenderGPUDevice_RegisterSwapchainOverlayHook(&AssistantGpu_SwapchainOverlayHook, nullptr);
+    }
+#endif
     // the launcher color scheme is the final style: applied after ui_init (its
     // StyleColorsDark and the viewport WindowBg tweak run first) so the
     // assistant renders with the same theme as the launcher
@@ -240,7 +322,22 @@ static bool init()
     // never touch the process cursor - AssistantWindow_DrawOverlay enforces the
     // cursor policy instead
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    s_initialized = true;
+    s_imguiInitialized = true;
+    Info(Assistant, "ImGui host initialized (ini: %s, assistantEnabled=%d, modernHud=%d)",
+        s_iniFile, assistant_enabled() ? 1 : 0, ModernHud_IsActive() ? 1 : 0);
+    return true;
+}
+
+static bool init_assistant()
+{
+    if (!assistant_enabled())
+        return false;
+    if (s_assistantInitialized)
+        return true;
+    if (!init_imgui())
+        return false;
+
+    s_assistantInitialized = true;
     s_sessionStartTicks = g_Ticks;
     xuoassist::AssistantUI_Init(); // journal pane events consumer
     // the script runtime's text-command table (Client.* calls): build it now
@@ -252,7 +349,8 @@ static bool init()
     // icon atlas lifecycle is bound to the ImGui context: registered after it
     // exists, released after it is destroyed (see AssistantWindow_Shutdown)
     xuoassist::Icons_Init();
-    Info(Assistant, "initialized (ini: %s)", s_iniFile);
+    Info(Assistant, "assistant initialized (s_imguiInitialized=%d, s_assistantInitialized=%d)",
+        s_imguiInitialized ? 1 : 0, s_assistantInitialized ? 1 : 0);
     return true;
 }
 
@@ -270,7 +368,7 @@ bool AssistantWindow_Show(bool show)
     }
     if (!at_game_stage())
         return false;
-    if (!s_initialized && !init())
+    if (!s_assistantInitialized && !init_assistant())
     {
         // log once: the macro falls through to the game instead, and retrying
         // every toggle attempt must not spam the log
@@ -289,9 +387,10 @@ bool AssistantWindow_Show(bool show)
         // commit it, and the engine would keep eating keys into the buffer
         xuoassist::g_Hotkeys.CancelCapture();
         // hand the cursor back to the client policy when no other ImGui surface
-        // (such as the HUD or Asset Viewer) remains active; the backend no
-        // longer re-hides it for us since init() set NoMouseCursorChange
-        if (!xuoassist::ItemCounters_IsHUDVisible() && !AssetViewer_IsWindowOpen())
+        // (such as the HUD, Modern HUD, or Asset Viewer) remains active; the
+        // backend no longer re-hides it for us since init_imgui() set NoMouseCursorChange
+        if (!xuoassist::ItemCounters_IsHUDVisible() && !AssetViewer_IsWindowOpen() &&
+            !ModernHud_IsActive())
         {
             SDL_HideCursor();
         }
@@ -306,8 +405,9 @@ bool AssistantWindow_Toggle()
 
 void AssistantWindow_FrameTick()
 {
-    // per-frame assistant logic that must run while visible or not
-    if (s_initialized)
+    // per-frame assistant logic that must run while visible or not (strictly
+    // gated on s_assistantInitialized / assistant_enabled())
+    if (s_assistantInitialized)
         xuoassist::AssistantUI_Tick(); // auto-reconnect countdown (was TabMain::m_ReconnectTimer)
 
 #if defined(XUO_ASSISTANT)
@@ -315,7 +415,7 @@ void AssistantWindow_FrameTick()
     // XUO_AUTO_LOGIN): starts an API-hammering loop and a pure-JS loop, stops
     // both after 2 s and logs whether each one left the running set. The tight
     // loops are the shapes the QuickJS interrupt handler alone cannot stop.
-    if (s_initialized && getenv("XUO_SCRIPT_TEST") != nullptr && g_World != nullptr)
+    if (s_assistantInitialized && getenv("XUO_SCRIPT_TEST") != nullptr && g_World != nullptr)
     {
         static int s_Phase = 0;
         static uint32_t s_Next = 0;
@@ -366,10 +466,67 @@ void AssistantWindow_FrameTick()
         xuoassist::g_Connected = false;
     }
 
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    // Unattended L3 debug-screen probe (XUO_DEBUG_SCREEN=1 + ModernHudEnabled=true + XUO_RENDER=gpu):
+    // Exercises the real ImGui_ImplSDL3_InitForSDLGPU + ImGui_ImplSDLGPU3_PrepareDrawData +
+    // ImGui_ImplSDLGPU3_RenderDrawData swapchain overlay path under MTL_DEBUG_LAYER=1 even when
+    // XUO_DEBUG_SCREEN stays on the offline debug screen, then tears down cleanly so ADR D10 holds.
+    if (!at_game_stage() && Render_IsGPUBackend() && ModernHud_IsActive())
+    {
+        const char *envDebug = getenv("XUO_DEBUG_SCREEN");
+        const bool debugScreen = (envDebug != nullptr && envDebug[0] != '\0' && envDebug[0] != '0');
+        if (debugScreen)
+        {
+            if (s_gpuDebugWarmupState == 0)
+            {
+                if (init_imgui())
+                {
+                    s_gpuDrawDataReady = false;
+                    ui_newframe(s_ctx);
+                    ModernHud_Draw();
+                    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f), ImGuiCond_Always);
+                    ImGui::SetNextWindowBgAlpha(0.65f);
+                    if (ImGui::Begin(
+                            "##mod030_sdlgpu_probe",
+                            nullptr,
+                            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs))
+                    {
+                        ImGui::TextUnformatted("MOD-030 SDL_GPU ImGui OK");
+                    }
+                    ImGui::End();
+                    ui_draw(s_ctx);
+                    s_gpuDrawDataReady = true;
+                    s_gpuDebugWarmupState = 1;
+                }
+                else
+                {
+                    s_gpuDebugWarmupState = 2;
+                }
+                return;
+            }
+            if (s_gpuDebugWarmupState == 1)
+            {
+                if (!s_gpuDrawDataReady)
+                {
+                    Info(
+                        Assistant,
+                        "MOD-030 ImGui SDL_GPU swapchain probe: prepared=%u rendered=%u",
+                        s_gpuPreparedFrames,
+                        s_gpuRenderedFrames);
+                    s_gpuDebugWarmupState = 2;
+                    AssistantWindow_Shutdown();
+                }
+                return;
+            }
+        }
+    }
+#endif
+
     // in-game only (ADR D10): logout, disconnect or back-to-main-menu shuts the
-    // assistant down, no matter whether its windows are docked or popped out;
+    // overlay host down, no matter whether its windows are docked or popped out;
     // the client quit path is covered by the shutdown hook in Run()
-    if (s_initialized && !at_game_stage())
+    if ((s_imguiInitialized || s_assistantInitialized) && !at_game_stage())
         AssistantWindow_Shutdown();
 }
 
@@ -378,8 +535,8 @@ bool AssistantWindow_ProcessEvent(const SDL_Event &ev)
     // Note: the window toggle is no longer a hardcoded key here - it is the
     // ToggleAssistant game macro (Options -> Macros), run by the macro
     // executor through AssistantWindow_Toggle.
-    if (!s_initialized)
-        return false; // pop-out windows exist only while initialized
+    if (!s_imguiInitialized)
+        return false; // overlay and pop-out windows exist only while ImGui is initialized
 
     // ImGui's SDL2 backend must see every event, including the ones belonging
     // to its own platform windows
@@ -400,8 +557,8 @@ bool AssistantWindow_ProcessEvent(const SDL_Event &ev)
 
     // The capture field of the hotkeys form ("listening"): it must see the
     // next raw key/wheel/mouse event even when the game would. Gated on
-    // !WantTextInput so a busy text field always wins.
-    if (xuoassist::Hotkeys_IsCapturing() && !overlayState.WantTextInput &&
+    // s_assistantInitialized and !WantTextInput so a busy text field always wins.
+    if (s_assistantInitialized && xuoassist::Hotkeys_IsCapturing() && !overlayState.WantTextInput &&
         xuoassist::Hotkeys_ProcessCapture(ev))
     {
         return true;
@@ -414,7 +571,7 @@ bool AssistantWindow_ProcessEvent(const SDL_Event &ev)
         case SDL_EVENT_MOUSE_WHEEL:
             if (xuoassist::AssistantOverlay_ShouldCaptureMouse(overlayState))
                 return true;
-            return xuoassist::Hotkeys_ProcessGameEvent(ev);
+            return s_assistantInitialized ? xuoassist::Hotkeys_ProcessGameEvent(ev) : false;
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
         case SDL_EVENT_TEXT_INPUT:
@@ -423,7 +580,7 @@ bool AssistantWindow_ProcessEvent(const SDL_Event &ev)
             // keyboard controls (shell / Asset Viewer) capture keyboard events.
             if (xuoassist::AssistantOverlay_ShouldCaptureKeyboard(overlayState))
                 return true;
-            return xuoassist::Hotkeys_ProcessGameEvent(ev);
+            return s_assistantInitialized ? xuoassist::Hotkeys_ProcessGameEvent(ev) : false;
         default:
             return false;
     }
@@ -433,16 +590,32 @@ void AssistantWindow_DrawOverlay()
 {
     if (!at_game_stage())
         return; // never draws outside the game stage (FrameTick owns shutdown)
-    if (!assistant_enabled())
+
+    xuoassist::AssistantHostLifecycleInput lifecycle;
+    lifecycle.AtGameStage = true;
+    lifecycle.AssistantEnabled = assistant_enabled();
+    lifecycle.ModernHudEnabled = ModernHud_IsActive();
+    lifecycle.AssetViewerOpen = AssetViewer_IsWindowOpen();
+
+    if (!xuoassist::AssistantHost_ShouldInitImGui(lifecycle))
+    {
+        // If ImGui was previously initialized (e.g. Modern HUD was just toggled off
+        // while AssistantEnabled == false), tear down the ImGui context cleanly so
+        // popped-out viewports and stale WantTextInput state do not remain frozen.
+        if (s_imguiInitialized)
+        {
+            AssistantWindow_Shutdown();
+        }
         return;
-    // Shut down with the asset viewer's window still open: the viewer owns a
-    // top-level window in the (still existing) ImGui context, so its frames
-    // keep flowing - only the viewer is drawn, the shell stays closed.
-    const bool shellInit = s_initialized;
-    if (!s_initialized && !init())
+    }
+
+    if (!s_imguiInitialized && !init_imgui())
         return;
-    if (!shellInit && !AssetViewer_IsWindowOpen())
-        return;
+
+    if (xuoassist::AssistantHost_ShouldInitAssistant(lifecycle) && !s_assistantInitialized)
+    {
+        init_assistant();
+    }
 
     // the game render pass owns the context: ImGui renders the main viewport
     // into it, and ui_draw saves/restores the game context around the popped
@@ -456,13 +629,23 @@ void AssistantWindow_DrawOverlay()
     // the frames must keep flowing so ImGui processes the close and destroys
     // the popped-out platform windows. Bailing out here left them frozen on
     // screen: the assistant could not be closed via its X button.
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    s_gpuDrawDataReady = false;
+#endif
     ui_newframe(s_ctx);
     ImGui::GetStyle().FontScaleMain =
-        xuoassist::AssistantOverlay_ClampUiScale(xuoassist::g_AssistantConfig.UiScale()) / 100.0f;
-    if (shellInit)
+        s_assistantInitialized
+            ? (xuoassist::AssistantOverlay_ClampUiScale(xuoassist::g_AssistantConfig.UiScale()) /
+               100.0f)
+            : 1.0f;
+    if (s_assistantInitialized)
     {
         xuoassist::ItemCounters_DrawHUD();
         xuoassist::AssistantUI_Draw(&s_visible, s_sessionStartTicks);
+    }
+    if (ModernHud_IsActive())
+    {
+        ModernHud_Draw();
     }
     // the asset viewer submits its window into this same ImGui frame, after
     // the assistant shell (its own top-level window; a no-op while hidden)
@@ -472,16 +655,10 @@ void AssistantWindow_DrawOverlay()
     // inside the game window, so over the game world that cursor is the
     // pointer. Over an ImGui surface it is the ImGui widgets the user points
     // at, and those are composited above the game-drawn cursor - so there the
-    // system cursor takes over: shown while the mouse is over an assistant or
-    // asset viewer window (docked in the game viewport or popped out), hidden
-    // again as soon as it leaves them, and hidden when no such window is left
-    // at all. Deciding here rather than before the submissions is what makes
-    // the X button of the docked shell put the cursor back in one frame: the
-    // button flips s_visible while the shell is drawn, and WantCaptureMouse
-    // answers for the windows of the frame being built, not the previous one.
-    // init() set ImGuiConfigFlags_NoMouseCursorChange so the SDL2 backend
-    // never fights this; while the pipeline is not running the assistant
-    // leaves the cursor alone entirely: the client owns it.
+    // system cursor takes over: shown while the mouse is over an assistant,
+    // Modern HUD, or asset viewer window (docked in the game viewport or popped out),
+    // hidden again as soon as it leaves them, and hidden when no such window is left
+    // at all.
     if (xuoassist::AssistantOverlay_ShouldShowSystemCursor(current_overlay_input_state()))
     {
         SDL_ShowCursor();
@@ -492,17 +669,26 @@ void AssistantWindow_DrawOverlay()
     }
     ui_draw(s_ctx);
 
-    // belt and braces: ui_draw restores the game context, nothing should have
-    // been able to change it since
-    if (SDL_GL_GetCurrentWindow() != s_assistantWin.window)
-        SDL_GL_MakeCurrent(s_assistantWin.window, s_assistantWin.context);
+#if defined(XUO_ASSISTANT_SDL_GPU)
+    if (s_ctx.use_sdlgpu)
+    {
+        s_gpuDrawDataReady = true;
+    }
+    else
+#endif
+    {
+        // belt and braces: ui_draw restores the game context, nothing should have
+        // been able to change it since
+        if (SDL_GL_GetCurrentWindow() != s_assistantWin.window)
+            SDL_GL_MakeCurrent(s_assistantWin.window, s_assistantWin.context);
+    }
 
     sync_text_input(ImGui::GetIO().WantTextInput, at_game_stage());
 }
 
 void AssistantWindow_Shutdown()
 {
-    if (!s_initialized)
+    if (!s_imguiInitialized && !s_assistantInitialized)
         return;
 
     // leaving the game stage: restore the state the client shipped with (text
@@ -510,39 +696,81 @@ void AssistantWindow_Shutdown()
     // stage still types through SDL_EVENT_TEXT_INPUT (login/account fields and, on
     // embedded-launcher builds, the launcher's ImGui text fields)
     sync_text_input(true, false);
-    // flush pending edits + uninstall the UI events consumer while the ImGui
-    // context (and the registered icon texture) still exist. The atlas stays
-    // registered with RefCount == 1 so that ui_shutdown below is the one to
-    // release its GL texture (ImGui_ImplOpenGL3_Shutdown -> DestroyDeviceObjects
-    // destroys every registered texture whose RefCount is 1,
-    // imgui_impl_opengl3.cpp:1023-1031); freeing it earlier would leave a
-    // dangling ImTextureData in PlatformIO.Textures (UAF) and leak the GL name
-    xuoassist::AssistantUI_Shutdown();
-    // the asset viewer window outlives this shutdown when it is open
-    AssetViewer_OnAssistantShutdown();
+
+    if (s_assistantInitialized)
+    {
+        // flush pending edits + uninstall the UI events consumer while the ImGui
+        // context (and the registered icon texture) still exist. The atlas stays
+        // registered with RefCount == 1 so that ui_shutdown below is the one to
+        // release its GL texture (ImGui_ImplOpenGL3_Shutdown -> DestroyDeviceObjects
+        // destroys every registered texture whose RefCount is 1,
+        // imgui_impl_opengl3.cpp:1023-1031); freeing it earlier would leave a
+        // dangling ImTextureData in PlatformIO.Textures (UAF) and leak the GL name
+        xuoassist::AssistantUI_Shutdown();
+        // the asset viewer window outlives this shutdown when it is open
+        AssetViewer_OnAssistantShutdown();
+    }
+
+    ModernHud_Shutdown();
+
     // The ImGui context is about to go away - unless the asset viewer kept its
-    // own window open past this shutdown: then the context and the viewer's
-    // textures live on, and only the shell's textures are released (the
-    // backend teardown below would never walk them).
-    const bool keepContext = AssetViewer_IsWindowOpen();
+    // own window open past this shutdown: then the context lives on, and only
+    // the shell's textures are released. Modern HUD must never keep ImGui alive
+    // past AssistantWindow_Shutdown() (called on logout and in-game process exit).
+    xuoassist::AssistantHostLifecycleInput lifecycle;
+    lifecycle.AtGameStage = at_game_stage();
+    lifecycle.AssistantEnabled = assistant_enabled();
+    lifecycle.ModernHudEnabled = ModernHud_IsActive();
+    lifecycle.AssetViewerOpen = AssetViewer_IsWindowOpen();
+    const bool keepContext = xuoassist::AssistantHost_ShouldKeepImGuiOnAssistantShutdown(lifecycle);
     if (keepContext)
     {
-        xuoassist::AssistantUI_ReleaseTexturesImGuiAlive();
+        if (s_assistantInitialized)
+        {
+            xuoassist::AssistantUI_ReleaseTexturesImGuiAlive();
+        }
     }
-    else
+    else if (s_imguiInitialized)
     {
+#if defined(XUO_ASSISTANT_SDL_GPU)
+        if (s_ctx.use_sdlgpu)
+        {
+            s_gpuDrawDataReady = false;
+            RenderGPUDevice_RegisterPreRenderPassHook(nullptr, nullptr);
+            RenderGPUDevice_RegisterSwapchainOverlayHook(nullptr, nullptr);
+            SDL_GPUDevice *gpuDev = RenderGPUDevice_GetDevice();
+            if (gpuDev != nullptr)
+            {
+                SDL_WaitForGPUIdle(gpuDev);
+            }
+            else
+            {
+                // Render_Shutdown() already destroyed the SDL_GPUDevice (e.g. AssetViewer
+                // kept the ImGui context alive past logout). Detach cleanly so ui_shutdown()
+                // does not invoke SDL_Release* on a dead device pointer.
+                ui_sdlgpu_detach_device(s_ctx);
+            }
+        }
+#endif
         // destroys the ImGui context and every platform window it created;
         // must not SDL_Quit: the client keeps running
         ui_shutdown(s_ctx);
+        // reclaim any cached AssetViewer/thumbnail CPU-side ImTextureData objects
+        // (idempotent; avoids dangling pointers if Modern HUD is re-enabled)
+        AssetTextureCache_Shutdown();
         // only now, with the context gone and the GL names released, may the
         // CPU-side pixels be freed (icon atlas + map radar + About logo;
         // idempotent, deletes the ImTextureData objects)
-        xuoassist::AssistantUI_AfterImGuiShutdown();
+        if (s_assistantInitialized)
+        {
+            xuoassist::AssistantUI_AfterImGuiShutdown();
+        }
+        s_imguiInitialized = false;
+        s_ctx = ui_context();
+        memset(&s_assistantWin, 0, sizeof(s_assistantWin));
     }
-    s_initialized = false;
+    s_assistantInitialized = false;
     s_visible = false;
-    s_ctx = ui_context();
-    memset(&s_assistantWin, 0, sizeof(s_assistantWin));
     // the game draws its own software cursor and the ImGui SDL2 backend toggles
     // the process cursor on mouse focus changes: make sure it stays hidden
     SDL_HideCursor();
@@ -551,7 +779,17 @@ void AssistantWindow_Shutdown()
 
 bool AssistantWindow_IsVisible()
 {
-    return s_initialized && s_visible;
+    return s_assistantInitialized && s_visible;
+}
+
+bool AssistantWindow_IsImGuiInitialized()
+{
+    return s_imguiInitialized;
+}
+
+bool AssistantWindow_IsAssistantInitialized()
+{
+    return s_assistantInitialized;
 }
 
 #endif // XUO_ASSISTANT

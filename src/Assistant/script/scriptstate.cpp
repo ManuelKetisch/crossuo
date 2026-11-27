@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <set>
 
@@ -21,10 +22,24 @@ std::map<astr_t, astr_t> s_Globals;
 std::map<astr_t, uint32_t> s_Timers; // stored stamp: g_Ticks - value
 struct ActiveBuff
 {
+    uint16_t Graphic = 0;
+    uint32_t DurationSeconds = 0;
+    uint32_t StartTicks = 0;
+    uint32_t ExpireTicks = 0;
     astr_t Name;
     astr_t Key;
 };
 std::map<uint16_t, ActiveBuff> s_Buffs;
+uint32_t s_BuffOwnerSerial = 0;
+
+void SyncBuffOwner()
+{
+    if (g_PlayerSerial != 0u && s_BuffOwnerSerial != 0u && g_PlayerSerial != s_BuffOwnerSerial)
+    {
+        s_Buffs.clear();
+        s_BuffOwnerSerial = g_PlayerSerial;
+    }
+}
 
 // The original BuffExists body trimmed + lowered the script argument (the port
 // lowers at store time, so only the lookup needs it here).
@@ -94,10 +109,39 @@ void ScriptTimer_Clear()
 
 // --- buffs -----------------------------------------------------------------
 
+void ScriptBuffs_AddAt(
+    uint16_t graphic,
+    uint32_t timerSeconds,
+    const astr_t &name,
+    uint32_t nowTicks)
+{
+    SyncBuffOwner();
+    if (g_PlayerSerial != 0u)
+    {
+        s_BuffOwnerSerial = g_PlayerSerial;
+    }
+    ActiveBuff entry;
+    entry.Graphic = graphic;
+    entry.DurationSeconds = timerSeconds;
+    entry.StartTicks = nowTicks;
+    if (timerSeconds > 0u)
+    {
+        const uint64_t durationMs = static_cast<uint64_t>(timerSeconds) * 1000ull;
+        const uint64_t cappedMs = durationMs > 0x7FFFFFFFull ? 0x7FFFFFFFull : durationMs;
+        entry.ExpireTicks = nowTicks + static_cast<uint32_t>(cappedMs);
+    }
+    else
+    {
+        entry.ExpireTicks = 0u;
+    }
+    entry.Name = name;
+    entry.Key = buff_key(name);
+    s_Buffs[graphic] = entry;
+}
+
 void ScriptBuffs_Add(uint16_t graphic, uint32_t timer, const astr_t &name)
 {
-    (void)timer;
-    s_Buffs[graphic] = { name, buff_key(name) };
+    ScriptBuffs_AddAt(graphic, timer, name, g_Ticks);
 }
 
 void ScriptBuffs_Remove(uint16_t graphic)
@@ -130,9 +174,59 @@ astr_t ScriptBuffs_List()
     return result;
 }
 
+vector<ScriptBuffEntry> ScriptBuffs_Snapshot()
+{
+    SyncBuffOwner();
+    vector<ScriptBuffEntry> result;
+    result.reserve(s_Buffs.size());
+    for (const auto &kv : s_Buffs)
+    {
+        ScriptBuffEntry out;
+        out.Graphic = kv.second.Graphic;
+        out.DurationSeconds = kv.second.DurationSeconds;
+        out.StartTicks = kv.second.StartTicks;
+        out.ExpireTicks = kv.second.ExpireTicks;
+        out.Name = kv.second.Name;
+        result.push_back(out);
+    }
+    return result;
+}
+
+uint32_t ScriptBuffs_RemainingMs(const ScriptBuffEntry &entry, uint32_t nowTicks)
+{
+    if (entry.DurationSeconds == 0u)
+    {
+        return 0u;
+    }
+    const int32_t delta = static_cast<int32_t>(entry.ExpireTicks - nowTicks);
+    return delta > 0 ? static_cast<uint32_t>(delta) : 0u;
+}
+
+astr_t ScriptBuffs_FormatRemaining(uint32_t remainingMs)
+{
+    if (remainingMs == 0u)
+    {
+        return astr_t();
+    }
+    const uint32_t totalSec = (remainingMs + 999u) / 1000u;
+    char buf[24] = {};
+    if (totalSec >= 60u)
+    {
+        const uint32_t minutes = totalSec / 60u;
+        const uint32_t seconds = totalSec % 60u;
+        snprintf(buf, sizeof(buf), "%u:%02u", minutes, seconds);
+    }
+    else
+    {
+        snprintf(buf, sizeof(buf), "%us", totalSec);
+    }
+    return astr_t(buf);
+}
+
 void ScriptBuffs_Clear()
 {
     s_Buffs.clear();
+    s_BuffOwnerSerial = 0;
 }
 
 bool ScriptBuffs_Exists(const astr_t &name)

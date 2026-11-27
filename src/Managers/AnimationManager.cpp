@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2016 Hotride
 
 #include <cassert>
+#include <cmath>
+#include <type_traits>
 #include <common/utils.h>
 #include "../Misc.h" // RandomInt
 #include <common/str.h>
@@ -19,7 +21,9 @@
 #include <xuocore/uodata.h>
 #include "../Target.h"
 #include "../Constants.h"
+#include "../ArtReplacer.h"
 #include "../CrossUO.h"
+#include "../Renderer/RenderTexture.h"
 #include "../TargetGump.h"
 #include "../SelectedObject.h"
 #include "../GameWindow.h"
@@ -27,9 +31,56 @@
 #include "../GameObjects/GameCharacter.h"
 #include "../GameObjects/GamePlayer.h"
 #include "../Renderer/RenderAPI.h"
+#include "../Renderer/HD2DPassHost.h"
 #include "../Utility/PerfMarker.h"
 #include "../Managers/FontsManager.h"
+#include "../TextEngine/CombatTextManager.h"
 #include "xuocore/enumlist.h"
+#if defined(XUO_ASSISTANT)
+#include "../Assistant/core/modernconfig.h"
+#endif
+
+static inline bool IsSmoothCameraEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.SmoothCamera;
+#else
+    return false;
+#endif
+}
+
+static inline bool IsModernFctEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.ModernFct;
+#else
+    return false;
+#endif
+}
+
+using HitFlashColorT = std::remove_cv<decltype(g_ColorWhite)>::type;
+static bool s_HitFlashPassActive = false;
+static HitFlashColorT s_HitFlashColor = g_ColorWhite;
+
+struct ScopedHitFlashPass
+{
+    bool prevActive;
+    HitFlashColorT prevColor;
+
+    ScopedHitFlashPass(float r, float g, float b, float a)
+        : prevActive(s_HitFlashPassActive)
+        , prevColor(s_HitFlashColor)
+    {
+        s_HitFlashPassActive = true;
+        s_HitFlashColor = HitFlashColorT{ r, g, b, a };
+    }
+
+    ~ScopedHitFlashPass()
+    {
+        s_HitFlashPassActive = prevActive;
+        s_HitFlashColor = prevColor;
+    }
+};
 
 CAnimationManager g_AnimationManager;
 
@@ -551,20 +602,185 @@ void CAnimationManager::GetSittingAnimDirection(uint8_t &dir, bool &mirror, int 
 static const int CLEAR_ANIMATION_TEXTURES_DELAY = 10000;
 static const int MAX_ANIMATIONS_OBJECT_REMOVED_BY_GARBAGE_COLLECTOR = 5;
 static std::unordered_map<uint32_t, uint32_t> s_AnimationLifetime;
+static std::unordered_map<uint32_t, uint64_t> s_AnimationManifestGen;
+static bool s_AnimManifestHadOverrides = false;
+
+static void ApplyAnimationFrameOverrides(const AnimationState &anim, AnimationDirFrames *animation)
+{
+    if (animation == nullptr || animation->Frames == nullptr || animation->FrameCount == 0 ||
+        !art_replacer_has_any_kind(ART_REPLACER_ANIM))
+    {
+        return;
+    }
+
+    for (uint8_t f = 0; f < animation->FrameCount; ++f)
+    {
+        if (!art_replacer_has_anim_frame(anim.Graphic, anim.Group, anim.Direction, f))
+        {
+            continue;
+        }
+
+        auto *orig = static_cast<CSprite *>(animation->Frames[f].UserData);
+        const int logicalW = (orig != nullptr && orig->Width > 0) ? int(orig->Width) : 0;
+        const int logicalH = (orig != nullptr && orig->Height > 0) ? int(orig->Height) : 0;
+
+        if (art_replacer_is_anim_hd_asset(anim.Graphic, anim.Group, anim.Direction, f))
+        {
+            ArtReplacerHDAsset asset;
+            if (!art_replacer_decode_anim_hd_asset(
+                    anim.Graphic, anim.Group, anim.Direction, f, logicalW, logicalH, true, asset) ||
+                asset.albedoMips.empty())
+            {
+                continue;
+            }
+
+            std::vector<HDMipLevelUpload> albedoMips(asset.albedoMips.size());
+            std::vector<HDMipLevelUpload> normalMips;
+            std::vector<HDMipLevelUpload> emissiveMips;
+            for (size_t i = 0; i < asset.albedoMips.size(); ++i)
+            {
+                albedoMips[i].width = asset.albedoMips[i].width;
+                albedoMips[i].height = asset.albedoMips[i].height;
+                albedoMips[i].paddedWidth = asset.albedoMips[i].paddedWidth;
+                albedoMips[i].paddedHeight = asset.albedoMips[i].paddedHeight;
+                albedoMips[i].data = asset.albedoMips[i].bytes.data();
+                albedoMips[i].dataSize = uint32_t(asset.albedoMips[i].bytes.size());
+            }
+            if (asset.hasNormal)
+            {
+                normalMips.resize(asset.normalMips.size());
+                for (size_t i = 0; i < asset.normalMips.size(); ++i)
+                {
+                    normalMips[i].width = asset.normalMips[i].width;
+                    normalMips[i].height = asset.normalMips[i].height;
+                    normalMips[i].paddedWidth = asset.normalMips[i].paddedWidth;
+                    normalMips[i].paddedHeight = asset.normalMips[i].paddedHeight;
+                    normalMips[i].data = asset.normalMips[i].bytes.data();
+                    normalMips[i].dataSize = uint32_t(asset.normalMips[i].bytes.size());
+                }
+            }
+            if (asset.hasEmissive)
+            {
+                emissiveMips.resize(asset.emissiveMips.size());
+                for (size_t i = 0; i < asset.emissiveMips.size(); ++i)
+                {
+                    emissiveMips[i].width = asset.emissiveMips[i].width;
+                    emissiveMips[i].height = asset.emissiveMips[i].height;
+                    emissiveMips[i].paddedWidth = asset.emissiveMips[i].paddedWidth;
+                    emissiveMips[i].paddedHeight = asset.emissiveMips[i].paddedHeight;
+                    emissiveMips[i].data = asset.emissiveMips[i].bytes.data();
+                    emissiveMips[i].dataSize = uint32_t(asset.emissiveMips[i].bytes.size());
+                }
+            }
+
+            HDArrayUploadDesc desc = {};
+            desc.logicalWidth = uint32_t(asset.logicalWidth);
+            desc.logicalHeight = uint32_t(asset.logicalHeight);
+            desc.physicalWidth = uint32_t(asset.physicalWidth);
+            desc.physicalHeight = uint32_t(asset.physicalHeight);
+            desc.texScale = asset.texScale;
+            desc.compressed = asset.compressed;
+            desc.internalFormatAlbedo = asset.internalFormatAlbedo;
+            desc.internalFormatNormal = asset.internalFormatNormal;
+            desc.internalFormatEmissive = asset.internalFormatEmissive;
+            desc.mipCount = uint32_t(albedoMips.size());
+            desc.albedoMips = albedoMips.data();
+            desc.normalMips = normalMips.empty() ? nullptr : normalMips.data();
+            desc.emissiveMips = emissiveMips.empty() ? nullptr : emissiveMips.data();
+
+            auto *hdSpr = new CSprite();
+            hdSpr->Texture = new CRenderTexture();
+            // Upload mobile animation HD frames as budgeted standalone 2D textures so
+            // DrawShadowCmd and DrawCharacterSittingCmd keep valid 2D texture handles.
+            if (hdSpr->Texture->UploadHD(desc, false))
+            {
+                hdSpr->AttachHDMetadata(
+                    asset.logicalWidth,
+                    asset.logicalHeight,
+                    asset.physicalWidth,
+                    asset.physicalHeight,
+                    asset.texScale);
+                if (!asset.albedoRgbaForHitMap.empty())
+                {
+                    hdSpr->BuildHitMaskDownsampled(
+                        asset.logicalWidth,
+                        asset.logicalHeight,
+                        asset.physicalWidth,
+                        asset.physicalHeight,
+                        asset.albedoRgbaForHitMap.data());
+                }
+                animation->Frames[f].UserData = hdSpr;
+                delete orig;
+            }
+            else
+            {
+                delete hdSpr;
+            }
+        }
+        else
+        {
+            short replW = 0;
+            short replH = 0;
+            std::vector<uint16_t> replacement;
+            if (art_replacer_anim_pixels(
+                    anim.Graphic, anim.Group, anim.Direction, f, replacement, replW, replH))
+            {
+                auto *spr = new CSprite();
+                spr->LoadSprite16(replW, replH, replacement.data());
+                animation->Frames[f].UserData = spr;
+                delete orig;
+            }
+        }
+    }
+}
 
 AnimationDirFrames *CAnimationManager::ExecuteAnimation(AnimationState anim, uint32_t ticks)
 {
     Anim = anim;
     AnimationRefreshStub(anim); // drop a healed placeholder frame set
+    const uint32_t animKey = AnimId(anim);
+    const uint64_t curManifestGen = art_replacer_manifest_generation();
+    const bool hasAnimOverrides = art_replacer_has_any_kind(ART_REPLACER_ANIM);
+
     auto *animation = uo_animation_get(anim);
+    if (animation != nullptr && (hasAnimOverrides || s_AnimManifestHadOverrides))
+    {
+        const auto genIt = s_AnimationManifestGen.find(animKey);
+        if (genIt != s_AnimationManifestGen.end() && genIt->second != curManifestGen)
+        {
+            uo_animation_destroy(animKey, DeleteSprite);
+            animation = nullptr;
+        }
+    }
+    // Reload if any cached HD animation frame was evicted by the VRAM LRU cap
+    if (animation != nullptr && animation->Frames != nullptr)
+    {
+        for (uint8_t f = 0; f < animation->FrameCount; ++f)
+        {
+            auto *spr = static_cast<CSprite *>(animation->Frames[f].UserData);
+            if (spr != nullptr && (spr->Texture == nullptr || spr->Texture->IsEvictedOrEmpty()))
+            {
+                uo_animation_destroy(animKey, DeleteSprite);
+                animation = nullptr;
+                break;
+            }
+        }
+    }
+    if (hasAnimOverrides)
+    {
+        s_AnimManifestHadOverrides = true;
+    }
+
     if (animation == nullptr)
     {
         if (g_FileManager.LoadAnimation(Anim, LoadSpritePixels))
         {
             animation = uo_animation_get(anim);
+            ApplyAnimationFrameOverrides(anim, animation);
         }
     }
-    s_AnimationLifetime[AnimId(anim)] = ticks;
+    s_AnimationManifestGen[animKey] = curManifestGen;
+    s_AnimationLifetime[animKey] = ticks;
     return animation;
 }
 
@@ -579,6 +795,7 @@ void CAnimationManager::ClearUnusedAnimations(uint32_t ticks)
         {
             const auto animId = it->first;
             uo_animation_destroy(animId, DeleteSprite);
+            s_AnimationManifestGen.erase(animId);
             it = s_AnimationLifetime.erase(it);
             if (++count >= MAX_ANIMATIONS_OBJECT_REMOVED_BY_GARBAGE_COLLECTOR)
             {
@@ -750,14 +967,22 @@ void CAnimationManager::Draw(
     {
         SCOPED_GL_DEBUG_MARKER_LABEL("CAnimationManager::Draw Shadow");
         auto *tex = spr->Texture;
+        if (tex == nullptr || tex->Texture == RENDER_TEXTUREHANDLE_INVALID)
+        {
+            return;
+        }
+        if (tex->TrackedStandaloneVramBytes > 0)
+        {
+            tex->TouchStandaloneSlot();
+        }
         RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{SDM_SHADOW});
         RenderAdd_DrawShadow(
             g_renderCmdList,
             DrawShadowCmd{ tex->Texture,
                            x,
                            y,
-                           tex->Width,
-                           tex->Height,
+                           uint32_t(spr->Width),
+                           uint32_t(spr->Height),
                            mirror,
                            m_UseBlending });
         sdmNoColor = false;
@@ -765,7 +990,7 @@ void CAnimationManager::Draw(
     else
     {
         bool spectralColor = false;
-        if (!g_GrayedPixels)
+        if (!g_GrayedPixels && !s_HitFlashPassActive)
         {
             uint16_t color = Color;
             bool partialHue = false;
@@ -919,18 +1144,25 @@ void CAnimationManager::Draw(
                     }
                 }
             }
-            auto cmd = DrawCharacterSittingCmd{ spr->Texture->Texture,
-                                                x,
-                                                y,
-                                                spr->Texture->Width,
-                                                spr->Texture->Height,
-                                                h3mod,
-                                                h6mod,
-                                                h9mod,
-                                                mirror };
-            // seated characters are drawn one diagonal nearer than the anchor, like the sliced standing bands
-            g_WorldObjectDepth = baseDepth + 1.0f;
-            RenderAdd_DrawCharacterSitting(g_renderCmdList, cmd);
+            if (spr->Texture != nullptr && spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID)
+            {
+                if (spr->Texture->TrackedStandaloneVramBytes > 0)
+                {
+                    spr->Texture->TouchStandaloneSlot();
+                }
+                auto cmd = DrawCharacterSittingCmd{ spr->Texture->Texture,
+                                                    x,
+                                                    y,
+                                                    uint32_t(spr->Width),
+                                                    uint32_t(spr->Height),
+                                                    h3mod,
+                                                    h6mod,
+                                                    h9mod,
+                                                    mirror };
+                // seated characters are drawn one diagonal nearer than the anchor, like the sliced standing bands
+                g_WorldObjectDepth = baseDepth + 1.0f;
+                RenderAdd_DrawCharacterSitting(g_renderCmdList, cmd);
+            }
         }
         else
         {
@@ -977,23 +1209,45 @@ void CAnimationManager::Draw(
             const float bandStep =
                 (bandCount > 1) ? 1.0f / (float)(bandCount - 1) : 0.0f;
             uint32_t bandTop = 0;
-            for (int band = 0; remains > 0; band++)
+            const bool hdPlaced = (spr->Texture != nullptr && spr->Texture->IsHDArrayPlaced());
+            const bool canDraw = (spr->Texture != nullptr &&
+                                  (hdPlaced || spr->Texture->Texture != RENDER_TEXTUREHANDLE_INVALID));
+            if (canDraw && spr->Height > 0 && spr->Width > 0)
             {
-                const int bandSize = (bandHeight < remains) ? bandHeight : remains;
-                g_WorldObjectDepth = baseDepth + 0.99f + (float)band * bandStep;
-                DrawQuadCmd textureCmd{ spr->Texture->Texture,
-                                        x,
-                                        y + (int)bandTop,
-                                        spr->Texture->Width,
-                                        (uint32_t)bandSize,
-                                        1.f,
-                                        (float)bandSize * invHeight,
-                                        g_ColorWhite,
-                                        mirror };
-                textureCmd.v0 = (float)bandTop * invHeight;
-                RenderAdd_DrawQuad(g_renderCmdList, textureCmd);
-                bandTop += (uint32_t)bandSize;
-                remains -= bandSize;
+                const float bandU = hdPlaced ? spr->Texture->ArtU : spr->Texture->StandaloneU;
+                const float bandVScale = hdPlaced ? spr->Texture->ArtV : spr->Texture->StandaloneV;
+                const texture_handle_t drawTex =
+                    hdPlaced ? spr->Texture->GetArrayTexture() : spr->Texture->Texture;
+                if (hdPlaced)
+                {
+                    spr->Texture->TouchArraySlot();
+                }
+                else if (spr->Texture->TrackedStandaloneVramBytes > 0)
+                {
+                    spr->Texture->TouchStandaloneSlot();
+                }
+                for (int band = 0; remains > 0; band++)
+                {
+                    const int bandSize = (bandHeight < remains) ? bandHeight : remains;
+                    g_WorldObjectDepth = baseDepth + 0.99f + (float)band * bandStep;
+                    DrawQuadCmd textureCmd{ drawTex,
+                                            x,
+                                            y + (int)bandTop,
+                                            uint32_t(spr->Width),
+                                            (uint32_t)bandSize,
+                                            bandU,
+                                            (float)bandSize * invHeight * bandVScale,
+                                            s_HitFlashPassActive ? s_HitFlashColor : g_ColorWhite,
+                                            mirror };
+                    textureCmd.v0 = (float)bandTop * invHeight * bandVScale;
+                    if (hdPlaced)
+                    {
+                        textureCmd.layer = float(spr->Texture->ArrayLayer);
+                    }
+                    RenderAdd_DrawQuad(g_renderCmdList, textureCmd);
+                    bandTop += (uint32_t)bandSize;
+                    remains -= bandSize;
+                }
             }
             g_WorldObjectDepth = baseDepth;
         }
@@ -1148,14 +1402,32 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
     SCOPED_GL_DEBUG_MARKER_LABEL("CAnimationManager::DrawCharacter");
     m_Transform = false;
 
+    const bool smoothCam = IsSmoothCameraEnabled();
     int drawX = x + obj->OffsetX;
     int drawY = y + obj->OffsetY - obj->OffsetZ - 3;
+
+    float subX = 0.0f;
+    float subY = 0.0f;
+    bool pushedSubPixel = false;
+    if (smoothCam)
+    {
+        subX = obj->FloatOffsetX - static_cast<float>(obj->OffsetX);
+        subY =
+            (obj->FloatOffsetY - obj->FloatOffsetZ) - static_cast<float>(obj->OffsetY - obj->OffsetZ);
+        if (subX != 0.0f || subY != 0.0f)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList, SetModelViewTranslationCmd{ { subX, subY, 0.0f } });
+            pushedSubPixel = true;
+        }
+    }
 
     uint16_t targetColor = 0;
     bool needHPLine = false;
     uint32_t serial = obj->Serial;
     bool drawShadow = !obj->IsDead();
     m_UseBlending = false;
+    float baseAlpha = 1.0f;
 
     if (g_DrawAura)
     {
@@ -1191,10 +1463,11 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
                 case HCRM_ALPHA_BLENDING:
                 {
                     m_UseBlending = true;
+                    baseAlpha = g_ConfigManager.HiddenAlpha / 255.f;
 
                     RenderAdd_SetColor(
                         g_renderCmdList,
-                        SetColorCmd{ { 1.f, 1.f, 1.f, g_ConfigManager.HiddenAlpha / 255.f } });
+                        SetColorCmd{ { 1.f, 1.f, 1.f, baseAlpha } });
                     RenderAdd_SetBlend(
                         g_renderCmdList,
                         BlendStateCmd{ BlendFactor::BlendFactor_SrcAlpha,
@@ -1258,6 +1531,7 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
     if (!m_UseBlending && drawTextureColor[3] != 0xFF)
     {
         m_UseBlending = true;
+        baseAlpha = drawTextureColor[3] / 255.f;
         RenderAdd_SetBlend(
             g_renderCmdList,
             BlendStateCmd{ BlendFactor::BlendFactor_SrcAlpha,
@@ -1267,7 +1541,7 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
             SetColorCmd{ { drawTextureColor[0] / 255.f,
                            drawTextureColor[1] / 255.f,
                            drawTextureColor[2] / 255.f,
-                           drawTextureColor[3] / 255.f } });
+                           baseAlpha } });
     }
 
     bool isAttack = (serial == g_LastAttackObject);
@@ -1411,11 +1685,54 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
         }
     }
 
+    if (!obj->IsDead())
+    {
+        float flashR = 0.0f;
+        float flashG = 0.0f;
+        float flashB = 0.0f;
+        bool flashIncoming = false;
+        const float flashIntensity = g_CombatTextManager.GetHitFlashIntensity(
+            serial, g_Ticks, IsModernFctEnabled(), flashR, flashG, flashB, &flashIncoming);
+        if (flashIntensity > 0.01f)
+        {
+            const uint16_t savedColor = Color;
+            const float flashAlpha =
+                flashIntensity * (flashIncoming ? 0.72f : 0.65f) * baseAlpha;
+            Color = 0;
+            RenderAdd_SetBlend(
+                g_renderCmdList,
+                BlendStateCmd{ BlendFactor::BlendFactor_SrcAlpha,
+                               BlendFactor::BlendFactor_One });
+            RenderAdd_SetColor(
+                g_renderCmdList,
+                SetColorCmd{ { flashR, flashG, flashB, flashAlpha } });
+            {
+                ScopedHitFlashPass flashGuard(flashR, flashG, flashB, flashAlpha);
+                Draw(obj, drawX, drawY, mirror, frameIndex, 0, false, 0, mountOffsetY);
+                if (obj->IsHuman())
+                {
+                    DrawEquippedLayers(
+                        false, obj, drawX, drawY, mirror, layerDir, frameIndex, lightOffset);
+                }
+            }
+            Color = savedColor;
+            RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
+            RenderAdd_DisableBlend(g_renderCmdList);
+            m_UseBlending = false;
+        }
+    }
+
     if (m_UseBlending)
     {
         m_UseBlending = false;
         RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
         RenderAdd_DisableBlend(g_renderCmdList);
+    }
+
+    if (pushedSubPixel)
+    {
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList, SetModelViewTranslationCmd{ { -subX, -subY, 0.0f } });
     }
 
     if (!g_ConfigManager.DisableNewTargetSystem && g_NewTargetSystem.Serial == obj->Serial)
@@ -1600,8 +1917,13 @@ bool CAnimationManager::CharacterPixelsInXY(CGameCharacter *obj, int x, int y)
 
     CGameItem *goi = obj->FindLayer(OL_MOUNT);
 
-    int drawX = x - obj->OffsetX;
-    int drawY = y - obj->OffsetY - obj->OffsetZ;
+    int drawX = x + obj->OffsetX;
+    int drawY = y + obj->OffsetY - obj->OffsetZ;
+    if (IsSmoothCameraEnabled())
+    {
+        drawX = x + static_cast<int>(std::lround(obj->FloatOffsetX));
+        drawY = y + static_cast<int>(std::lround(obj->FloatOffsetY - obj->FloatOffsetZ));
+    }
 
     if (obj->IsHuman() && goi != nullptr) //Check mount
     {
@@ -1985,9 +2307,10 @@ bool CAnimationManager::DrawEquippedLayers(
             }
             Draw(item, drawX + pose.x, drawY + pose.y, pose.mirror, pose.frame, id, false, convColor);
             g_WorldObjectDepth = depth;
-            if (item->IsLightSource() && g_GameScreen.UseLight)
+            if (!s_HitFlashPassActive && item->IsLightSource() &&
+                (g_GameScreen.UseLight || HD2DPassHost_IsActive()))
             {
-                g_GameScreen.AddLight(obj, item, drawX, drawY - lightOffset);
+                g_GameScreen.AddLight(obj, item, drawX + pose.x, drawY + pose.y - lightOffset);
             }
         }
     }

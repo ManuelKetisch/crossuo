@@ -75,6 +75,10 @@ struct Config
     // defers to the next boot; silencing the prompt is a deliberate manual
     // choice, so the key is only written back when explicitly set to no)
     bool AskUrlHandler = true;
+    // VisualViewRange=: preferred visual entity streaming range (5..28) when
+    // the server negotiates 0xF0 0xB0 Cap_DynamicViewRange; defaults to 26.
+    int VisualViewRange = 26;
+    bool VisualViewRangeSet = false;
 
     // Calculated stuff that are not saved back
     uint16_t Seed = 0x1357;
@@ -121,7 +125,9 @@ bool LoadGlobalConfig();
 // restart without --config picks up), and the latch is sticky: every later
 // save in that session (shutdown included) keeps targeting the default file.
 // Plain session saves (shutdown, etc.) write the active config file,
-// --config included, as long as no launcher apply happened
+// --config included, as long as no launcher apply happened.
+// Also loads/saves ModernConfig.ini (or <profile>_modern.ini under --config)
+// when XUO_ASSISTANT is enabled.
 void SaveGlobalConfig(bool launcher_apply = false);
 // parses "<0xaa> <0xbb> ..." style byte lists used by SeedOverride and
 // SystemCheckOverride; returns the number of bytes written (<= max)

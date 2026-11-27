@@ -8,7 +8,7 @@
 
 // The GL entry-point table declared in gfx.h lives here: the renderer resolves
 // it at startup and every unit shares this one definition.
-#if defined(USE_GLES)
+#if defined(USE_GLES) || defined(XUO_GLES_DESKTOP) || defined(XUO_GL_RUNTIME)
 PFNGLACTIVETEXTUREPROC _xuo_glActiveTexture;
 PFNGLATTACHSHADERPROC _xuo_glAttachShader;
 PFNGLBINDBUFFERPROC _xuo_glBindBuffer;
@@ -92,10 +92,40 @@ PFNGLPOPDEBUGGROUPPROC _xuo_glPopDebugGroup;
 PFNGLDEBUGMESSAGECALLBACKPROC _xuo_glDebugMessageCallback;
 PFNGLDEBUGMESSAGECONTROLPROC _xuo_glDebugMessageControl;
 #endif // XUO_GLES_DESKTOP or emscripten
+// Required GL 3.3/4.1 procs (MOD-004)
+PFNGLRENDERBUFFERSTORAGEPROC _xuo_glRenderbufferStorage;
+PFNGLFRAMEBUFFERRENDERBUFFERPROC _xuo_glFramebufferRenderbuffer;
+PFNGLGENRENDERBUFFERSPROC _xuo_glGenRenderbuffers;
+PFNGLDELETERENDERBUFFERSPROC _xuo_glDeleteRenderbuffers;
+PFNGLBINDRENDERBUFFERPROC _xuo_glBindRenderbuffer;
+PFNGLDEPTHMASKPROC _xuo_glDepthMask;
+PFNGLUNIFORM4FPROC _xuo_glUniform4f;
+PFNGLUNIFORM4FVPROC _xuo_glUniform4fv;
+PFNGLTEXSUBIMAGE2DPROC _xuo_glTexSubImage2D;
+PFNGLTEXSUBIMAGE3DPROC _xuo_glTexSubImage3D;
+PFNGLDRAWARRAYSINSTANCEDPROC _xuo_glDrawArraysInstanced;
+PFNGLDRAWELEMENTSINSTANCEDPROC _xuo_glDrawElementsInstanced;
+PFNGLVERTEXATTRIBDIVISORPROC _xuo_glVertexAttribDivisor;
+PFNGLCOMPRESSEDTEXIMAGE2DPROC _xuo_glCompressedTexImage2D;
+PFNGLCOMPRESSEDTEXSUBIMAGE2DPROC _xuo_glCompressedTexSubImage2D;
+PFNGLCOMPRESSEDTEXIMAGE3DPROC _xuo_glCompressedTexImage3D;
+PFNGLCOMPRESSEDTEXSUBIMAGE3DPROC _xuo_glCompressedTexSubImage3D;
+PFNGLBLITFRAMEBUFFERPROC _xuo_glBlitFramebuffer;
+PFNGLDRAWBUFFERSPROC _xuo_glDrawBuffers;
+PFNGLGETUNIFORMBLOCKINDEXPROC _xuo_glGetUniformBlockIndex;
+PFNGLUNIFORMBLOCKBINDINGPROC _xuo_glUniformBlockBinding;
+PFNGLBINDBUFFERBASEPROC _xuo_glBindBufferBase;
+// Optional probes (never increment _xuo_missing_count)
+PFNGLTEXSTORAGE3DPROC _xuo_glTexStorage3D;
+PFNGLGENQUERIESPROC _xuo_glGenQueries;
+PFNGLDELETEQUERIESPROC _xuo_glDeleteQueries;
+PFNGLBEGINQUERYPROC _xuo_glBeginQuery;
+PFNGLENDQUERYPROC _xuo_glEndQuery;
+PFNGLGETQUERYOBJECTUI64VPROC _xuo_glGetQueryObjectui64v;
 int _xuo_missing_count = 0;
 const char *_xuo_missing_first = 0;
 char _xuo_missing_names[512] = { 0 };
-#endif // USE_GLES
+#endif // USE_GLES || XUO_GLES_DESKTOP || XUO_GL_RUNTIME
 
 #define SOKOL_IMPL
 #include "sokol_gfx.h"

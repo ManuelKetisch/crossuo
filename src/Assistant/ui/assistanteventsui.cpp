@@ -34,7 +34,7 @@ CAssistantUIEvents *AssistantUIEvents_Get()
 void CAssistantUIEvents::OnBuffAdd(uint16_t graphic, uint32_t timer, const astr_t &name)
 {
     const bool newBuff = ScriptBuffs_GetName(graphic).empty();
-    ScriptBuffs_Add(graphic, timer, name);
+    CAssistantEvents::OnBuffAdd(graphic, timer, name);
     if (newBuff)
     {
         ItemCounters_OnBuffChange(name, true);
@@ -44,7 +44,7 @@ void CAssistantUIEvents::OnBuffAdd(uint16_t graphic, uint32_t timer, const astr_
 void CAssistantUIEvents::OnBuffRemove(uint16_t graphic)
 {
     ItemCounters_OnBuffChange(ScriptBuffs_GetName(graphic), false);
-    ScriptBuffs_Remove(graphic);
+    CAssistantEvents::OnBuffRemove(graphic);
 }
 
 void CAssistantUIEvents::OnJournalMessage(const CJournalMessage &message)

@@ -19,18 +19,20 @@ public:
 
     bool Init();
     void Free();
-    // web only: per-frame pump of SoLoud's manual mix() into the page's
-    // AudioContext (no-op on native builds - the backend thread mixes there)
-    void Update() const;
+    // Per-frame 3D spatial listener/DSP update (when SpatialAudio is enabled)
+    // and web-only manual SoLoud mix() pump into the page's AudioContext.
+    void Update();
     void ResumeSound();
     void PauseSound();
     void FreeSound(SoundHandle stream);
     bool IsPlayingNormalMusic();
+    bool IsSpatialAudioEnabled() const;
     float GetVolumeValue(int distance = -1, bool music = false);
 
     SoundHandle LoadSoundEffect(CIndexSound &is);
     bool UpdateSoundEffect(SoundHandle stream, float volume);
     void PlaySoundEffect(SoundHandle stream, float volume);
+    void PlaySoundEffect3D(SoundHandle stream, float volume, int x, int y, int z);
     void PlayMidi(int index, bool warmode);
     void PlayMP3(const char *fileName, int index, bool loop, bool warmode = false);
     void StopMusic();

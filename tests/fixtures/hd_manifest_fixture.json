@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "packId": "britannia-hd-synthetic-cc0",
+  "defaultTexScale": 2,
+  "format": "ktx2-uastc",
+  "entries": [
+    {
+      "kind": "land",
+      "id": 3,
+      "albedo": "land/3.ktx2",
+      "normal": "land/3_n.ktx2",
+      "emissive": "land/3_e.ktx2",
+      "texScale": 2
+    },
+    {
+      "kind": "art",
+      "id": "0x04D2",
+      "albedo": "art/1234.ktx2",
+      "normal": "art/1234_n.ktx2",
+      "emissive": "art/1234_e.ktx2",
+      "texScale": 4
+    },
+    {
+      "kind": "gump",
+      "id": 500,
+      "albedo": "gumps/500.png",
+      "texScale": 2
+    },
+    {
+      "kind": "texmap",
+      "id": 12,
+      "albedo": "texmaps/12.ktx2",
+      "normal": "texmaps/12_n.ktx2",
+      "texScale": 2
+    },
+    {
+      "kind": "light",
+      "id": 2,
+      "albedo": "lights/2.png",
+      "emissive": "lights/2_e.png",
+      "texScale": 1
+    },
+    {
+      "kind": "anim",
+      "id": 400,
+      "group": 0,
+      "direction": 1,
+      "frame": 0,
+      "albedo": "anim/400_0_1_0.ktx2",
+      "normal": "anim/400_0_1_0_n.ktx2",
+      "emissive": "anim/400_0_1_0_e.ktx2",
+      "texScale": 2
+    }
+  ]
+}

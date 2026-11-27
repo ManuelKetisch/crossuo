@@ -25,6 +25,9 @@
 #include "ScreenStages/BaseScreen.h"
 #include "ScreenStages/MainScreen.h"
 #include "white_label.h"
+#if defined(XUO_ASSISTANT)
+#include "Assistant/core/modernconfig.h"
+#endif
 
 #include <external/popts.h>
 extern po::parser g_cli;
@@ -68,6 +71,7 @@ enum
     MSCC_SEND_PING,
     MSCC_ASSISTANT,
     MSCC_ASK_URL_HANDLER,
+    MSCC_VISUAL_VIEW_RANGE,
     MSCC_COUNT,
 };
 
@@ -120,6 +124,7 @@ static const ConfigEntry s_Keys[] = {
     { MSCC_SEND_PING, "sendping" },
     { MSCC_ASSISTANT, "assistant" },
     { MSCC_ASK_URL_HANDLER, "askurlhandler" },
+    { MSCC_VISUAL_VIEW_RANGE, "visualviewrange" },
     { MSCC_COUNT, nullptr },
 };
 static_assert(countof(s_Keys) == MSCC_COUNT, "missing config entry");
@@ -596,12 +601,36 @@ size_t ParseByteList(const astr_t &text, uint8_t *out, size_t max)
 
 bool LoadGlobalConfig()
 {
-    auto cfg = GetConfigFile();
+    const auto rawCfg = GetConfigFile();
+    auto cfg = rawCfg;
     Info(Config, "loading global config from: '%s'", fs_path_ascii(cfg));
     if (!fs_path_exists(cfg))
     {
-        cfg = fs_path_join(fs_path_current(), cfg);
+        const auto joined = fs_path_join(fs_path_current(), rawCfg);
+        if (fs_path_exists(joined))
+        {
+            cfg = joined;
+        }
     }
+
+#if defined(XUO_ASSISTANT)
+    {
+        const bool explicitProfile =
+            g_cli["config"].was_set() && !IsConfigUrl(g_cli["config"].get().string);
+        const auto &modernBaseCfg = fs_path_exists(cfg) ? cfg : rawCfg;
+        const std::string modernPath =
+            xuoassist::ModernConfig_DerivePath(fs_path_str(modernBaseCfg), explicitProfile);
+        xuoassist::ModernConfig_SetActivePath(modernPath);
+        if (xuoassist::ModernConfig_LoadActive())
+        {
+            Info(Config, "loaded modern config from: '%s'", modernPath.c_str());
+        }
+        else
+        {
+            Info(Config, "modern config not found (using defaults): '%s'", modernPath.c_str());
+        }
+    }
+#endif
 
     if (!fs_path_exists(cfg))
     {
@@ -866,6 +895,21 @@ bool LoadGlobalConfig()
                     g_Config.LoginTheme = strings[1];
                     break;
                 }
+                case MSCC_VISUAL_VIEW_RANGE:
+                {
+                    int range = str_to_int(strings[1]);
+                    if (range < MIN_VIEW_RANGE)
+                    {
+                        range = MIN_VIEW_RANGE;
+                    }
+                    else if (range > MAX_VISUAL_VIEW_RANGE)
+                    {
+                        range = MAX_VISUAL_VIEW_RANGE;
+                    }
+                    g_Config.VisualViewRange = range;
+                    g_Config.VisualViewRangeSet = true;
+                    break;
+                }
                 default:
                     break;
             }
@@ -1046,6 +1090,10 @@ void SaveGlobalConfig(bool launcher_apply)
     {
         fprintf(cfg, "Assistant=no\n");
     }
+    if (g_Config.VisualViewRangeSet)
+    {
+        fprintf(cfg, "VisualViewRange=%d\n", g_Config.VisualViewRange);
+    }
     if (g_Config.ClientKeysSet)
     {
         fprintf(
@@ -1089,6 +1137,20 @@ void SaveGlobalConfig(bool launcher_apply)
     }
     fflush(cfg);
     fs_close(cfg);
+
+#if defined(XUO_ASSISTANT)
+    {
+        const bool explicitProfile =
+            !config_is_url && !s_launcher_changed_config && g_cli["config"].was_set();
+        const std::string modernPath =
+            xuoassist::ModernConfig_DerivePath(fs_path_str(cfgPath), explicitProfile);
+        xuoassist::ModernConfig_SetActivePath(modernPath);
+        if (!xuoassist::ModernConfig_SaveActive())
+        {
+            Error(Config, "failed to save modern config to: %s", modernPath.c_str());
+        }
+    }
+#endif
 }
 
 bool ApplyClientProfile(

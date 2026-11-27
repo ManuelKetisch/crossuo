@@ -22,11 +22,36 @@
 #include "../Walker/PathFinder.h"
 #include "../TextEngine/TextData.h"
 #include "../GameObjects/GamePlayer.h"
+#include "../Renderer/RenderAPI.h"
 #include "../Utility/PerfMarker.h"
 #include "GameObjects/GameObject.h"
 #if defined(XUO_ASSISTANT)
 #include <core/gameplayfilters.h>
+#include "../Assistant/core/modernconfig.h"
 #endif
+
+namespace {
+
+static inline bool IsSmoothCameraEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.SmoothCamera;
+#else
+    return false;
+#endif
+}
+
+static inline double HighResNowMs()
+{
+    const uint64_t freq = SDL_GetPerformanceFrequency();
+    if (freq == 0u)
+    {
+        return static_cast<double>(SDL_GetTicks());
+    }
+    return (static_cast<double>(SDL_GetPerformanceCounter()) * 1000.0) / static_cast<double>(freq);
+}
+
+} // namespace
 
 #define USE_NEW_ANIM_CODE 1
 
@@ -129,8 +154,16 @@ void CGameCharacter::UpdateTextCoordinates()
         this->AnimIndex, anim, this->IsMounted(), this->IsCorpse());
     int offset = 0;
 
-    int x = DrawX + OffsetX;
-    int y = DrawY + (OffsetY - OffsetZ) - ((dims.Height + dims.CenterY) + 8);
+    int offX = OffsetX;
+    int offY = OffsetY - OffsetZ;
+    if (IsSmoothCameraEnabled())
+    {
+        offX = static_cast<int>(std::lround(FloatOffsetX));
+        offY = static_cast<int>(std::lround(FloatOffsetY - FloatOffsetZ));
+    }
+
+    int x = DrawX + offX;
+    int y = DrawY + offY - ((dims.Height + dims.CenterY) + 8);
 
     if (g_ConfigManager.GetDrawStatusState() == DCSS_ABOVE ||
         g_ConfigManager.AlwaysDisplayHumanoidsName == true)
@@ -381,6 +414,22 @@ void CGameCharacter::Draw(int x, int y)
     g_AnimationManager.DrawCharacter(this, x, y); //Draw character
 
     g_StatusbarUnderMouse = lastSBsel;
+
+    if (m_Effects != nullptr && IsSmoothCameraEnabled())
+    {
+        const float subX = FloatOffsetX - static_cast<float>(OffsetX);
+        const float subY =
+            (FloatOffsetY - FloatOffsetZ) - static_cast<float>(OffsetY - OffsetZ);
+        if (subX != 0.0f || subY != 0.0f)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList, SetModelViewTranslationCmd{ { subX, subY, 0.0f } });
+            DrawEffects(x, y);
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList, SetModelViewTranslationCmd{ { -subX, -subY, 0.0f } });
+            return;
+        }
+    }
 
     DrawEffects(x, y);
 }
@@ -1422,157 +1471,506 @@ uint16_t CGameCharacter::GetGraphicForAnimation()
     return graphic;
 }
 
+void CGameCharacter::ClearStepOffsets()
+{
+    OffsetX = 0;
+    OffsetY = 0;
+    OffsetZ = 0;
+    FloatOffsetX = 0.0f;
+    FloatOffsetY = 0.0f;
+    FloatOffsetZ = 0.0f;
+    m_StepTimerActive = false;
+    m_StepValidated = false;
+}
+
 void CGameCharacter::UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChange)
 {
     dir = Direction & 7;
 
-    if (!m_Steps.empty())
+    const bool smoothCam = IsSmoothCameraEnabled();
+
+    if (!smoothCam)
+    {
+        // Preserve 100% original classic integer step timing & truncation when SmoothCamera is off.
+        if (canChange)
+        {
+            const bool posChangedExternally =
+                m_HasProcessedPos &&
+                (m_X != m_LastProcessedX || m_Y != m_LastProcessedY || m_Z != m_LastProcessedZ);
+            if (posChangedExternally || (m_Steps.empty() && m_StepTimerActive))
+            {
+                PositionResetGeneration++;
+            }
+            m_StepTimerActive = false;
+            m_StepValidated = false;
+        }
+
+        if (!m_Steps.empty())
+        {
+            CWalkData &wd = m_Steps.front();
+
+            dir = wd.Direction;
+            int run = 0;
+
+            if ((dir & 0x80) != 0)
+            {
+                dir &= 7;
+                run = 1;
+            }
+
+            if (canChange)
+            {
+                if (AnimationFromServer)
+                {
+                    SetAnimation(AG_INVALID);
+                }
+
+                int maxDelay = g_PathFinder.GetWalkSpeed(run != 0, IsMounted()) - 15;
+
+                int delay = (int)g_Ticks - (int)LastStepTime;
+                bool removeStep = (delay >= maxDelay);
+                bool directionChange = false;
+
+                if (m_X != wd.X || m_Y != wd.Y)
+                {
+                    bool badStep = false;
+
+                    if ((OffsetX == 0) && (OffsetY == 0))
+                    {
+                        int absX = abs(m_X - wd.X);
+                        int absY = abs(m_Y - wd.Y);
+
+                        badStep = (absX > 1 || absY > 1 || ((absX + absY) == 0));
+
+                        if (!badStep)
+                        {
+                            absX = m_X;
+                            absY = m_Y;
+
+                            g_PathFinder.GetNewXY(wd.Direction & 7, absX, absY);
+
+                            badStep = (absX != wd.X || absY != wd.Y);
+                        }
+                    }
+
+                    if (badStep)
+                    {
+                        removeStep = true;
+                    }
+                    else
+                    {
+                        float steps = maxDelay / g_AnimCharactersDelayValue;
+
+                        float x = delay / g_AnimCharactersDelayValue;
+                        float y = x;
+                        OffsetZ = (char)(((wd.Z - m_Z) * x) * (4.0f / steps));
+
+                        wd.GetOffset(x, y, steps);
+
+                        OffsetX = (char)x;
+                        OffsetY = (char)y;
+                        FloatOffsetX = static_cast<float>(OffsetX);
+                        FloatOffsetY = static_cast<float>(OffsetY);
+                        FloatOffsetZ = static_cast<float>(OffsetZ);
+                    }
+                }
+                else
+                {
+                    directionChange = true;
+
+                    removeStep = true; //direction change
+                }
+
+                if (removeStep)
+                {
+                    if (IsPlayer())
+                    {
+                        if (m_Z - wd.Z >= 22)
+                        {
+                            g_Game.CreateTextMessage(TT_OBJECT, g_PlayerSerial, 3, 0, "Ouch!");
+                            //play sound (5) ?
+                        }
+
+                        if (g_Walker.m_Step[g_Walker.CurrentWalkSequence].Accepted)
+                        {
+                            int sequencePtr = g_Walker.CurrentWalkSequence + 1;
+
+                            if (sequencePtr < g_Walker.StepsCount)
+                            {
+                                int count = g_Walker.StepsCount - sequencePtr;
+
+                                for (int i = 0; i < count; i++)
+                                {
+                                    g_Walker.m_Step[sequencePtr - 1] = g_Walker.m_Step[sequencePtr];
+                                    sequencePtr++;
+                                }
+                            }
+
+                            g_Walker.StepsCount--;
+                        }
+                        else
+                        {
+                            g_Walker.CurrentWalkSequence++;
+                        }
+                    }
+
+                    m_X = wd.X;
+                    m_Y = wd.Y;
+                    m_Z = wd.Z;
+
+                    if (IsPlayer())
+                    {
+                        g_GumpManager.RemoveRangedGumps();
+                    }
+
+                    UpdateRealDrawCoordinates();
+
+                    Direction = wd.Direction;
+
+                    OffsetX = 0;
+                    OffsetY = 0;
+                    OffsetZ = 0;
+                    FloatOffsetX = 0.0f;
+                    FloatOffsetY = 0.0f;
+                    FloatOffsetZ = 0.0f;
+
+                    m_Steps.pop_front();
+
+                    TimeToRandomFidget = g_Ticks + RANDOM_FIDGET_ANIMATION_DELAY;
+                    m_LastProcessedX = m_X;
+                    m_LastProcessedY = m_Y;
+                    m_LastProcessedZ = m_Z;
+                    m_HasProcessedPos = true;
+
+                    if (directionChange)
+                    {
+                        UpdateAnimationInfo_ProcessSteps(dir, canChange);
+                        return;
+                    }
+
+                    if (!RemovedFromRender())
+                    {
+                        g_MapManager.AddRender(this);
+                    }
+
+                    LastStepTime = g_Ticks;
+                }
+                else
+                {
+                    if (m_TextControl != nullptr && m_TextControl->m_Items != nullptr)
+                    {
+                        Changed = true;
+                    }
+                    m_LastProcessedX = m_X;
+                    m_LastProcessedY = m_Y;
+                    m_LastProcessedZ = m_Z;
+                    m_HasProcessedPos = true;
+                }
+            }
+        }
+        else
+        {
+            OffsetX = 0;
+            OffsetY = 0;
+            OffsetZ = 0;
+            FloatOffsetX = 0.0f;
+            FloatOffsetY = 0.0f;
+            FloatOffsetZ = 0.0f;
+            if (canChange)
+            {
+                m_LastProcessedX = m_X;
+                m_LastProcessedY = m_Y;
+                m_LastProcessedZ = m_Z;
+                m_HasProcessedPos = true;
+            }
+        }
+        return;
+    }
+
+    // MOD-018: High-resolution continuous sub-pixel step interpolation (SmoothCamera == true).
+    if (!canChange)
+    {
+        if (!m_Steps.empty())
+        {
+            const CWalkData &wd = m_Steps.front();
+            dir = wd.Direction & 7;
+        }
+        else
+        {
+            OffsetX = 0;
+            OffsetY = 0;
+            OffsetZ = 0;
+            FloatOffsetX = 0.0f;
+            FloatOffsetY = 0.0f;
+            FloatOffsetZ = 0.0f;
+        }
+        return;
+    }
+
+    const bool posChangedExternally =
+        m_HasProcessedPos &&
+        (m_X != m_LastProcessedX || m_Y != m_LastProcessedY || m_Z != m_LastProcessedZ);
+    if (posChangedExternally)
+    {
+        ClearStepOffsets();
+        PositionResetGeneration++;
+        m_LastProcessedX = m_X;
+        m_LastProcessedY = m_Y;
+        m_LastProcessedZ = m_Z;
+        m_HasProcessedPos = true;
+    }
+
+    if (m_Steps.empty())
+    {
+        if (m_StepTimerActive)
+        {
+            // External code (e.g. CWalker::DenyWalk or UpdateMobile reset) cleared m_Steps mid-step.
+            PositionResetGeneration++;
+        }
+        ClearStepOffsets();
+        m_LastProcessedX = m_X;
+        m_LastProcessedY = m_Y;
+        m_LastProcessedZ = m_Z;
+        m_HasProcessedPos = true;
+        return;
+    }
+
+    const double nowMs = HighResNowMs();
+    constexpr int kMaxStepIterations = 8;
+    for (int iter = 0; iter < kMaxStepIterations && !m_Steps.empty(); ++iter)
     {
         CWalkData &wd = m_Steps.front();
 
         dir = wd.Direction;
         int run = 0;
-
         if ((dir & 0x80) != 0)
         {
             dir &= 7;
             run = 1;
         }
 
-        if (canChange)
+        if (AnimationFromServer)
         {
-            if (AnimationFromServer)
+            SetAnimation(AG_INVALID);
+        }
+
+        int maxDelay = g_PathFinder.GetWalkSpeed(run != 0, IsMounted()) - 15;
+        if (maxDelay < 1)
+        {
+            maxDelay = 1;
+        }
+
+        const bool stepChanged =
+            !m_StepTimerActive ||
+            (LastStepTime != m_TrackedLastStepTime) ||
+            (wd.X != m_TrackedStepTargetX) ||
+            (wd.Y != m_TrackedStepTargetY) ||
+            (wd.Z != m_TrackedStepTargetZ);
+
+        if (stepChanged)
+        {
+            const int initialDelayMs = static_cast<int>(g_Ticks) - static_cast<int>(LastStepTime);
+            double clampedInitial = 0.0;
+            if (initialDelayMs > 0)
             {
-                SetAnimation(AG_INVALID);
+                clampedInitial = static_cast<double>(initialDelayMs);
+                if (clampedInitial > static_cast<double>(maxDelay))
+                {
+                    clampedInitial = static_cast<double>(maxDelay);
+                }
+            }
+            m_StepStartTimeMs = nowMs - clampedInitial;
+            m_TrackedLastStepTime = LastStepTime;
+            m_TrackedStepTargetX = wd.X;
+            m_TrackedStepTargetY = wd.Y;
+            m_TrackedStepTargetZ = wd.Z;
+            m_StepTimerActive = true;
+            m_StepValidated = false;
+        }
+
+        double elapsedMs = nowMs - m_StepStartTimeMs;
+        if (elapsedMs < 0.0)
+        {
+            elapsedMs = 0.0;
+        }
+
+        bool removeStep = (elapsedMs >= static_cast<double>(maxDelay));
+        bool directionChange = false;
+        bool badStep = false;
+
+        if (m_X != wd.X || m_Y != wd.Y)
+        {
+            if (!m_StepValidated)
+            {
+                int absX = abs(m_X - wd.X);
+                int absY = abs(m_Y - wd.Y);
+
+                badStep = (absX > 1 || absY > 1 || ((absX + absY) == 0));
+
+                if (!badStep)
+                {
+                    absX = m_X;
+                    absY = m_Y;
+
+                    g_PathFinder.GetNewXY(wd.Direction & 7, absX, absY);
+
+                    badStep = (absX != wd.X || absY != wd.Y);
+                }
+                m_StepValidated = true;
             }
 
-            int maxDelay = g_PathFinder.GetWalkSpeed(run != 0, IsMounted()) - 15;
-
-            int delay = (int)g_Ticks - (int)LastStepTime;
-            bool removeStep = (delay >= maxDelay);
-            bool directionChange = false;
-
-            if (m_X != wd.X || m_Y != wd.Y)
+            if (badStep)
             {
-                bool badStep = false;
+                removeStep = true;
+            }
+            else if (!removeStep)
+            {
+                const SmoothStepMath::StepOffsetResult res =
+                    SmoothStepMath::ComputeSubPixelStepOffsets(
+                        wd.Direction,
+                        static_cast<int>(wd.Z) - static_cast<int>(m_Z),
+                        elapsedMs,
+                        static_cast<double>(maxDelay),
+                        true);
 
-                if ((OffsetX == 0) && (OffsetY == 0))
+                FloatOffsetX = res.floatX;
+                FloatOffsetY = res.floatY;
+                FloatOffsetZ = res.floatZ;
+                OffsetX = res.intX;
+                OffsetY = res.intY;
+                OffsetZ = res.intZ;
+
+                if (m_TextControl != nullptr && m_TextControl->m_Items != nullptr)
                 {
-                    int absX = abs(m_X - wd.X);
-                    int absY = abs(m_Y - wd.Y);
+                    Changed = true;
+                }
+            }
+        }
+        else
+        {
+            directionChange = true;
+            removeStep = true; // direction change in place
+        }
 
-                    badStep = (absX > 1 || absY > 1 || ((absX + absY) == 0));
+        if (!removeStep)
+        {
+            m_LastProcessedX = m_X;
+            m_LastProcessedY = m_Y;
+            m_LastProcessedZ = m_Z;
+            m_HasProcessedPos = true;
+            break;
+        }
 
-                    if (!badStep)
+        if (IsPlayer())
+        {
+            if (m_Z - wd.Z >= 22)
+            {
+                g_Game.CreateTextMessage(TT_OBJECT, g_PlayerSerial, 3, 0, "Ouch!");
+            }
+
+            if (g_Walker.m_Step[g_Walker.CurrentWalkSequence].Accepted)
+            {
+                int sequencePtr = g_Walker.CurrentWalkSequence + 1;
+
+                if (sequencePtr < g_Walker.StepsCount)
+                {
+                    int count = g_Walker.StepsCount - sequencePtr;
+
+                    for (int i = 0; i < count; i++)
                     {
-                        absX = m_X;
-                        absY = m_Y;
-
-                        g_PathFinder.GetNewXY(wd.Direction & 7, absX, absY);
-
-                        badStep = (absX != wd.X || absY != wd.Y);
+                        g_Walker.m_Step[sequencePtr - 1] = g_Walker.m_Step[sequencePtr];
+                        sequencePtr++;
                     }
                 }
 
-                if (badStep)
-                {
-                    removeStep = true;
-                }
-                else
-                {
-                    float steps = maxDelay / g_AnimCharactersDelayValue;
-
-                    float x = delay / g_AnimCharactersDelayValue;
-                    float y = x;
-                    OffsetZ = (char)(((wd.Z - m_Z) * x) * (4.0f / steps));
-
-                    wd.GetOffset(x, y, steps);
-
-                    OffsetX = (char)x;
-                    OffsetY = (char)y;
-                }
+                g_Walker.StepsCount--;
             }
             else
             {
-                directionChange = true;
-
-                removeStep = true; //direction change
-            }
-
-            if (removeStep)
-            {
-                if (IsPlayer())
-                {
-                    if (m_Z - wd.Z >= 22)
-                    {
-                        g_Game.CreateTextMessage(TT_OBJECT, g_PlayerSerial, 3, 0, "Ouch!");
-                        //play sound (5) ?
-                    }
-
-                    if (g_Walker.m_Step[g_Walker.CurrentWalkSequence].Accepted)
-                    {
-                        int sequencePtr = g_Walker.CurrentWalkSequence + 1;
-
-                        if (sequencePtr < g_Walker.StepsCount)
-                        {
-                            int count = g_Walker.StepsCount - sequencePtr;
-
-                            for (int i = 0; i < count; i++)
-                            {
-                                g_Walker.m_Step[sequencePtr - 1] = g_Walker.m_Step[sequencePtr];
-                                sequencePtr++;
-                            }
-                        }
-
-                        g_Walker.StepsCount--;
-                    }
-                    else
-                    {
-                        g_Walker.CurrentWalkSequence++;
-                    }
-                }
-
-                m_X = wd.X;
-                m_Y = wd.Y;
-                m_Z = wd.Z;
-
-                if (IsPlayer())
-                {
-                    g_GumpManager.RemoveRangedGumps();
-                }
-
-                UpdateRealDrawCoordinates();
-
-                Direction = wd.Direction;
-
-                OffsetX = 0;
-                OffsetY = 0;
-                OffsetZ = 0;
-
-                m_Steps.pop_front();
-
-                TimeToRandomFidget = g_Ticks + RANDOM_FIDGET_ANIMATION_DELAY;
-
-                if (directionChange)
-                {
-                    UpdateAnimationInfo_ProcessSteps(dir, canChange);
-                    return;
-                }
-
-                if (!RemovedFromRender())
-                {
-                    g_MapManager.AddRender(this);
-                }
-
-                LastStepTime = g_Ticks;
+                g_Walker.CurrentWalkSequence++;
             }
         }
-    }
-    else
-    {
+
+        m_X = wd.X;
+        m_Y = wd.Y;
+        m_Z = wd.Z;
+
+        if (IsPlayer())
+        {
+            g_GumpManager.RemoveRangedGumps();
+        }
+
+        UpdateRealDrawCoordinates();
+
+        Direction = wd.Direction;
+
         OffsetX = 0;
         OffsetY = 0;
         OffsetZ = 0;
+        FloatOffsetX = 0.0f;
+        FloatOffsetY = 0.0f;
+        FloatOffsetZ = 0.0f;
+
+        m_Steps.pop_front();
+
+        TimeToRandomFidget = g_Ticks + RANDOM_FIDGET_ANIMATION_DELAY;
+        m_LastProcessedX = m_X;
+        m_LastProcessedY = m_Y;
+        m_LastProcessedZ = m_Z;
+        m_HasProcessedPos = true;
+
+        if (directionChange)
+        {
+            m_StepTimerActive = false;
+            m_StepValidated = false;
+            continue;
+        }
+
+        if (!RemovedFromRender())
+        {
+            g_MapManager.AddRender(this);
+        }
+
+        LastStepTime = g_Ticks;
+        m_TrackedLastStepTime = LastStepTime;
+
+        if (badStep)
+        {
+            PositionResetGeneration++;
+            m_StepTimerActive = false;
+            m_StepValidated = false;
+            break;
+        }
+
+        if (!m_Steps.empty())
+        {
+            const CWalkData &nextWd = m_Steps.front();
+            if (nextWd.X != m_X || nextWd.Y != m_Y)
+            {
+                const bool nextRun = (nextWd.Direction & 0x80) != 0;
+                int nextMaxDelay = g_PathFinder.GetWalkSpeed(nextRun, IsMounted()) - 15;
+                if (nextMaxDelay < 1)
+                {
+                    nextMaxDelay = 1;
+                }
+                const double overshootMs = SmoothStepMath::ComputeStepOvershootMs(
+                    elapsedMs, static_cast<double>(maxDelay), static_cast<double>(nextMaxDelay));
+                m_StepStartTimeMs = nowMs - overshootMs;
+                m_TrackedStepTargetX = nextWd.X;
+                m_TrackedStepTargetY = nextWd.Y;
+                m_TrackedStepTargetZ = nextWd.Z;
+                m_StepTimerActive = true;
+                m_StepValidated = false;
+                continue;
+            }
+            m_StepTimerActive = false;
+            m_StepValidated = false;
+            continue;
+        }
+
+        m_StepTimerActive = false;
+        m_StepValidated = false;
+        break;
     }
 }
 

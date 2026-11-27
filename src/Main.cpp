@@ -90,6 +90,9 @@ EM_JS(int, web_import_env, (), {
 #include "Misc.h" // g_MainThread
 #include "CrossUO.h"
 #include "GameWindow.h"
+#if defined(XUO_SDL_GPU)
+#include "Renderer/GPU/RenderGPUDevice.h"
+#endif
 #include "LauncherWindow.h"
 #if defined(XUO_ASSISTANT)
 #include "AssistantWindow.h"
@@ -278,7 +281,15 @@ void gfx_render_list_init()
 #if defined(USE_GL1)
     const bool immediateMode = true;
 #else
-    const bool immediateMode = !g_cli["indirect-rendering"].was_set();
+    bool immediateMode = !g_cli["indirect-rendering"].was_set();
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackendRequested())
+    {
+        // SDL_GPU replays the recorded RenderCmdList through RenderDraw_Execute
+        // so Phase 1 copy passes hoist strictly ahead of Phase 2 render passes.
+        immediateMode = false;
+    }
+#endif
 #endif // #if defined(USE_GL1)
     static RenderCmdList s_renderCmdList(
         s_renderCmdListData, s_renderCmdListSize, Render_DefaultState(), immediateMode);
@@ -650,7 +661,9 @@ bool load_config()
                     char str[32] = {};
                     client_version_string(info.version, str, sizeof(str));
                     Info(Client, "Using client version: %s.", str);
-                    g_Config.ClientVersionString = str;
+                    const bool prevModified = g_Config.ClientVersionModified;
+                    ApplyClientVersionOverride(str, astr_t(), astr_t());
+                    g_Config.ClientVersionModified = prevModified;
                 }
                 else
                 {
@@ -724,60 +737,70 @@ bool load_config()
 }
 
 // Optional frame statistics, enabled with the XUO_FPS_LOG environment variable.
-// Prints aggregated frame timings and renderer counters every 5 seconds to stdout.
-static void FrameStatsTick()
+// Uses high-resolution performance counters and prints aggregated sub-ms wall
+// frame period (frame avg/p95/max), active CPU work excluding sleep/swap wait
+// (cpu avg/p95/max), and renderer counters every 5 seconds to stdout.
+static bool FrameStatsEnabled()
 {
 #if defined(USE_GL3) || defined(USE_GLES)
     static const bool enabled = getenv("XUO_FPS_LOG") != nullptr;
-    if (!enabled)
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static void FrameStatsTick()
+{
+#if defined(USE_GL3) || defined(USE_GLES)
+    if (!FrameStatsEnabled())
     {
         return;
     }
 
-    static uint32_t lastFrameTick = 0;
-    static uint32_t windowTick = 0;
-    static uint32_t frames = 0;
-    static uint32_t minMs = 0xFFFFFFFF;
-    static uint32_t maxMs = 0;
-    static uint64_t sumMs = 0;
+    static const uint64_t perfFreq = SDL_GetPerformanceFrequency();
+    static uint64_t lastFrameCounter = 0;
+    static uint64_t windowCounter = 0;
 
-    const uint32_t now = SDL_GetTicks();
-    if (lastFrameTick != 0)
+    const uint64_t now = SDL_GetPerformanceCounter();
+    if (windowCounter == 0)
     {
-        const uint32_t ms = now - lastFrameTick;
-        frames++;
-        sumMs += ms;
-        if (ms < minMs)
-        {
-            minMs = ms;
-        }
-        if (ms > maxMs)
-        {
-            maxMs = ms;
-        }
-    }
-    lastFrameTick = now;
-
-    if (windowTick == 0)
-    {
-        windowTick = now;
+        // Discard any pre-window startup/splash draws before the first measured window.
+        Render_ResetFrameStats();
+        Render_ResetCpuFrameStats();
+        windowCounter = now;
+        lastFrameCounter = now;
         return;
     }
 
-    if (now - windowTick >= 5000)
+    if (perfFreq == 0)
     {
-        const uint32_t elapsed = now - windowTick;
+        return;
+    }
+
+    const double wallMs = double(now - lastFrameCounter) * 1000.0 / double(perfFreq);
+    Render_RecordWallFrameMs(wallMs);
+    lastFrameCounter = now;
+
+    const double elapsedMs = double(now - windowCounter) * 1000.0 / double(perfFreq);
+    if (elapsedMs >= 5000.0)
+    {
         RenderFrameStats stats;
         Render_GetFrameStats(&stats);
+        Render_PopulateCpuFrameStats(&stats);
         printf(
-            "[fps] %ums: frames=%u fps=%.1f frame avg=%.2fms min=%ums max=%ums | "
+            "[fps] %.1fms: frames=%u fps=%.1f frame avg=%.3fms p95=%.3fms max=%.3fms "
+            "cpu avg=%.3fms p95=%.3fms max=%.3fms | "
             "draws=%llu uploads=%llu bytes=%llukB batches=%llu batchedQuads=%llu\n",
-            elapsed,
-            frames,
-            frames * 1000.0 / elapsed,
-            frames ? double(sumMs) / frames : 0.0,
-            minMs == 0xFFFFFFFF ? 0 : minMs,
-            maxMs,
+            elapsedMs,
+            (unsigned int)stats.frameSamples,
+            elapsedMs > 0.0 ? double(stats.frameSamples) * 1000.0 / elapsedMs : 0.0,
+            stats.frameAvgMs,
+            stats.frameP95Ms,
+            stats.frameMaxMs,
+            stats.cpuFrameAvgMs,
+            stats.cpuFrameP95Ms,
+            stats.cpuFrameMaxMs,
             (unsigned long long)stats.drawCalls,
             (unsigned long long)stats.vertexUploads,
             (unsigned long long)(stats.bytesUploaded / 1024),
@@ -785,12 +808,36 @@ static void FrameStatsTick()
             (unsigned long long)stats.batchedQuads);
         fflush(stdout);
         Render_ResetFrameStats();
-        frames = 0;
-        sumMs = 0;
-        minMs = 0xFFFFFFFF;
-        maxMs = 0;
-        windowTick = now;
+        Render_ResetCpuFrameStats();
+        windowCounter = now;
     }
+#endif
+}
+
+static void FrameStatsEndActiveWork(uint64_t workStartCounter)
+{
+#if defined(USE_GL3) || defined(USE_GLES)
+    if (!FrameStatsEnabled() || workStartCounter == 0)
+    {
+        return;
+    }
+
+    static const uint64_t perfFreq = SDL_GetPerformanceFrequency();
+    if (perfFreq == 0)
+    {
+        return;
+    }
+
+    const uint64_t now = SDL_GetPerformanceCounter();
+    const double swapWaitMs = Render_ConsumeSwapWaitMs();
+    double cpuMs = double(now - workStartCounter) * 1000.0 / double(perfFreq) - swapWaitMs;
+    if (cpuMs < 0.0)
+    {
+        cpuMs = 0.0;
+    }
+    Render_RecordCpuFrameMs(cpuMs);
+#else
+    (void)workStartCounter;
 #endif
 }
 
@@ -1030,6 +1077,7 @@ static bool RunFrame(bool &raised)
     const auto frameStart = s_displaySync ? 0 : SDL_GetTicksNS();
 #endif
     FrameStatsTick();
+    const uint64_t workStartCounter = FrameStatsEnabled() ? SDL_GetPerformanceCounter() : 0;
 
 #if defined(XUO_EMSC)
     // web boot hand-off (see CGame::Install): the install is streamed and
@@ -1091,6 +1139,8 @@ static bool RunFrame(bool &raised)
 #if defined(XUO_LAUNCHER_EMBEDDED)
     LauncherWindow_Render();
 #endif
+
+    FrameStatsEndActiveWork(workStartCounter);
 
     // 3] Calculate proper delay based on settings and frame time.
     // the test harness (XUO_AUTO_LOGIN) runs uncapped: the window is not
@@ -1178,7 +1228,8 @@ static int Run()
 // first boot experience: when no crossuo:// handler is registered yet, offer
 // to register one (user-scope, no elevation) so shard config hotlinks work
 // straight from the browser (`crossuo://host/path/config.cfg`). Skipped on
-// the web build (no OS handler concept), headless runs and when the user
+// the web build (no OS handler concept), headless runs, unattended test/bench
+// runs (XUO_DEBUG_SCREEN / XUO_AUTO_LOGIN / XUO_AUTO_QUIT), and when the user
 // already declined (AskUrlHandler=no, persisted at shutdown; "Not now" only
 // skips this boot - the next one asks again).
 static void MaybePromptUrlSchemeRegistration(bool isHeadless)
@@ -1186,7 +1237,11 @@ static void MaybePromptUrlSchemeRegistration(bool isHeadless)
 #if defined(XUO_EMSC)
     (void)isHeadless;
 #else
-    if (isHeadless || !g_Config.AskUrlHandler || Platform::IsUrlSchemeRegistered())
+    const char *autoQuit = getenv("XUO_AUTO_QUIT");
+    const bool unattended = getenv("XUO_DEBUG_SCREEN") != nullptr ||
+                            getenv("XUO_AUTO_LOGIN") != nullptr ||
+                            (autoQuit != nullptr && autoQuit[0] != '\0');
+    if (isHeadless || unattended || !g_Config.AskUrlHandler || Platform::IsUrlSchemeRegistered())
     {
         return;
     }
@@ -1334,8 +1389,6 @@ int main(int argc, char **argv)
 
     const bool isHeadless = g_cli["headless"].was_set();
 
-    MaybePromptUrlSchemeRegistration(isHeadless);
-
     if (!load_config())
     {
 #if defined(XUO_LAUNCHER_EMBEDDED)
@@ -1361,6 +1414,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
 #endif
     }
+
+    MaybePromptUrlSchemeRegistration(isHeadless);
 
     if (g_cli["dump-uop"].was_set())
     {
@@ -1389,6 +1444,19 @@ int main(int argc, char **argv)
     }
 
 #if defined(__APPLE__)
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        const bool wantVsync = !IsUncappedBenchmark();
+        RenderGPUDevice_ConfigureSwapchain(wantVsync);
+        s_displaySync = RenderGPUDevice_IsVsyncActive();
+        Info(
+            Client,
+            "Frame pacing (SDL_GPU): %s",
+            s_displaySync ? "display sync (VSYNC)" : "uncapped (IMMEDIATE/MAILBOX)");
+    }
+    else
+#endif
     if (!IsUncappedBenchmark())
     {
         s_displaySync = SDL_GL_SetSwapInterval(1);

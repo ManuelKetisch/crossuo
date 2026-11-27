@@ -26,6 +26,7 @@
 #include "../Gumps/GumpAbility.h"
 #include "../Gumps/GumpTargetSystem.h"
 #include "../Gumps/GumpSpellbook.h"
+#include "../Network/ModernProtocol.h"
 #include "../Network/Packets.h"
 #include "../Walker/PathFinder.h"
 #if defined(XUO_ASSISTANT)
@@ -1475,55 +1476,144 @@ MACRO_RETURN_CODE CMacroManager::Process(CMacroObject *macro)
             auto str = mos->m_String;
             if (str.length() != 0u)
             {
-                g_ConfigManager.UpdateRange = str_to_int(str);
-                if (g_ConfigManager.UpdateRange < MIN_VIEW_RANGE)
+                const bool dynamicActive =
+                    ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
+                const int maxRange =
+                    dynamicActive ? g_ConfigManager.MaxNegotiatedVisualViewRange : g_MaxViewRange;
+                int requested = str_to_int(str);
+                if (requested < MIN_VIEW_RANGE)
                 {
-                    g_ConfigManager.UpdateRange = MIN_VIEW_RANGE;
+                    requested = MIN_VIEW_RANGE;
                 }
-                else if (g_ConfigManager.UpdateRange > g_MaxViewRange)
+                else if (requested > maxRange)
                 {
-                    g_ConfigManager.UpdateRange = g_MaxViewRange;
+                    requested = maxRange;
+                }
+
+                if (dynamicActive)
+                {
+                    g_ConfigManager.VisualViewRange = requested;
+                    g_ConfigManager.UpdateRange =
+                        (requested > MAX_VIEW_RANGE_OLD) ? MAX_VIEW_RANGE_OLD : requested;
+                    CPacketClientViewRange(static_cast<uint8_t>(requested)).Send();
+                }
+                else
+                {
+                    g_ConfigManager.UpdateRange = requested;
+                    g_ConfigManager.VisualViewRange = requested;
                 }
             }
             break;
         }
         case MC_INCREASE_UPDATE_RANGE:
         {
-            g_ConfigManager.UpdateRange += 1;
-            if (g_ConfigManager.UpdateRange > g_MaxViewRange)
+            const bool dynamicActive =
+                ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
+            const int maxRange =
+                dynamicActive ? g_ConfigManager.MaxNegotiatedVisualViewRange : g_MaxViewRange;
+            int nextRange =
+                (dynamicActive ? g_ConfigManager.GetEffectiveVisualViewRange()
+                               : g_ConfigManager.UpdateRange) +
+                1;
+            if (nextRange > maxRange)
             {
-                g_ConfigManager.UpdateRange = g_MaxViewRange;
+                nextRange = maxRange;
+            }
+            if (dynamicActive)
+            {
+                g_ConfigManager.VisualViewRange = nextRange;
+                g_ConfigManager.UpdateRange =
+                    (nextRange > MAX_VIEW_RANGE_OLD) ? MAX_VIEW_RANGE_OLD : nextRange;
+                CPacketClientViewRange(static_cast<uint8_t>(nextRange)).Send();
+            }
+            else
+            {
+                g_ConfigManager.UpdateRange = nextRange;
+                g_ConfigManager.VisualViewRange = nextRange;
             }
             break;
         }
         case MC_DECREASE_UPDATE_RANGE:
         {
-            g_ConfigManager.UpdateRange -= 1;
-            if (g_ConfigManager.UpdateRange < MIN_VIEW_RANGE)
+            const bool dynamicActive =
+                ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
+            int nextRange =
+                (dynamicActive ? g_ConfigManager.GetEffectiveVisualViewRange()
+                               : g_ConfigManager.UpdateRange) -
+                1;
+            if (nextRange < MIN_VIEW_RANGE)
             {
-                g_ConfigManager.UpdateRange = MIN_VIEW_RANGE;
+                nextRange = MIN_VIEW_RANGE;
+            }
+            if (dynamicActive)
+            {
+                g_ConfigManager.VisualViewRange = nextRange;
+                g_ConfigManager.UpdateRange =
+                    (nextRange > MAX_VIEW_RANGE_OLD) ? MAX_VIEW_RANGE_OLD : nextRange;
+                CPacketClientViewRange(static_cast<uint8_t>(nextRange)).Send();
+            }
+            else
+            {
+                g_ConfigManager.UpdateRange = nextRange;
+                g_ConfigManager.VisualViewRange = nextRange;
             }
             break;
         }
         case MC_MAX_UPDATE_RANGE:
         {
-            g_ConfigManager.UpdateRange = g_MaxViewRange;
+            const bool dynamicActive =
+                ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
+            if (dynamicActive)
+            {
+                const int maxRange = g_ConfigManager.MaxNegotiatedVisualViewRange;
+                g_ConfigManager.VisualViewRange = maxRange;
+                g_ConfigManager.UpdateRange =
+                    (maxRange > MAX_VIEW_RANGE_OLD) ? MAX_VIEW_RANGE_OLD : maxRange;
+                CPacketClientViewRange(static_cast<uint8_t>(maxRange)).Send();
+            }
+            else
+            {
+                g_ConfigManager.UpdateRange = g_MaxViewRange;
+                g_ConfigManager.VisualViewRange = g_MaxViewRange;
+            }
             break;
         }
         case MC_MIN_UPDATE_RANGE:
         {
+            const bool dynamicActive =
+                ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
             g_ConfigManager.UpdateRange = MIN_VIEW_RANGE;
+            g_ConfigManager.VisualViewRange = MIN_VIEW_RANGE;
+            if (dynamicActive)
+            {
+                CPacketClientViewRange(static_cast<uint8_t>(MIN_VIEW_RANGE)).Send();
+            }
             break;
         }
         case MC_DEFAULT_UPDATE_RANGE:
         {
-            g_ConfigManager.UpdateRange = g_MaxViewRange;
+            const bool dynamicActive =
+                ModernProtocol::HasCap(ModernProtocol::Cap_DynamicViewRange);
+            if (dynamicActive)
+            {
+                g_ConfigManager.ApplyNegotiatedVisualViewRange(
+                    g_ConfigManager.MaxNegotiatedVisualViewRange, g_Config.VisualViewRange);
+                const int activeRange = g_ConfigManager.GetEffectiveVisualViewRange();
+                g_ConfigManager.UpdateRange =
+                    (activeRange > MAX_VIEW_RANGE_OLD) ? MAX_VIEW_RANGE_OLD : activeRange;
+                CPacketClientViewRange(static_cast<uint8_t>(activeRange)).Send();
+            }
+            else
+            {
+                g_ConfigManager.UpdateRange = g_MaxViewRange;
+                g_ConfigManager.VisualViewRange = g_MaxViewRange;
+            }
             break;
         }
         case MC_UPDATE_RANGE_INFO:
         {
             g_Game.CreateTextMessageF(
-                3, 0, "Current update range is %i", g_ConfigManager.UpdateRange);
+                3, 0, "Current update range is %i", g_ConfigManager.GetEffectiveVisualViewRange());
             break;
         }
         case MC_SELECT_NEXT:

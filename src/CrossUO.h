@@ -204,7 +204,7 @@ public:
     void StopViewerMusic(bool owned, int index);
     void PlayMusic(int index, bool warmode = false);
     void PlaySoundEffect(uint16_t id, float volume = -1);
-    void PlaySoundEffectAtPosition(uint16_t id, int x, int y);
+    void PlaySoundEffectAtPosition(uint16_t id, int x, int y, int z = 0);
     void AdjustSoundEffects(int ticks, float volume = -1);
     void PauseSound() const;
     void ResumeSound() const;

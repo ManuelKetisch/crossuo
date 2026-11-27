@@ -19,6 +19,9 @@ public:
     uint32_t WindTimer = 0;
     uint32_t EarthquakeTimer = 0;
     uint32_t LastTick = 0;
+    uint32_t LastAmbientTick = 0;
+    float DustSpawnAccum = 0.0f;
+    float EmberSpawnAccum = 0.0f;
     float SimulationRatio = 37.0f;
 
     CWeather();
@@ -29,6 +32,7 @@ public:
     void Reset();
     void Generate();
     void Draw(int x, int y);
+    void DrawHD2D(int x, int y);
     void Earthquake(int duration, int magnitude);
 };
 

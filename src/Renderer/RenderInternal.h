@@ -79,11 +79,22 @@ bool Render_AppendCmdType(
 
 bool RenderState_SetTexture(
     RenderState *state, TextureType type, texture_handle_t texture, bool forced = false);
+bool RenderState_SetMaterialArrays(
+    RenderState *state,
+    texture_handle_t albedoArray,
+    texture_handle_t normalArray,
+    texture_handle_t emissiveArray,
+    bool forced = false);
+void RenderState_NotifyArrayUnit1Bound(texture_handle_t texture);
+void RenderState_InvalidateArrayUnits();
 bool RenderState_SetFrameBuffer(RenderState *state, frame_buffer_t fb, bool forced = false);
 
 // Persistent vertex buffer initialization and cleanup for optimized rendering
 bool Render_InitVertexBuffers();
 void Render_CleanupVertexBuffers();
+
+// Fixed-capacity CPU frame-time ring buffer (zero heap allocations on hot path)
+static constexpr uint32_t RENDER_CPU_FRAME_RING_CAPACITY = 4096;
 
 // Persistent vertex ring (Phase 1): rolling upload offset within g_drawVBO
 extern size_t g_vboOffset;
@@ -102,6 +113,9 @@ void Render_BindVertexRange(size_t byteOffset);
 
 bool RenderDraw_SetCircleTrans(const SetCircleTransCmd &cmd, RenderState *state);
 bool RenderState_SetupCachedState(RenderState *state, const glm::mat4 &modelMatrix);
+void RenderState_InvalidateCache();
+void RenderState_SetPixelScale(float scale);
+float Render_GetDefaultPixelScale();
 bool RenderState_SetCircleTrans(
     RenderState *state, float x, float y, float radius, bool forced = false);
 bool RenderState_SetViewport(RenderState *state, float x, float y, bool forced = false);
@@ -205,6 +219,8 @@ bool RenderDraw_EnableStencilState(const EnableStencilStateCmd &cmd, RenderState
 bool RenderDraw_DepthState(const DepthStateCmd &cmd, RenderState *state);
 bool RenderDraw_DisableDepthState(const DisableDepthStateCmd &cmd, RenderState *state);
 bool RenderDraw_EnableDepthState(const EnableDepthStateCmd &cmd, RenderState *state);
+bool RenderDraw_DepthMask(const DepthMaskCmd &cmd, RenderState *state);
+bool RenderDraw_CustomPass(const CustomPassCmd &cmd, RenderState *state);
 bool RenderDraw_SetDrawMode(const SetDrawModeCmd &cmd, RenderState *state);
 bool RenderDraw_SetColorMask(const SetColorMaskCmd &cmd, RenderState *state);
 bool RenderDraw_SetColor(const SetColorCmd &cmd, RenderState *state);

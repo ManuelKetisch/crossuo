@@ -816,3 +816,12 @@ public:
     {
     }
 };
+
+class CPacketModernProtocol : public CPacket
+{
+public:
+    CPacketModernProtocol(const uint8_t *data, size_t len);
+};
+
+// Installs the client CPacketModernProtocol send bridge on ModernProtocol::DefaultDispatcher().
+void ModernProtocol_InstallClientSendCallback();

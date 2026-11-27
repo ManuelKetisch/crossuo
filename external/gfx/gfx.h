@@ -24,11 +24,7 @@
     #define SOKOL_DUMMY_BACKEND
     #define GFX_GL_MAJOR 3
     #define GFX_GL_MINOR 2
-    #if defined(__APPLE__)
-        #define GL_SHADER_VERSION "150"
-    #else
-        #define GL_SHADER_VERSION "330"
-    #endif
+    #define GL_SHADER_VERSION "330 core"
     #define GL_SHADER_ATTRIBUTE(x) "layout (location = " #x " ) in "
     #define GL_SHADER_IN "in "
     #define GL_SHADER_OUT "out "
@@ -39,11 +35,7 @@
     #define SOKOL_GLES3
     #define GFX_GL_MAJOR 3
     #define GFX_GL_MINOR 2
-    #if defined(__APPLE__)
-        #define GL_SHADER_VERSION "150"
-    #else // #if defined(__APPLE__)
-        #define GL_SHADER_VERSION "330"
-    #endif // #else // #if defined(__APPLE__)
+    #define GL_SHADER_VERSION "330 core"
     #define GL_SHADER_ATTRIBUTE(x) "layout (location = " #x " ) in "
     #define GL_SHADER_IN "in "
     #define GL_SHADER_OUT "out "
@@ -210,6 +202,40 @@
 #endif // #elif defined(USE_GLES) // #if defined(USE_GL)
 
 #if defined(USE_GL) || defined(USE_GLES)
+
+// Guarded GL 3.3/4.1 & extension constants used by HD-2D FBOs, compressed
+// texture uploads, and optional GPU timer queries (some absent from vendored
+// glcorearb.h or ES2 system headers).
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+    #define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
+#endif
+#ifndef GL_RGBA8
+    #define GL_RGBA8 0x8058
+#endif
+#ifndef GL_RGBA16F
+    #define GL_RGBA16F 0x881A
+#endif
+#ifndef GL_HALF_FLOAT
+    #define GL_HALF_FLOAT 0x140B
+#endif
+#ifndef GL_DEPTH24_STENCIL8
+    #define GL_DEPTH24_STENCIL8 0x88F0
+#endif
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+    #define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+#ifndef GL_RENDERBUFFER
+    #define GL_RENDERBUFFER 0x8D41
+#endif
+#ifndef GL_TIME_ELAPSED
+    #define GL_TIME_ELAPSED 0x88BF
+#endif
+#ifndef GL_QUERY_RESULT
+    #define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+    #define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
 
 // optional hook: the renderer's texture-name tracker defines this to print the
 // full creation/deletion story before a failed GL_CHECK aborts. Declared weak
@@ -465,6 +491,37 @@ extern PFNGLPUSHDEBUGGROUPPROC _xuo_glPushDebugGroup;
 extern PFNGLPOPDEBUGGROUPPROC _xuo_glPopDebugGroup;
 extern PFNGLDEBUGMESSAGECALLBACKPROC _xuo_glDebugMessageCallback;
 extern PFNGLDEBUGMESSAGECONTROLPROC _xuo_glDebugMessageControl;
+// GL 3.3/4.1 core entry points for HDR FBOs, RBOs, instancing, UBOs, MRT, and
+// compressed/sub-image texture uploads (MOD-004).
+extern PFNGLRENDERBUFFERSTORAGEPROC _xuo_glRenderbufferStorage;
+extern PFNGLFRAMEBUFFERRENDERBUFFERPROC _xuo_glFramebufferRenderbuffer;
+extern PFNGLGENRENDERBUFFERSPROC _xuo_glGenRenderbuffers;
+extern PFNGLDELETERENDERBUFFERSPROC _xuo_glDeleteRenderbuffers;
+extern PFNGLBINDRENDERBUFFERPROC _xuo_glBindRenderbuffer;
+extern PFNGLDEPTHMASKPROC _xuo_glDepthMask;
+extern PFNGLUNIFORM4FPROC _xuo_glUniform4f;
+extern PFNGLUNIFORM4FVPROC _xuo_glUniform4fv;
+extern PFNGLTEXSUBIMAGE2DPROC _xuo_glTexSubImage2D;
+extern PFNGLTEXSUBIMAGE3DPROC _xuo_glTexSubImage3D;
+extern PFNGLDRAWARRAYSINSTANCEDPROC _xuo_glDrawArraysInstanced;
+extern PFNGLDRAWELEMENTSINSTANCEDPROC _xuo_glDrawElementsInstanced;
+extern PFNGLVERTEXATTRIBDIVISORPROC _xuo_glVertexAttribDivisor;
+extern PFNGLCOMPRESSEDTEXIMAGE2DPROC _xuo_glCompressedTexImage2D;
+extern PFNGLCOMPRESSEDTEXSUBIMAGE2DPROC _xuo_glCompressedTexSubImage2D;
+extern PFNGLCOMPRESSEDTEXIMAGE3DPROC _xuo_glCompressedTexImage3D;
+extern PFNGLCOMPRESSEDTEXSUBIMAGE3DPROC _xuo_glCompressedTexSubImage3D;
+extern PFNGLBLITFRAMEBUFFERPROC _xuo_glBlitFramebuffer;
+extern PFNGLDRAWBUFFERSPROC _xuo_glDrawBuffers;
+extern PFNGLGETUNIFORMBLOCKINDEXPROC _xuo_glGetUniformBlockIndex;
+extern PFNGLUNIFORMBLOCKBINDINGPROC _xuo_glUniformBlockBinding;
+extern PFNGLBINDBUFFERBASEPROC _xuo_glBindBufferBase;
+// Optional probes (never increment _xuo_missing_count; callers must null-check).
+extern PFNGLTEXSTORAGE3DPROC _xuo_glTexStorage3D;
+extern PFNGLGENQUERIESPROC _xuo_glGenQueries;
+extern PFNGLDELETEQUERIESPROC _xuo_glDeleteQueries;
+extern PFNGLBEGINQUERYPROC _xuo_glBeginQuery;
+extern PFNGLENDQUERYPROC _xuo_glEndQuery;
+extern PFNGLGETQUERYOBJECTUI64VPROC _xuo_glGetQueryObjectui64v;
 
 // Set by the load call so a partial driver can be reported at startup
 // instead of crashing on the first unsupported call.
@@ -578,6 +635,36 @@ static inline void gfx_gl_load_proc_address_into(void)
     _xuo_glPopDebugGroup = (PFNGLPOPDEBUGGROUPPROC)SDL_GL_GetProcAddress("glPopDebugGroup"); if (_xuo_glPopDebugGroup == NULL) { XUO_GL_MISSING(glPopDebugGroup); }
     _xuo_glDebugMessageCallback = (PFNGLDEBUGMESSAGECALLBACKPROC)SDL_GL_GetProcAddress("glDebugMessageCallback"); if (_xuo_glDebugMessageCallback == NULL) { XUO_GL_MISSING(glDebugMessageCallback); }
     _xuo_glDebugMessageControl = (PFNGLDEBUGMESSAGECONTROLPROC)SDL_GL_GetProcAddress("glDebugMessageControl"); if (_xuo_glDebugMessageControl == NULL) { XUO_GL_MISSING(glDebugMessageControl); }
+    // Required GL 3.3/4.1 procs (MOD-004)
+    _xuo_glRenderbufferStorage = (PFNGLRENDERBUFFERSTORAGEPROC)SDL_GL_GetProcAddress("glRenderbufferStorage"); if (_xuo_glRenderbufferStorage == NULL) { XUO_GL_MISSING(glRenderbufferStorage); }
+    _xuo_glFramebufferRenderbuffer = (PFNGLFRAMEBUFFERRENDERBUFFERPROC)SDL_GL_GetProcAddress("glFramebufferRenderbuffer"); if (_xuo_glFramebufferRenderbuffer == NULL) { XUO_GL_MISSING(glFramebufferRenderbuffer); }
+    _xuo_glGenRenderbuffers = (PFNGLGENRENDERBUFFERSPROC)SDL_GL_GetProcAddress("glGenRenderbuffers"); if (_xuo_glGenRenderbuffers == NULL) { XUO_GL_MISSING(glGenRenderbuffers); }
+    _xuo_glDeleteRenderbuffers = (PFNGLDELETERENDERBUFFERSPROC)SDL_GL_GetProcAddress("glDeleteRenderbuffers"); if (_xuo_glDeleteRenderbuffers == NULL) { XUO_GL_MISSING(glDeleteRenderbuffers); }
+    _xuo_glBindRenderbuffer = (PFNGLBINDRENDERBUFFERPROC)SDL_GL_GetProcAddress("glBindRenderbuffer"); if (_xuo_glBindRenderbuffer == NULL) { XUO_GL_MISSING(glBindRenderbuffer); }
+    _xuo_glDepthMask = (PFNGLDEPTHMASKPROC)SDL_GL_GetProcAddress("glDepthMask"); if (_xuo_glDepthMask == NULL) { XUO_GL_MISSING(glDepthMask); }
+    _xuo_glUniform4f = (PFNGLUNIFORM4FPROC)SDL_GL_GetProcAddress("glUniform4f"); if (_xuo_glUniform4f == NULL) { XUO_GL_MISSING(glUniform4f); }
+    _xuo_glUniform4fv = (PFNGLUNIFORM4FVPROC)SDL_GL_GetProcAddress("glUniform4fv"); if (_xuo_glUniform4fv == NULL) { XUO_GL_MISSING(glUniform4fv); }
+    _xuo_glTexSubImage2D = (PFNGLTEXSUBIMAGE2DPROC)SDL_GL_GetProcAddress("glTexSubImage2D"); if (_xuo_glTexSubImage2D == NULL) { XUO_GL_MISSING(glTexSubImage2D); }
+    _xuo_glTexSubImage3D = (PFNGLTEXSUBIMAGE3DPROC)SDL_GL_GetProcAddress("glTexSubImage3D"); if (_xuo_glTexSubImage3D == NULL) { XUO_GL_MISSING(glTexSubImage3D); }
+    _xuo_glDrawArraysInstanced = (PFNGLDRAWARRAYSINSTANCEDPROC)SDL_GL_GetProcAddress("glDrawArraysInstanced"); if (_xuo_glDrawArraysInstanced == NULL) { XUO_GL_MISSING(glDrawArraysInstanced); }
+    _xuo_glDrawElementsInstanced = (PFNGLDRAWELEMENTSINSTANCEDPROC)SDL_GL_GetProcAddress("glDrawElementsInstanced"); if (_xuo_glDrawElementsInstanced == NULL) { XUO_GL_MISSING(glDrawElementsInstanced); }
+    _xuo_glVertexAttribDivisor = (PFNGLVERTEXATTRIBDIVISORPROC)SDL_GL_GetProcAddress("glVertexAttribDivisor"); if (_xuo_glVertexAttribDivisor == NULL) { XUO_GL_MISSING(glVertexAttribDivisor); }
+    _xuo_glCompressedTexImage2D = (PFNGLCOMPRESSEDTEXIMAGE2DPROC)SDL_GL_GetProcAddress("glCompressedTexImage2D"); if (_xuo_glCompressedTexImage2D == NULL) { XUO_GL_MISSING(glCompressedTexImage2D); }
+    _xuo_glCompressedTexSubImage2D = (PFNGLCOMPRESSEDTEXSUBIMAGE2DPROC)SDL_GL_GetProcAddress("glCompressedTexSubImage2D"); if (_xuo_glCompressedTexSubImage2D == NULL) { XUO_GL_MISSING(glCompressedTexSubImage2D); }
+    _xuo_glCompressedTexImage3D = (PFNGLCOMPRESSEDTEXIMAGE3DPROC)SDL_GL_GetProcAddress("glCompressedTexImage3D"); if (_xuo_glCompressedTexImage3D == NULL) { XUO_GL_MISSING(glCompressedTexImage3D); }
+    _xuo_glCompressedTexSubImage3D = (PFNGLCOMPRESSEDTEXSUBIMAGE3DPROC)SDL_GL_GetProcAddress("glCompressedTexSubImage3D"); if (_xuo_glCompressedTexSubImage3D == NULL) { XUO_GL_MISSING(glCompressedTexSubImage3D); }
+    _xuo_glBlitFramebuffer = (PFNGLBLITFRAMEBUFFERPROC)SDL_GL_GetProcAddress("glBlitFramebuffer"); if (_xuo_glBlitFramebuffer == NULL) { XUO_GL_MISSING(glBlitFramebuffer); }
+    _xuo_glDrawBuffers = (PFNGLDRAWBUFFERSPROC)SDL_GL_GetProcAddress("glDrawBuffers"); if (_xuo_glDrawBuffers == NULL) { XUO_GL_MISSING(glDrawBuffers); }
+    _xuo_glGetUniformBlockIndex = (PFNGLGETUNIFORMBLOCKINDEXPROC)SDL_GL_GetProcAddress("glGetUniformBlockIndex"); if (_xuo_glGetUniformBlockIndex == NULL) { XUO_GL_MISSING(glGetUniformBlockIndex); }
+    _xuo_glUniformBlockBinding = (PFNGLUNIFORMBLOCKBINDINGPROC)SDL_GL_GetProcAddress("glUniformBlockBinding"); if (_xuo_glUniformBlockBinding == NULL) { XUO_GL_MISSING(glUniformBlockBinding); }
+    _xuo_glBindBufferBase = (PFNGLBINDBUFFERBASEPROC)SDL_GL_GetProcAddress("glBindBufferBase"); if (_xuo_glBindBufferBase == NULL) { XUO_GL_MISSING(glBindBufferBase); }
+    // Optional probes (never increment _xuo_missing_count)
+    _xuo_glTexStorage3D = (PFNGLTEXSTORAGE3DPROC)SDL_GL_GetProcAddress("glTexStorage3D");
+    _xuo_glGenQueries = (PFNGLGENQUERIESPROC)SDL_GL_GetProcAddress("glGenQueries");
+    _xuo_glDeleteQueries = (PFNGLDELETEQUERIESPROC)SDL_GL_GetProcAddress("glDeleteQueries");
+    _xuo_glBeginQuery = (PFNGLBEGINQUERYPROC)SDL_GL_GetProcAddress("glBeginQuery");
+    _xuo_glEndQuery = (PFNGLENDQUERYPROC)SDL_GL_GetProcAddress("glEndQuery");
+    _xuo_glGetQueryObjectui64v = (PFNGLGETQUERYOBJECTUI64VPROC)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
 }
 
 #ifdef glActiveTexture
@@ -896,6 +983,118 @@ static inline void gfx_gl_load_proc_address_into(void)
 #undef glDebugMessageControl
 #endif
 #define glDebugMessageControl (_xuo_glDebugMessageControl)
+#ifdef glRenderbufferStorage
+#undef glRenderbufferStorage
+#endif
+#define glRenderbufferStorage (_xuo_glRenderbufferStorage)
+#ifdef glFramebufferRenderbuffer
+#undef glFramebufferRenderbuffer
+#endif
+#define glFramebufferRenderbuffer (_xuo_glFramebufferRenderbuffer)
+#ifdef glGenRenderbuffers
+#undef glGenRenderbuffers
+#endif
+#define glGenRenderbuffers (_xuo_glGenRenderbuffers)
+#ifdef glDeleteRenderbuffers
+#undef glDeleteRenderbuffers
+#endif
+#define glDeleteRenderbuffers (_xuo_glDeleteRenderbuffers)
+#ifdef glBindRenderbuffer
+#undef glBindRenderbuffer
+#endif
+#define glBindRenderbuffer (_xuo_glBindRenderbuffer)
+#ifdef glDepthMask
+#undef glDepthMask
+#endif
+#define glDepthMask (_xuo_glDepthMask)
+#ifdef glUniform4f
+#undef glUniform4f
+#endif
+#define glUniform4f (_xuo_glUniform4f)
+#ifdef glUniform4fv
+#undef glUniform4fv
+#endif
+#define glUniform4fv (_xuo_glUniform4fv)
+#ifdef glTexSubImage2D
+#undef glTexSubImage2D
+#endif
+#define glTexSubImage2D (_xuo_glTexSubImage2D)
+#ifdef glTexSubImage3D
+#undef glTexSubImage3D
+#endif
+#define glTexSubImage3D (_xuo_glTexSubImage3D)
+#ifdef glDrawArraysInstanced
+#undef glDrawArraysInstanced
+#endif
+#define glDrawArraysInstanced (_xuo_glDrawArraysInstanced)
+#ifdef glDrawElementsInstanced
+#undef glDrawElementsInstanced
+#endif
+#define glDrawElementsInstanced (_xuo_glDrawElementsInstanced)
+#ifdef glVertexAttribDivisor
+#undef glVertexAttribDivisor
+#endif
+#define glVertexAttribDivisor (_xuo_glVertexAttribDivisor)
+#ifdef glCompressedTexImage2D
+#undef glCompressedTexImage2D
+#endif
+#define glCompressedTexImage2D (_xuo_glCompressedTexImage2D)
+#ifdef glCompressedTexSubImage2D
+#undef glCompressedTexSubImage2D
+#endif
+#define glCompressedTexSubImage2D (_xuo_glCompressedTexSubImage2D)
+#ifdef glCompressedTexImage3D
+#undef glCompressedTexImage3D
+#endif
+#define glCompressedTexImage3D (_xuo_glCompressedTexImage3D)
+#ifdef glCompressedTexSubImage3D
+#undef glCompressedTexSubImage3D
+#endif
+#define glCompressedTexSubImage3D (_xuo_glCompressedTexSubImage3D)
+#ifdef glBlitFramebuffer
+#undef glBlitFramebuffer
+#endif
+#define glBlitFramebuffer (_xuo_glBlitFramebuffer)
+#ifdef glDrawBuffers
+#undef glDrawBuffers
+#endif
+#define glDrawBuffers (_xuo_glDrawBuffers)
+#ifdef glGetUniformBlockIndex
+#undef glGetUniformBlockIndex
+#endif
+#define glGetUniformBlockIndex (_xuo_glGetUniformBlockIndex)
+#ifdef glUniformBlockBinding
+#undef glUniformBlockBinding
+#endif
+#define glUniformBlockBinding (_xuo_glUniformBlockBinding)
+#ifdef glBindBufferBase
+#undef glBindBufferBase
+#endif
+#define glBindBufferBase (_xuo_glBindBufferBase)
+#ifdef glTexStorage3D
+#undef glTexStorage3D
+#endif
+#define glTexStorage3D (_xuo_glTexStorage3D)
+#ifdef glGenQueries
+#undef glGenQueries
+#endif
+#define glGenQueries (_xuo_glGenQueries)
+#ifdef glDeleteQueries
+#undef glDeleteQueries
+#endif
+#define glDeleteQueries (_xuo_glDeleteQueries)
+#ifdef glBeginQuery
+#undef glBeginQuery
+#endif
+#define glBeginQuery (_xuo_glBeginQuery)
+#ifdef glEndQuery
+#undef glEndQuery
+#endif
+#define glEndQuery (_xuo_glEndQuery)
+#ifdef glGetQueryObjectui64v
+#undef glGetQueryObjectui64v
+#endif
+#define glGetQueryObjectui64v (_xuo_glGetQueryObjectui64v)
 
 static inline int gfx_gl_load_proc_address(void)
 {

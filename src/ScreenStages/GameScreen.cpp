@@ -6,7 +6,9 @@
 
 #include "../Misc.h" // RandomInt
 #include <algorithm>
+#include <cmath>
 #include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_timer.h>
 #include <climits> // INT_MAX
 #include <cstdlib> // getenv
 #include <common/str.h>
@@ -23,6 +25,8 @@
 #include "../CrossUO.h"
 #if defined(XUO_ASSISTANT)
 #include "../Assistant/AssistantWindow.h" // AssistantWindow_IsVisible (click gating)
+#include "../Assistant/ModernHudHost.h"   // ModernHud_WantsMouse (opt-in Modern HUD)
+#include "../Assistant/core/modernconfig.h"
 #include <external/gfx/imgui/imgui.h>     // ImGui::GetIO (WantCaptureMouse)
 #endif
 #include "../QuestArrow.h"
@@ -59,9 +63,19 @@
 #include "../Gumps/GumpResourceTracker.h"
 #include "../Network/Packets.h"
 #include "../Walker/PathFinder.h"
+#include "../TextEngine/CombatTextManager.h"
 #include "../TextEngine/GameConsole.h"
 #include "../TextEngine/TextData.h"
 #include "../Renderer/RenderAPI.h"
+#include "../Renderer/HD2DPassHost.h"
+#include "../Renderer/HD2DLighting.h"
+#include "../Renderer/HD2DTelegraphs.h"
+#include "../Renderer/HD2DWater.h"
+#if defined(XUO_SDL_GPU)
+#include "../Renderer/GPU/RenderGPUDevice.h"
+#include "../Renderer/GPU/HD2DGpuPipelines.h"
+#endif
+#include <external/gfx/hd2d_particles.h>
 #include "../Renderer/RenderShader.h" // g_ColorizerShader and friends
 #include "../Renderer/RenderCircleOfTransparency.h" // g_CircleOfTransparency
 #include "../Utility/PerfMarker.h"
@@ -70,6 +84,425 @@
 #endif
 
 extern bool g_var_DisableRenderGame;
+
+namespace {
+
+static inline bool IsSmoothCameraEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.SmoothCamera;
+#else
+    return false;
+#endif
+}
+
+static inline bool IsMicroShakeEnabled()
+{
+#if defined(XUO_ASSISTANT)
+    return xuoassist::g_ModernConfig.MicroShake;
+#else
+    return false;
+#endif
+}
+
+static inline bool ComputeWorldCameraOffset(
+    float smoothFracX,
+    float smoothFracY,
+    float &outOffX,
+    float &outOffY)
+{
+    float shakeDx = 0.0f;
+    float shakeDy = 0.0f;
+    g_CombatTextManager.GetShakeOffset(g_Ticks, IsMicroShakeEnabled(), shakeDx, shakeDy);
+    const bool smoothCam = IsSmoothCameraEnabled();
+    outOffX = (smoothCam ? smoothFracX : 0.0f) + shakeDx;
+    outOffY = (smoothCam ? smoothFracY : 0.0f) + shakeDy;
+    return (outOffX != 0.0f || outOffY != 0.0f);
+}
+
+static inline double HighResNowSec()
+{
+    const uint64_t freq = SDL_GetPerformanceFrequency();
+    if (freq == 0u)
+    {
+        return static_cast<double>(SDL_GetTicks()) * 0.001;
+    }
+    return static_cast<double>(SDL_GetPerformanceCounter()) / static_cast<double>(freq);
+}
+
+static inline void DrawObjectHandleWithSubPixel(CGameObject *obj, bool smoothCam)
+{
+    if (obj == nullptr)
+    {
+        return;
+    }
+    if (smoothCam && obj->NPC)
+    {
+        CGameCharacter *gc = obj->GameCharacterPtr();
+        if (gc != nullptr)
+        {
+            const float subX = gc->FloatOffsetX - static_cast<float>(gc->OffsetX);
+            const float subY =
+                (gc->FloatOffsetY - gc->FloatOffsetZ) - static_cast<float>(gc->OffsetY - gc->OffsetZ);
+            if (subX != 0.0f || subY != 0.0f)
+            {
+                RenderAdd_SetModelViewTranslation(
+                    g_renderCmdList, SetModelViewTranslationCmd{ { subX, subY, 0.0f } });
+                obj->DrawObjectHandlesTexture();
+                RenderAdd_SetModelViewTranslation(
+                    g_renderCmdList, SetModelViewTranslationCmd{ { -subX, -subY, 0.0f } });
+                return;
+            }
+        }
+    }
+    obj->DrawObjectHandlesTexture();
+}
+
+template <typename TargetGumpT>
+static inline void DrawTargetGumpWithSubPixel(const TargetGumpT &targetGump, bool smoothCam)
+{
+    if (smoothCam && targetGump.TargetedCharacter != nullptr)
+    {
+        const CGameCharacter *gc = targetGump.TargetedCharacter;
+        const float subX = gc->FloatOffsetX - static_cast<float>(gc->OffsetX);
+        const float subY =
+            (gc->FloatOffsetY - gc->FloatOffsetZ) - static_cast<float>(gc->OffsetY - gc->OffsetZ);
+        if (subX != 0.0f || subY != 0.0f)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList, SetModelViewTranslationCmd{ { subX, subY, 0.0f } });
+            targetGump.Draw();
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList, SetModelViewTranslationCmd{ { -subX, -subY, 0.0f } });
+            return;
+        }
+    }
+    targetGump.Draw();
+}
+
+struct Pass1bSmoothCamFracArgs
+{
+    float fracX = 0.0f;
+    float fracY = 0.0f;
+};
+
+static Pass1bSmoothCamFracArgs s_pass1bCamFrac = {};
+
+static void ApplyPass1bSmoothProjectionCallback(void *userData)
+{
+    const Pass1bSmoothCamFracArgs *args = static_cast<const Pass1bSmoothCamFracArgs *>(userData);
+    if (args == nullptr || g_renderCmdList == nullptr)
+    {
+        return;
+    }
+    SmoothCameraMath::ApplyOrthoSubPixelTranslation(
+        g_renderCmdList->state.projection, args->fracX, args->fracY);
+}
+
+#if defined(XUO_SDL_GPU)
+static inline void UnpackRadarColor555(uint16_t raw16, float outRgb[3])
+{
+    const uint16_t r = (raw16 >> 10u) & 0x1Fu;
+    const uint16_t g = (raw16 >> 5u) & 0x1Fu;
+    const uint16_t b = raw16 & 0x1Fu;
+    outRgb[0] = float(r) / 31.0f;
+    outRgb[1] = float(g) / 31.0f;
+    outRgb[2] = float(b) / 31.0f;
+}
+
+static bool LookupRadarBaseColor(uint32_t radarIndex, float outRgb[3])
+{
+    if (g_FileManager.m_RadarcolMul.Start == nullptr ||
+        (size_t(radarIndex) + 1u) * sizeof(uint16_t) > g_FileManager.m_RadarcolMul.Size)
+    {
+        return false;
+    }
+    const uint16_t *table = reinterpret_cast<const uint16_t *>(g_FileManager.m_RadarcolMul.Start);
+    const uint16_t val = table[radarIndex];
+    if (val == 0u)
+    {
+        return false;
+    }
+    UnpackRadarColor555(val, outRgb);
+    return true;
+}
+
+static inline uint32_t MixHashU32(uint32_t h, uint32_t v)
+{
+    h ^= v;
+    h *= 16777619u;
+    return h;
+}
+
+static uint32_t ComputeMapBlockSignature(CMapBlock *mb, int patchesCount)
+{
+    uint32_t h = 2166136261u;
+    h = MixHashU32(h, uint32_t(patchesCount));
+    for (int lx = 0; lx < 8; ++lx)
+    {
+        for (int ly = 0; ly < 8; ++ly)
+        {
+            for (CRenderWorldObject *ro = mb->GetRender(lx, ly); ro != nullptr; ro = ro->m_NextXY)
+            {
+                if (ro->IsStaticObject() || ro->IsMultiObject())
+                {
+                    CRenderStaticObject *rso = ro->StaticGroupObjectPtr();
+                    const uint16_t gfx = (rso != nullptr) ? rso->RenderGraphic : ro->Graphic;
+                    h = MixHashU32(
+                        h,
+                        (uint32_t(gfx) << 16u) ^ (uint32_t(uint8_t(ro->GetZ())) << 8u) ^
+                            (ro->IsMultiObject() ? 0x80u : 0x00u));
+                }
+            }
+        }
+    }
+    return h;
+}
+
+static int8_t SampleBlockLandZ(int map, int worldX, int worldY, int8_t fallbackZ)
+{
+    if (worldX < 0 || worldY < 0 || map < 0 || map >= MAX_MAPS_COUNT)
+    {
+        return fallbackZ;
+    }
+    const int bx = worldX / 8;
+    const int by = worldY / 8;
+    if (bx >= g_MapBlockSize[map].Width || by >= g_MapBlockSize[map].Height)
+    {
+        return fallbackZ;
+    }
+    const uint32_t blockIdx = uint32_t(bx * g_MapBlockSize[map].Height + by);
+    if (blockIdx >= g_MapManager.MaxBlockIndex)
+    {
+        return fallbackZ;
+    }
+    CMapBlock *mb = g_MapManager.GetBlock(blockIdx);
+    if (mb != nullptr && mb->Loaded)
+    {
+        CLandObject *land = mb->GetLand(worldX % 8, worldY % 8);
+        if (land != nullptr)
+        {
+            return int8_t(land->GetZ());
+        }
+    }
+    return fallbackZ;
+}
+
+static void QueryLocalTerrainSlopeAndSEWall(
+    int tileX, int tileY, int tileZ, float &outSlopeZ, bool &outAdjacentSEWall)
+{
+    outSlopeZ = 0.0f;
+    outAdjacentSEWall = false;
+
+    const int map = g_MapManager.GetActualMap();
+    if (map < 0 || map >= MAX_MAPS_COUNT || tileX < 0 || tileY < 0)
+    {
+        return;
+    }
+
+    auto fetchBlock = [&](int wx, int wy) -> CMapBlock * {
+        if (wx < 0 || wy < 0)
+        {
+            return nullptr;
+        }
+        const int bx = wx / 8;
+        const int by = wy / 8;
+        if (bx >= g_MapBlockSize[map].Width || by >= g_MapBlockSize[map].Height)
+        {
+            return nullptr;
+        }
+        const uint32_t idx = uint32_t(bx * g_MapBlockSize[map].Height + by);
+        if (idx >= g_MapManager.MaxBlockIndex)
+        {
+            return nullptr;
+        }
+        CMapBlock *mb = g_MapManager.GetBlock(idx);
+        return (mb != nullptr && mb->Loaded) ? mb : nullptr;
+    };
+
+    if (CMapBlock *mb = fetchBlock(tileX, tileY))
+    {
+        CLandObject *land = mb->GetLand(tileX % 8, tileY % 8);
+        if (land != nullptr && land->IsStretched)
+        {
+            const int zN = int(land->GetZ());
+            const int zE = int(DioramaWorldMesh_DecodeStretchedEastZ(land->m_Rect.h));
+            const int zW = int(land->m_Rect.y / 4);
+            const int zS = int(land->m_Rect.w / 4);
+            const int minC = std::min(std::min(zN, zE), std::min(zW, zS));
+            const int maxC = std::max(std::max(zN, zE), std::max(zW, zS));
+            outSlopeZ = float(maxC - minC);
+        }
+    }
+
+    const int offsets[2][2] = { { 1, 0 }, { 0, 1 } };
+    for (int k = 0; k < 2 && !outAdjacentSEWall; ++k)
+    {
+        const int wx = tileX + offsets[k][0];
+        const int wy = tileY + offsets[k][1];
+        if (CMapBlock *nmb = fetchBlock(wx, wy))
+        {
+            for (CRenderWorldObject *ro = nmb->GetRender(wx % 8, wy % 8); ro != nullptr;
+                 ro = ro->m_NextXY)
+            {
+                if (ro->NoDrawTile || ro->IsGameObject())
+                {
+                    continue;
+                }
+                CRenderStaticObject *rso = ro->StaticGroupObjectPtr();
+                if (rso == nullptr || rso->GetStaticData() == nullptr || !rso->IsWall() ||
+                    rso->IsDoor())
+                {
+                    continue;
+                }
+                const float wallBaseZ = float(ro->GetZ());
+                const float wallTopZ = wallBaseZ + float(std::max<int>(rso->GetStaticHeight(), 16));
+                if (DioramaWorldMesh_ShouldClipAgainstDioramaWall(
+                        tileX, tileY, float(tileZ), wx, wy, wallBaseZ, wallTopZ, false))
+                {
+                    outAdjacentSEWall = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void SyncDioramaWorldChunks(
+    int maxDrawZ, float camFracX, float camFracY, float worldDepthRef)
+{
+    if (!HD2DGpuPipelines_ShouldCollectDioramaChunks())
+    {
+        return;
+    }
+
+    const int actualMap = g_MapManager.GetActualMap();
+    if (actualMap < 0 || actualMap >= MAX_MAPS_COUNT)
+    {
+        return;
+    }
+
+    const uint32_t teleportGen =
+        (g_Player != nullptr) ? g_Player->PositionResetGeneration : 0u;
+    HD2DGpuPipelines_SetDioramaCameraCutaway(
+        int32_t(maxDrawZ), g_NoDrawRoof, teleportGen, camFracX, camFracY, worldDepthRef);
+
+    HD2DGpuPipelines_BeginDioramaVisibleChunks(
+        static_cast<uint8_t>(actualMap), int32_t(maxDrawZ), g_NoDrawRoof);
+
+    const int mapBlockHeight = g_MapBlockSize[actualMap].Height;
+    const uint32_t maxBlockIndex = g_MapManager.MaxBlockIndex;
+
+    for (int bx = g_RenderBounds.MinBlockX; bx <= g_RenderBounds.MaxBlockX; ++bx)
+    {
+        for (int by = g_RenderBounds.MinBlockY; by <= g_RenderBounds.MaxBlockY; ++by)
+        {
+            const uint32_t blockIndex = uint32_t(bx * mapBlockHeight + by);
+            if (blockIndex >= maxBlockIndex)
+            {
+                continue;
+            }
+            CMapBlock *mb = g_MapManager.GetBlock(blockIndex);
+            if (mb == nullptr || !mb->Loaded)
+            {
+                continue;
+            }
+
+            const DioramaChunkKey key = { static_cast<uint8_t>(actualMap), int32_t(bx),
+                                          int32_t(by) };
+            const uint32_t sig = ComputeMapBlockSignature(mb, g_MapManager.PatchesCount);
+            if (!HD2DGpuPipelines_NeedsDioramaChunkBuild(key, sig))
+            {
+                continue;
+            }
+
+            DioramaChunkInput input;
+            input.key = key;
+            input.maxDrawZ = int32_t(maxDrawZ);
+            input.noDrawRoof = g_NoDrawRoof;
+            input.contentSignature = sig;
+
+            for (int lx = 0; lx < kDioramaChunkTiles; ++lx)
+            {
+                for (int ly = 0; ly < kDioramaChunkTiles; ++ly)
+                {
+                    DioramaLandCell &cell = input.land[lx][ly];
+                    CLandObject *land = mb->GetLand(lx, ly);
+                    if (land == nullptr || land->NoDrawTile || land->Ignored())
+                    {
+                        cell.ignored = true;
+                        continue;
+                    }
+
+                    const int worldX = bx * 8 + lx;
+                    const int worldY = by * 8 + ly;
+                    const int8_t z0 = int8_t(land->GetZ());
+                    cell.tileId = land->OriginalGraphic;
+                    cell.z = z0;
+                    if (land->IsStretched)
+                    {
+                        cell.zX1 = DioramaWorldMesh_DecodeStretchedEastZ(land->m_Rect.h);
+                        cell.zY1 = int8_t(land->m_Rect.y / 4);
+                        cell.zX1Y1 = int8_t(land->m_Rect.w / 4);
+                    }
+                    else
+                    {
+                        cell.zX1 = SampleBlockLandZ(actualMap, worldX + 1, worldY, z0);
+                        cell.zY1 = SampleBlockLandZ(actualMap, worldX, worldY + 1, z0);
+                        cell.zX1Y1 = SampleBlockLandZ(actualMap, worldX + 1, worldY + 1, z0);
+                    }
+
+                    if (cell.tileId < g_Data.m_Land.size())
+                    {
+                        const MulLandTile2 &td = g_Data.m_Land[cell.tileId];
+                        cell.tileFlags = td.Flags;
+                        std::strncpy(cell.nameHint, td.Name, sizeof(cell.nameHint) - 1u);
+                        cell.nameHint[sizeof(cell.nameHint) - 1u] = '\0';
+                    }
+                    cell.hasBaseColor = LookupRadarBaseColor(uint32_t(cell.tileId), cell.baseColorRgb);
+
+                    for (CRenderWorldObject *ro = mb->GetRender(lx, ly); ro != nullptr;
+                         ro = ro->m_NextXY)
+                    {
+                        if (ro->NoDrawTile || (!ro->IsStaticObject() && !ro->IsMultiObject()))
+                        {
+                            continue;
+                        }
+                        CRenderStaticObject *rso = ro->StaticGroupObjectPtr();
+                        if (rso == nullptr || rso->GetStaticData() == nullptr)
+                        {
+                            continue;
+                        }
+                        DioramaStaticInstance inst;
+                        inst.localX = uint8_t(lx);
+                        inst.localY = uint8_t(ly);
+                        inst.z = int8_t(ro->GetZ());
+                        inst.graphic = rso->RenderGraphic;
+                        inst.tileFlags = rso->GetStaticData()->Flags;
+                        inst.height = rso->GetStaticHeight();
+                        inst.hue = rso->RenderColor;
+                        inst.isMulti = ro->IsMultiObject();
+                        std::strncpy(
+                            inst.nameHint,
+                            rso->GetStaticData()->Name,
+                            sizeof(inst.nameHint) - 1u);
+                        inst.nameHint[sizeof(inst.nameHint) - 1u] = '\0';
+                        inst.hasBaseColor = LookupRadarBaseColor(
+                            0x4000u + uint32_t(inst.graphic), inst.baseColorRgb);
+                        input.statics.push_back(inst);
+                    }
+                }
+            }
+
+            HD2DGpuPipelines_SubmitDioramaChunk(input);
+        }
+    }
+
+    HD2DGpuPipelines_EndDioramaVisibleChunks();
+}
+#endif
+
+} // namespace
 
 // PR #218 follow-up: big assets whose sprite reaches into the game view must
 // keep rendering even when their anchor tile sits outside the window. The
@@ -95,14 +528,24 @@ CGameScreen::CGameScreen()
 
     memset(&m_ObjectHandlesList[0], 0, sizeof(m_ObjectHandlesList));
     memset(&m_Light[0], 0, sizeof(m_Light));
+    HD2DWater_Init();
+    HD2DLighting_Init();
+    HD2DTelegraphs_RegisterProtocol();
 }
 
 CGameScreen::~CGameScreen()
-= default;
+{
+    HD2DLighting_Shutdown();
+    HD2DTelegraphs_Shutdown();
+    HD2DWater_Shutdown();
+    HD2DPassHost_Shutdown();
+}
 
 void CGameScreen::Init()
 {
     CBaseScreen::Init();
+    HD2DTelegraphs_ClearZones();
+    HD2DTelegraphs_Init();
 
     g_GameWindow.SetWindowResizable(true);
     if (m_Maximized)
@@ -112,6 +555,22 @@ void CGameScreen::Init()
 
     g_ScreenEffectManager.UseSunrise();
     SmoothScreenAction = 0;
+
+    m_SmoothLastTickSec = 0.0;
+    m_SmoothCameraInitialized = false;
+    m_SmoothCamWorldX = 0.0f;
+    m_SmoothCamWorldY = 0.0f;
+    m_SmoothCamFracX = 0.0f;
+    m_SmoothCamFracY = 0.0f;
+    m_SmoothCamLastMap = -1;
+    m_SmoothCamLastPlayerSerial = 0;
+    m_SmoothCamLastResetGen = 0;
+    m_SmoothCamLastTileX = 0;
+    m_SmoothCamLastTileY = 0;
+    m_SmoothCamLastTileZ = 0;
+    m_TargetGlobalScale = SmoothCameraMath::ClampZoomScale(g_GlobalScale);
+    m_LastAppliedGlobalScale = g_GlobalScale;
+    m_TargetZoomInitialized = false;
     //g_GumpManager.Add(new CGumpToolbar(300, 600)); // FIXME: this is not the place
 }
 
@@ -656,7 +1115,8 @@ void CGameScreen::AddTileToRenderList(
 
     if (g_ConfigManager.GrayOutOfRangeObjects)
     {
-        if (GetDistance(g_Player, CPoint2Di(worldX, worldY)) > g_ConfigManager.UpdateRange)
+        if (GetDistance(g_Player, CPoint2Di(worldX, worldY)) >
+            g_ConfigManager.GetEffectiveVisualViewRange())
         {
             grayColor = 0x038E;
         }
@@ -784,12 +1244,18 @@ void CGameScreen::AddTileToRenderList(
                 continue; // nodraw tile
             }
             const CIndexObject &io = g_Index.m_Static[frameId];
-            // the frame is drawn as a quad at (x - io.Width, y - io.Height)
-            // sized spr->Width x spr->Height (see CGame::DrawStaticArt)
+            // ADR-003 §3.3: cull strictly in logical 1x UO pixel space
+            // (frame draws at (x - io.Width, y - io.Height) sized spr->Width x spr->Height).
+            const int logicalW = int(spr->Width);
+            const int logicalH = int(spr->Height);
+            if (logicalW <= 0 || logicalH <= 0)
+            {
+                continue;
+            }
             const int left = drawX - io.Width;
             const int top = drawY - io.Height;
-            if (left + spr->Width < g_RenderBounds.MinPixelsX || left > g_RenderBounds.MaxPixelsX ||
-                top + spr->Height < g_RenderBounds.MinPixelsY || top > g_RenderBounds.MaxPixelsY)
+            if (left + logicalW < g_RenderBounds.MinPixelsX || left > g_RenderBounds.MaxPixelsX ||
+                top + logicalH < g_RenderBounds.MinPixelsY || top > g_RenderBounds.MaxPixelsY)
             {
                 continue;
             }
@@ -1161,6 +1627,8 @@ void CGameScreen::CalculateGameWindowBounds()
     g_RenderBounds.PlayerZ = g_Player->GetZ();
 
     int oldDrawOffsetX = g_RenderBounds.WindowDrawOffsetX;
+    int oldDrawOffsetY = g_RenderBounds.WindowDrawOffsetY;
+    const float oldGlobalScale = g_GlobalScale;
 
     g_RenderBounds.GameWindowPosX = g_ConfigManager.GameWindowX;
     g_RenderBounds.GameWindowPosY = g_ConfigManager.GameWindowY;
@@ -1170,30 +1638,114 @@ void CGameScreen::CalculateGameWindowBounds()
 
     m_GameScreenGump.UpdateContent();
 
-    //int playerZOffset = (g_Player->GetZ() * 4) - g_Player->OffsetZ;
+    const double nowSec = HighResNowSec();
+    const float dtSec = (m_SmoothLastTickSec > 0.0)
+                            ? SmoothCameraMath::ClampDeltaSec(nowSec - m_SmoothLastTickSec)
+                            : 0.0f;
+    m_SmoothLastTickSec = nowSec;
 
-    g_RenderBounds.GameWindowCenterX =
-        g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2);
-    g_RenderBounds.GameWindowCenterY =
-        (g_RenderBounds.GameWindowPosY + g_RenderBounds.GameWindowHeight / 2) +
-        (g_Player->GetZ() * 4);
+    const bool smoothCam = IsSmoothCameraEnabled();
 
+    int eqX = 0;
+    int eqY = 0;
     if (g_Ticks < g_Weather.EarthquakeTimer)
     {
-        g_RenderBounds.GameWindowCenterX += RandomInt(EarthquakeMagnitude * 3);
-        g_RenderBounds.GameWindowCenterY += RandomInt(EarthquakeMagnitude * 3);
+        eqX = RandomInt(EarthquakeMagnitude * 3);
+        eqY = RandomInt(EarthquakeMagnitude * 3);
     }
 
-    g_RenderBounds.GameWindowCenterX -= g_Player->OffsetX;
-    g_RenderBounds.GameWindowCenterY -= (g_Player->OffsetY - g_Player->OffsetZ);
+    if (smoothCam)
+    {
+        const int vpCenterX = g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2);
+        const int vpCenterY = g_RenderBounds.GameWindowPosY + (g_RenderBounds.GameWindowHeight / 2);
 
-    g_RenderBounds.WindowDrawOffsetX =
-        ((g_Player->GetX() - g_Player->GetY()) * 22) - g_RenderBounds.GameWindowCenterX;
-    g_RenderBounds.WindowDrawOffsetY =
-        ((g_Player->GetX() + g_Player->GetY()) * 22) - g_RenderBounds.GameWindowCenterY;
+        const float targetCamWorldX =
+            static_cast<float>((g_Player->GetX() - g_Player->GetY()) * 22) + g_Player->FloatOffsetX;
+        const float targetCamWorldY =
+            static_cast<float>((g_Player->GetX() + g_Player->GetY()) * 22 - (g_Player->GetZ() * 4)) +
+            g_Player->FloatOffsetY - g_Player->FloatOffsetZ;
+
+        const bool mapOrPlayerChanged =
+            (m_SmoothCamLastMap != g_CurrentMap) ||
+            (m_SmoothCamLastPlayerSerial != g_Player->Serial);
+        const bool externalReset =
+            (m_SmoothCamLastResetGen != g_Player->PositionResetGeneration);
+
+        const bool snapNow = SmoothCameraMath::ShouldSnapCamera(
+            m_SmoothCameraInitialized,
+            true,
+            mapOrPlayerChanged,
+            externalReset,
+            m_SmoothCamLastTileX,
+            m_SmoothCamLastTileY,
+            m_SmoothCamLastTileZ,
+            g_Player->GetX(),
+            g_Player->GetY(),
+            g_Player->GetZ(),
+            m_SmoothCamWorldX,
+            m_SmoothCamWorldY,
+            targetCamWorldX,
+            targetCamWorldY);
+
+        SmoothCameraMath::StepDampedCamera(
+            m_SmoothCamWorldX, m_SmoothCamWorldY, targetCamWorldX, targetCamWorldY, dtSec, snapNow);
+
+        m_SmoothCameraInitialized = true;
+        m_SmoothCamLastMap = g_CurrentMap;
+        m_SmoothCamLastPlayerSerial = g_Player->Serial;
+        m_SmoothCamLastResetGen = g_Player->PositionResetGeneration;
+        m_SmoothCamLastTileX = g_Player->GetX();
+        m_SmoothCamLastTileY = g_Player->GetY();
+        m_SmoothCamLastTileZ = g_Player->GetZ();
+
+        const float desiredOffsetX = m_SmoothCamWorldX - static_cast<float>(vpCenterX + eqX);
+        const float desiredOffsetY = m_SmoothCamWorldY - static_cast<float>(vpCenterY + eqY);
+        const SmoothCameraMath::CameraOffsetSplit split =
+            SmoothCameraMath::SplitCameraOffset(desiredOffsetX, desiredOffsetY);
+
+        g_RenderBounds.WindowDrawOffsetX = split.intOffsetX;
+        g_RenderBounds.WindowDrawOffsetY = split.intOffsetY;
+        g_RenderBounds.GameWindowCenterX =
+            ((g_Player->GetX() - g_Player->GetY()) * 22) - split.intOffsetX;
+        g_RenderBounds.GameWindowCenterY =
+            ((g_Player->GetX() + g_Player->GetY()) * 22) - split.intOffsetY;
+        m_SmoothCamFracX = split.fracX;
+        m_SmoothCamFracY = split.fracY;
+    }
+    else
+    {
+        m_SmoothCameraInitialized = false;
+        m_SmoothCamFracX = 0.0f;
+        m_SmoothCamFracY = 0.0f;
+
+        g_RenderBounds.GameWindowCenterX =
+            g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2) + eqX;
+        g_RenderBounds.GameWindowCenterY =
+            (g_RenderBounds.GameWindowPosY + g_RenderBounds.GameWindowHeight / 2) +
+            (g_Player->GetZ() * 4) + eqY;
+
+        g_RenderBounds.GameWindowCenterX -= g_Player->OffsetX;
+        g_RenderBounds.GameWindowCenterY -= (g_Player->OffsetY - g_Player->OffsetZ);
+
+        g_RenderBounds.WindowDrawOffsetX =
+            ((g_Player->GetX() - g_Player->GetY()) * 22) - g_RenderBounds.GameWindowCenterX;
+        g_RenderBounds.WindowDrawOffsetY =
+            ((g_Player->GetX() + g_Player->GetY()) * 22) - g_RenderBounds.GameWindowCenterY;
+    }
 
     if (g_ConfigManager.GetUseScaling())
     {
+        if (!m_TargetZoomInitialized ||
+            std::fabs(g_GlobalScale - m_LastAppliedGlobalScale) > 1e-5f)
+        {
+            m_TargetGlobalScale = SmoothCameraMath::ClampZoomScale(g_GlobalScale);
+            m_TargetZoomInitialized = true;
+        }
+
+        g_GlobalScale = SmoothCameraMath::StepEasedZoom(
+            g_GlobalScale, m_TargetGlobalScale, dtSec, smoothCam);
+        m_LastAppliedGlobalScale = g_GlobalScale;
+
         const auto left = (float)g_RenderBounds.GameWindowPosX;
         const auto right = (float)(g_RenderBounds.GameWindowWidth + left);
         const auto top = (float)g_RenderBounds.GameWindowPosY;
@@ -1213,7 +1765,10 @@ void CGameScreen::CalculateGameWindowBounds()
     }
     else
     {
-        g_GlobalScale = 1.0;
+        g_GlobalScale = 1.0f;
+        m_TargetGlobalScale = 1.0f;
+        m_LastAppliedGlobalScale = 1.0f;
+        m_TargetZoomInitialized = true;
 
         g_RenderBounds.GameWindowScaledOffsetX = 0;
         g_RenderBounds.GameWindowScaledOffsetY = 0;
@@ -1307,7 +1862,8 @@ void CGameScreen::CalculateGameWindowBounds()
     g_RenderBounds.MaxPixelsY = (int)newMaxY; // + playerZOffset;
 
     if (UpdateDrawPos || oldDrawOffsetX != g_RenderBounds.WindowDrawOffsetX ||
-        oldDrawOffsetX != g_RenderBounds.WindowDrawOffsetY)
+        oldDrawOffsetY != g_RenderBounds.WindowDrawOffsetY ||
+        std::fabs(oldGlobalScale - g_GlobalScale) > 1e-6f)
     {
         UpdateDrawPos = true;
         RenderListInitalized = false;
@@ -1315,9 +1871,11 @@ void CGameScreen::CalculateGameWindowBounds()
 
     UpdateMaxDrawZ();
 
-    UseLight = (g_PersonalLightLevel < g_LightLevel);
+    const bool classicUseLight = (g_PersonalLightLevel < g_LightLevel);
+    const bool hd2dActive = HD2DPassHost_IsActive();
+    UseLight = classicUseLight || hd2dActive;
 
-    if (UseLight)
+    if (classicUseLight && !hd2dActive)
     {
         int testWidth = g_RenderBounds.GameWindowWidth;
         int testHeight = g_RenderBounds.GameWindowHeight;
@@ -1337,6 +1895,11 @@ void CGameScreen::CalculateGameWindowBounds()
 
 void CGameScreen::AddLight(CRenderWorldObject *rwo, CRenderWorldObject *lightObject, int x, int y)
 {
+    if (m_LightPrePassDone)
+    {
+        return;
+    }
+
     if (m_LightCount < MAX_LIGHT_SOURCES)
     {
         bool canBeAdded = true;
@@ -1411,9 +1974,884 @@ void CGameScreen::AddLight(CRenderWorldObject *rwo, CRenderWorldObject *lightObj
 
             light.DrawX = x;
             light.DrawY = y;
+            light.WorldX = int16_t(rwo->GetX());
+            light.WorldY = int16_t(rwo->GetY());
+            light.WorldZ = int8_t(rwo->GetZ());
+            light.Graphic = graphic;
+            light.Serial = lightObject->Serial;
+            light.Kind = HD2DLightKind_World;
+
+            if (HD2DPassHost_IsActive())
+            {
+                const uint16_t effectiveHue =
+                    (light.Color != 0u) ? light.Color : uint16_t(lightObject->Color & 0x3FFFu);
+                const HD2DLightClassification cls =
+                    HD2DLighting_ClassifyWorldLight(light.ID, graphic, effectiveHue);
+                const float flickerPhase = HD2DLighting_ComputeFlickerPhase(
+                    light.WorldX, light.WorldY, light.Serial, graphic);
+
+                light.Radius = cls.radius;
+                light.R = cls.r;
+                light.G = cls.g;
+                light.B = cls.b;
+                light.Intensity = cls.intensity;
+                light.FlickerPhase = flickerPhase;
+                light.FlickerAmp = cls.flickerAmp;
+
+                HD2DPointLight pt;
+                float ptX = float(x);
+                float ptY = float(y);
+                if (IsSmoothCameraEnabled())
+                {
+                    ptX += m_SmoothCamFracX;
+                    ptY += m_SmoothCamFracY;
+                    if (rwo != nullptr && rwo->IsGameObject() && ((CGameObject *)rwo)->NPC)
+                    {
+                        CGameCharacter *gcLight = rwo->GameCharacterPtr();
+                        if (gcLight != nullptr)
+                        {
+                            ptX += gcLight->FloatOffsetX - static_cast<float>(gcLight->OffsetX);
+                            ptY += (gcLight->FloatOffsetY - gcLight->FloatOffsetZ) -
+                                   static_cast<float>(gcLight->OffsetY - gcLight->OffsetZ);
+                        }
+                    }
+                }
+                pt.screenX = ptX;
+                pt.screenY = ptY;
+                pt.worldX = light.WorldX;
+                pt.worldY = light.WorldY;
+                pt.worldZ = light.WorldZ;
+                pt.lightId = light.ID;
+                pt.graphic = graphic;
+                pt.color = effectiveHue;
+                pt.serial = light.Serial;
+                pt.radius = cls.radius;
+                pt.aspectY = cls.aspectY;
+                pt.r = cls.r;
+                pt.g = cls.g;
+                pt.b = cls.b;
+                pt.intensity = cls.intensity;
+                pt.falloffPower = cls.falloffPower;
+                pt.flickerPhase = flickerPhase;
+                pt.flickerAmp = cls.flickerAmp;
+                pt.flickerSpeed = cls.flickerSpeed;
+                pt.kind = HD2DLightKind_World;
+                HD2DLighting_AddPointLight(pt);
+            }
+            else
+            {
+                light.Radius = 0.0f;
+                light.R = 1.0f;
+                light.G = 1.0f;
+                light.B = 1.0f;
+                light.Intensity = 1.0f;
+                light.FlickerPhase = 0.0f;
+                light.FlickerAmp = 0.0f;
+            }
 
             m_LightCount++;
         }
+    }
+}
+
+void CGameScreen::AddEffectLight(CGameEffect *effect, int x, int y)
+{
+    if (!HD2DPassHost_IsActive() || effect == nullptr)
+    {
+        return;
+    }
+
+    const uint16_t gfx = effect->GetCurrentGraphic();
+    const HD2DLightClassification cls =
+        HD2DLighting_ClassifySpellEffect(gfx, effect->Color, uint8_t(effect->EffectType));
+    if (!cls.isEmissive)
+    {
+        return;
+    }
+
+    const int16_t wx = int16_t(effect->GetX());
+    const int16_t wy = int16_t(effect->GetY());
+    const int8_t wz = int8_t(effect->GetZ());
+    const float flickerPhase =
+        HD2DLighting_ComputeFlickerPhase(wx, wy, effect->Serial, gfx);
+    const uint8_t kind =
+        (effect->EffectType == EF_MOVING) ? HD2DLightKind_MovingSpell : HD2DLightKind_Spell;
+
+    HD2DPointLight pt;
+    pt.screenX = float(x) + (IsSmoothCameraEnabled() ? m_SmoothCamFracX : 0.0f);
+    pt.screenY = float(y) + (IsSmoothCameraEnabled() ? m_SmoothCamFracY : 0.0f);
+    pt.worldX = wx;
+    pt.worldY = wy;
+    pt.worldZ = wz;
+    pt.lightId = 2u;
+    pt.graphic = gfx;
+    pt.color = uint16_t(effect->Color & 0x3FFFu);
+    pt.serial = effect->Serial;
+    pt.radius = cls.radius;
+    pt.aspectY = cls.aspectY;
+    pt.r = cls.r;
+    pt.g = cls.g;
+    pt.b = cls.b;
+    pt.intensity = cls.intensity;
+    pt.falloffPower = cls.falloffPower;
+    pt.flickerPhase = flickerPhase;
+    pt.flickerAmp = cls.flickerAmp;
+    pt.flickerSpeed = cls.flickerSpeed;
+    pt.kind = kind;
+
+    if (!HD2DLighting_AddPointLight(pt))
+    {
+        return;
+    }
+
+    if (m_LightCount < MAX_LIGHT_SOURCES)
+    {
+        LIGHT_DATA &light = m_Light[m_LightCount];
+        light.ID = pt.lightId;
+        light.Color = pt.color;
+        light.DrawX = x;
+        light.DrawY = y;
+        light.WorldX = wx;
+        light.WorldY = wy;
+        light.WorldZ = wz;
+        light.Graphic = gfx;
+        light.Serial = effect->Serial;
+        light.Radius = cls.radius;
+        light.R = cls.r;
+        light.G = cls.g;
+        light.B = cls.b;
+        light.Intensity = cls.intensity;
+        light.FlickerPhase = flickerPhase;
+        light.FlickerAmp = cls.flickerAmp;
+        light.Kind = kind;
+        m_LightCount++;
+    }
+}
+
+namespace {
+
+static bool IsPass1aFlatStaticObject(CRenderWorldObject *obj)
+{
+    if (obj == nullptr || obj->LandObjectPtr() != nullptr)
+    {
+        return false;
+    }
+    if (obj->RenderType == ROT_EFFECT)
+    {
+        return false;
+    }
+    if (obj->IsGameObject())
+    {
+        const CGameObject *go = (const CGameObject *)obj;
+        if (go->NPC || go->IsCorpse())
+        {
+            return false;
+        }
+    }
+    CRenderStaticObject *rso = obj->StaticGroupObjectPtr();
+    if (rso == nullptr || rso->GetStaticData() == nullptr)
+    {
+        return false;
+    }
+    return (rso->IsSurface() || rso->IsBackground() || rso->IsWet()) &&
+           rso->GetStaticHeight() == 0 &&
+           !rso->IsRoof() &&
+           !rso->IsBridge() &&
+           !rso->IsFoliage() &&
+           !rso->IsWall();
+}
+
+static float ComputeWorldObjectDepthKey(
+    CRenderWorldObject *obj, float worldDepthRef, float *outPriorityZ)
+{
+    int dx = obj->GetX();
+    int dy = obj->GetY();
+    float priorityZ = float(obj->PriorityZ);
+
+    // moving objects count towards their destination diagonal so
+    // the tiles stepped into do not cover the feet mid-step
+    if (obj->IsGameObject() && ((CGameObject *)obj)->NPC)
+    {
+        CGameCharacter *gc = (CGameCharacter *)obj;
+        const bool smoothCam = IsSmoothCameraEnabled();
+        const float ox = smoothCam ? gc->FloatOffsetX : static_cast<float>(gc->OffsetX);
+        const float oy = smoothCam ? gc->FloatOffsetY : static_cast<float>(gc->OffsetY);
+        const float oz = smoothCam ? gc->FloatOffsetZ : static_cast<float>(gc->OffsetZ);
+        constexpr float kEps = 1e-4f;
+        if (ox > kEps && std::fabs(oy) <= kEps) // Northeast
+        {
+            dx++;
+        }
+        else if (ox > kEps && oy > kEps) // East
+        {
+            priorityZ += (oz > 0.0f) ? oz : 0.0f;
+            dx++;
+        }
+        else if (std::fabs(ox) <= kEps && oy > kEps) // Southeast
+        {
+            dx++;
+            dy++;
+        }
+        else if (ox < -kEps && oy > kEps) // South
+        {
+            priorityZ += (oz > 0.0f) ? oz : 0.0f;
+            dy++;
+        }
+        else if (ox < -kEps && std::fabs(oy) <= kEps) // Southwest
+        {
+            dy++;
+        }
+    }
+    else if (obj->RenderType == ROT_EFFECT)
+    {
+        // moving spell effects keep screen-space offsets like
+        // walkers. only EF_MOVING effects are
+        // actually CGameEffectMoving - plain effects would be an
+        // out-of-bounds read of the Offset fields
+        if (((CGameEffect *)obj)->EffectType == EF_MOVING)
+        {
+            CGameEffectMoving *fx = (CGameEffectMoving *)obj;
+            const int ox = fx->OffsetX;
+            const int oy = fx->OffsetY;
+            if (ox > 0 && oy == 0) // Northeast
+            {
+                dx++;
+            }
+            else if (ox > 0 && oy > 0) // East
+            {
+                priorityZ += (fx->OffsetZ > 0) ? fx->OffsetZ : 0;
+                dx++;
+            }
+            else if (ox == 0 && oy > 0) // Southeast
+            {
+                dx++;
+                dy++;
+            }
+            else if (ox < 0 && oy > 0) // South
+            {
+                priorityZ += (fx->OffsetZ > 0) ? fx->OffsetZ : 0;
+                dy++;
+            }
+            else if (ox < 0 && oy == 0) // Southwest
+            {
+                dy++;
+            }
+        }
+    }
+
+    if (outPriorityZ != nullptr)
+    {
+        *outPriorityZ = priorityZ;
+    }
+    return (float(dx + dy) - worldDepthRef) + (127.0f + priorityZ) * 0.01f;
+}
+
+} // namespace
+
+void CGameScreen::RunHD2DPrePass()
+{
+    HD2DPassHost_ClearFrameData();
+    HD2DWater_Init();
+    HD2DTelegraphs_Init();
+    HD2DLighting_Init();
+    HD2DTelegraphs_Tick(g_Ticks);
+    m_LightCount = 0;
+    m_LightPrePassDone = false;
+
+    const bool hd2dActive = HD2DPassHost_IsActive();
+    const bool collectLights = UseLight || hd2dActive;
+    if (hd2dActive)
+    {
+        HD2DLightingContext lightCtx;
+        lightCtx.viewportX = g_RenderBounds.GameWindowPosX;
+        lightCtx.viewportY = g_RenderBounds.GameWindowPosY;
+        lightCtx.viewportWidth = g_RenderBounds.GameWindowWidth;
+        lightCtx.viewportHeight = g_RenderBounds.GameWindowHeight;
+        lightCtx.sceneScale = float(g_GlobalScale);
+        lightCtx.visualPreset = HD2DPassHost_GetVisualPreset();
+        lightCtx.lightLevel = g_LightLevel;
+        lightCtx.personalLightLevel = g_PersonalLightLevel;
+        lightCtx.mapIndex = g_CurrentMap;
+        lightCtx.darkNights = g_ConfigManager.DarkNights;
+        lightCtx.ticksMs = g_Ticks;
+        lightCtx.playerX = g_RenderBounds.PlayerX;
+        lightCtx.playerY = g_RenderBounds.PlayerY;
+        lightCtx.windowDrawOffsetX = g_RenderBounds.WindowDrawOffsetX;
+        lightCtx.windowDrawOffsetY = g_RenderBounds.WindowDrawOffsetY;
+        HD2DLighting_BeginFrame(lightCtx);
+    }
+
+    for (int i = 0; i < m_RenderListCount; i++)
+    {
+        CRenderWorldObject *obj = m_RenderList[i].Object;
+        if (obj == nullptr || obj->LandObjectPtr() != nullptr)
+        {
+            continue;
+        }
+
+        if (obj->IsGameObject())
+        {
+            CGameObject *go = (CGameObject *)obj;
+            if (go->NPC)
+            {
+                CGameCharacter *gc = go->GameCharacterPtr();
+                if (gc != nullptr)
+                {
+                    const bool smoothCam = IsSmoothCameraEnabled();
+                    const float mox = smoothCam ? gc->FloatOffsetX : static_cast<float>(gc->OffsetX);
+                    const float moy = smoothCam ? gc->FloatOffsetY : static_cast<float>(gc->OffsetY);
+                    const float moz = smoothCam ? gc->FloatOffsetZ : static_cast<float>(gc->OffsetZ);
+                    HD2DShadowCaster caster = {};
+                    caster.worldX = float(gc->GetX()) + (mox + moy) / 44.0f;
+                    caster.worldY = float(gc->GetY()) + (moy - mox) / 44.0f;
+                    caster.worldZ = float(gc->GetZ()) + moz * 0.25f;
+                    caster.halfWidth =
+                        (gc->m_FrameInfo.Width > 0) ? (float(gc->m_FrameInfo.Width) * 0.5f) : 14.0f;
+                    caster.height = (gc->m_FrameInfo.Height > 0)
+                                        ? float(gc->m_FrameInfo.Height)
+                                        : float(DEFAULT_CHARACTER_HEIGHT * 4);
+                    caster.spriteId = uint32_t(gc->GetGraphicForAnimation());
+                    caster.kind = HD2DShadowCasterKind_Mobile;
+                    HD2DPassHost_AddShadowCaster(caster);
+
+                    if (collectLights && gc->IsHuman())
+                    {
+                        int lightOffset = 20;
+                        if (gc->FindLayer(OL_MOUNT) != nullptr && !gc->IsDrivingBoat())
+                        {
+                            lightOffset += 20;
+                        }
+                        const int drawX = gc->DrawX + gc->OffsetX;
+                        const int drawY = gc->DrawY + gc->OffsetY - gc->OffsetZ;
+                        for (CGameItem *eq : gc->m_DrawLayeredObjects)
+                        {
+                            if (eq != nullptr && eq->IsLightSource())
+                            {
+                                AddLight(gc, eq, drawX, drawY - lightOffset);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                CGameItem *item = (CGameItem *)go;
+                if (item->Container == 0xFFFFFFFF)
+                {
+                    if (collectLights)
+                    {
+                        if (item->MultiBody)
+                        {
+                            if (item->MultiTileGraphic != 0u && item->IsLightSource())
+                            {
+                                AddLight(item, item, item->DrawX, item->DrawY);
+                            }
+                        }
+                        else if (!item->IsCorpse() && item->IsLightSource())
+                        {
+                            AddLight(item, item, item->DrawX, item->DrawY);
+                        }
+                    }
+
+                    if (!item->IsCorpse() && !IsPass1aFlatStaticObject(obj) &&
+                        item->GetStaticData() != nullptr &&
+                        (item->GetStaticHeight() > 0 || item->IsWall() || item->IsFoliage()))
+                    {
+                        const uint16_t gfx =
+                            item->MultiBody ? item->MultiTileGraphic : item->Graphic;
+                        if (!(item->MultiBody && gfx == 0u))
+                        {
+                            const CSize dims = g_Game.GetStaticArtDimension(gfx);
+                            HD2DShadowCaster caster = {};
+                            caster.worldX = float(item->GetX());
+                            caster.worldY = float(item->GetY());
+                            caster.worldZ = float(item->GetZ());
+                            caster.halfWidth = (dims.Width > 0) ? (float(dims.Width) * 0.5f) : 12.0f;
+                            caster.height = (dims.Height > 0)
+                                                ? float(dims.Height)
+                                                : float(item->GetStaticHeight() * 4);
+                            caster.spriteId = uint32_t(gfx);
+                            caster.kind = HD2DShadowCasterKind_Item;
+                            HD2DPassHost_AddShadowCaster(caster);
+                        }
+                    }
+                }
+            }
+        }
+        else if (CRenderStaticObject *rso = obj->StaticGroupObjectPtr())
+        {
+            if (rso->GetStaticData() == nullptr)
+            {
+                continue;
+            }
+
+            if (collectLights && rso->IsLightSource())
+            {
+                AddLight(rso, rso, rso->DrawX, rso->DrawY);
+            }
+
+            if (!IsPass1aFlatStaticObject(obj) && obj->m_DrawTextureColor[3] != 0 &&
+                !(g_NoDrawRoof && rso->IsRoof()) &&
+                (rso->GetStaticHeight() > 0 || rso->IsWall() || rso->IsFoliage()))
+            {
+                const CSize dims = g_Game.GetStaticArtDimension(rso->RenderGraphic);
+                HD2DShadowCaster caster = {};
+                caster.worldX = float(rso->GetX());
+                caster.worldY = float(rso->GetY());
+                caster.worldZ = float(rso->GetZ());
+                caster.halfWidth = (dims.Width > 0) ? (float(dims.Width) * 0.5f) : 16.0f;
+                caster.height = (dims.Height > 0)
+                                    ? float(dims.Height)
+                                    : float(rso->GetStaticHeight() * 4);
+                caster.spriteId = uint32_t(rso->RenderGraphic);
+                caster.kind = rso->IsFoliage() ? HD2DShadowCasterKind_TreeFoliage
+                                               : HD2DShadowCasterKind_Static;
+                HD2DPassHost_AddShadowCaster(caster);
+            }
+        }
+    }
+
+    m_LightPrePassDone = true;
+}
+
+void CGameScreen::CollectCharacterHitsBar(CRenderWorldObject *obj, int x, int y)
+{
+    if ((g_ConfigManager.GetDrawStatusState() != 0u) && obj->IsGameObject() &&
+        ((CGameObject *)obj)->NPC && !((CGameCharacter *)obj)->IsDead())
+    {
+        CGameCharacter *gc = (CGameCharacter *)obj;
+        if (g_ConfigManager.DrawStatusForHumanoids && !gc->IsHuman())
+        {
+            return;
+        }
+
+        uint16_t color = g_ConfigManager.GetColorByNotoriety(gc->Notoriety);
+        uint16_t healthColor = 90;
+        int width = gc->MaxHits;
+        if (width > 0)
+        {
+            width = (gc->Hits * 100) / width;
+            if (width > 100)
+            {
+                width = 100;
+            }
+
+            if (width < 1)
+            {
+                width = 0;
+            }
+        }
+        else
+        {
+            return;
+        }
+
+        if (g_ConfigManager.DrawStatusConditionState == DCSCS_ALWAYS ||
+            (g_ConfigManager.DrawStatusConditionState == DCSCS_NOT_MAX &&
+             gc->Hits != gc->MaxHits) ||
+            (g_ConfigManager.DrawStatusConditionState == DCSCS_LOWER &&
+             width < g_ConfigManager.DrawStatusConditionValue))
+        {
+            x += gc->OffsetX;
+            y += gc->OffsetY - gc->OffsetZ;
+
+            if (g_ConfigManager.GetDrawStatusState() == DCSS_ABOVE)
+            {
+                const AnimationState anim = { gc->GetGraphicForAnimation(), 0, 0 };
+                const auto dims = g_AnimationManager.GetAnimationDimensions(
+                    gc->AnimIndex, anim, gc->IsMounted(), gc->IsCorpse());
+                y -= (dims.Height + dims.CenterY) + 24;
+                gc->UpdateHitsTexture(width);
+                x -= (gc->m_HitsTexture.Width / 2) - 3;
+            }
+            else
+            {
+                x -= 20;
+                if (g_ConfigManager.GetDrawStatusState() == DCSS_UNDER)
+                {
+                    if (g_TargetGump.TargetedCharacter == obj)
+                    {
+                        return;
+                    }
+                    if (g_AttackTargetGump.TargetedCharacter == obj)
+                    {
+                        return;
+                    }
+                    if (g_NewTargetSystem.TargetedCharacter == obj)
+                    {
+                        return;
+                    }
+                    width = (34 * width) / 100;
+                    if (gc->IsPoisoned())
+                    {
+                        healthColor = 63; // Character status line (green)
+                    }
+                    else if (gc->YellowHits())
+                    {
+                        healthColor = 53; // Character status line (yellow)
+                    }
+                }
+            }
+
+            const bool smoothCam = IsSmoothCameraEnabled();
+            const float subX =
+                smoothCam ? (gc->FloatOffsetX - static_cast<float>(gc->OffsetX)) : 0.0f;
+            const float subY =
+                smoothCam ? ((gc->FloatOffsetY - gc->FloatOffsetZ) -
+                             static_cast<float>(gc->OffsetY - gc->OffsetZ))
+                          : 0.0f;
+            m_HitsStack.push_back(
+                { x, y, color, width, healthColor, &gc->m_HitsTexture, subX, subY });
+        }
+    }
+}
+
+void CGameScreen::DrawGameWindowHD2D(const HD2DFrameDesc &frameDesc)
+{
+    const int playerZPlus5 = g_RenderBounds.PlayerZ + 5;
+    RenderAdd_SetColor(
+        g_renderCmdList, SetColorCmd{ { g_DrawColor, g_DrawColor, g_DrawColor, 1.0f } });
+
+    if (g_ConfigManager.UseCircleTrans)
+    {
+        if (g_CircleOfTransparency.Create(g_ConfigManager.CircleTransRadius))
+        {
+            // Keep g_CircleOfTransparency.X/Y in window coordinates for SelectObject()
+            // hit-testing; Scene FBO state->viewport.left/top matches window coords while
+            // uViewport = (0, 0), so RenderState_SetCircleTrans maps directly to FBO pixels.
+            int drawX = g_RenderBounds.GameWindowCenterX + g_Player->OffsetX;
+            int drawY = g_RenderBounds.GameWindowCenterY + g_Player->OffsetY -
+                        (g_RenderBounds.PlayerZ * 4 + g_Player->OffsetZ);
+            g_CircleOfTransparency.Draw(drawX, drawY);
+        }
+#if defined(USE_GL3) || defined(USE_GLES)
+        else
+        {
+            RenderAdd_SetCircleTrans(g_renderCmdList, SetCircleTransCmd{});
+        }
+#endif
+    }
+#if defined(USE_GL3) || defined(USE_GLES)
+    else
+    {
+        RenderAdd_SetCircleTrans(g_renderCmdList, SetCircleTransCmd{});
+    }
+#endif
+
+    SCOPED_GL_DEBUG_MARKER_LABEL("GameScreen_HD2D");
+    m_HitsStack.clear();
+
+    // Pre-Pass: hoist AddLight & HD2DShadowCaster extraction ahead of Pass 1b.
+    RunHD2DPrePass();
+
+    RenderAdd_SetDepth(g_renderCmdList, DepthStateCmd{ DepthFunc::DepthFunc_LessOrEqual });
+    RenderAdd_SetDepthMask(g_renderCmdList, DepthMaskCmd{ true });
+    RenderAdd_ClearRT(g_renderCmdList, ClearRTCmd{ ClearRT::ClearRT_Depth });
+
+    const float worldDepthRef = frameDesc.worldDepthRef;
+    float camOffX = 0.0f;
+    float camOffY = 0.0f;
+    const bool hasSmoothFrac =
+        ComputeWorldCameraOffset(m_SmoothCamFracX, m_SmoothCamFracY, camOffX, camOffY);
+
+    bool suppress2DTerrainAndWalls = false;
+    bool tierBActive = false;
+#if defined(XUO_SDL_GPU)
+    if (HD2DGpuPipelines_ShouldCollectDioramaChunks())
+    {
+        SyncDioramaWorldChunks(GetMaxDrawZ(), camOffX, camOffY, worldDepthRef);
+    }
+    tierBActive = HD2DGpuPipelines_IsTierBDioramaWorldActive();
+    suppress2DTerrainAndWalls = HD2DGpuPipelines_ShouldSuppress2DTerrainAndWalls();
+#endif
+
+    if (hasSmoothFrac)
+    {
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList,
+            SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
+    }
+
+    // Pass 1a-land: all CLandObject ground tiles (batched together) + surface recording.
+    for (int i = 0; i < m_RenderListCount; i++)
+    {
+        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        CRenderWorldObject *obj = rod.Object;
+        if (obj == nullptr)
+        {
+            continue;
+        }
+        CLandObject *land = obj->LandObjectPtr();
+        if (land == nullptr)
+        {
+            continue;
+        }
+
+        g_OutOfRangeColor = rod.GrayColor;
+        g_UseCircleTrans = (g_ConfigManager.UseCircleTrans && obj->TranparentTest(playerZPlus5));
+
+        const int x = obj->DrawX;
+        const int y = obj->DrawY;
+        float priorityZ = 0.0f;
+        const float depthKey = ComputeWorldObjectDepthKey(obj, worldDepthRef, &priorityZ);
+        if (!suppress2DTerrainAndWalls)
+        {
+            g_WorldObjectDepth = depthKey;
+            obj->Draw(x, y);
+            g_WorldObjectDepth = 0.0f;
+        }
+
+        if (land->GetZ() <= g_MaxGroundZ)
+        {
+            float corners[4];
+            if (land->IsStretched)
+            {
+                const float baseY = float(y + (land->GetZ() * 4));
+                corners[0] = (baseY - 22.0f) - float(land->m_Rect.x); // Top (North)
+                corners[1] = baseY - float(land->m_Rect.y);           // Left (West)
+                corners[2] = baseY - float(land->m_Rect.h);           // Right (East)
+                corners[3] = (baseY + 22.0f) - float(land->m_Rect.w); // Bottom (South)
+            }
+            else
+            {
+                corners[0] = float(y - 22);
+                corners[1] = float(y);
+                corners[2] = float(y);
+                corners[3] = float(y + 22);
+            }
+            const int8_t surfZ = int8_t(land->IsStretched ? land->AverageZ : land->GetZ());
+            if (suppress2DTerrainAndWalls && land->OriginalGraphic < g_Data.m_Land.size() &&
+                ::IsWet(g_Data.m_Land[land->OriginalGraphic].Flags))
+            {
+                // Preserve wet-land Pass 1b water recording when 2D land->Draw() is suppressed.
+                HD2DWater_RecordTile(
+                    int16_t(land->GetX()),
+                    int16_t(land->GetY()),
+                    surfZ,
+                    priorityZ,
+                    depthKey,
+                    float(x),
+                    corners,
+                    land->IsStretched,
+                    false);
+            }
+            HD2DPassHost_RecordPass1aSurface(
+                int16_t(land->GetX()), int16_t(land->GetY()), surfZ, priorityZ, corners);
+        }
+    }
+
+    // Pass 1a-floor: flat floor statics/decals + surface recording.
+    for (int i = 0; i < m_RenderListCount; i++)
+    {
+        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        CRenderWorldObject *obj = rod.Object;
+        if (!IsPass1aFlatStaticObject(obj))
+        {
+            continue;
+        }
+
+        g_OutOfRangeColor = rod.GrayColor;
+        g_UseCircleTrans = (g_ConfigManager.UseCircleTrans && obj->TranparentTest(playerZPlus5));
+
+        const int x = obj->DrawX;
+        const int y = obj->DrawY;
+        float priorityZ = 0.0f;
+        const float depthKey = ComputeWorldObjectDepthKey(obj, worldDepthRef, &priorityZ);
+        if (!suppress2DTerrainAndWalls)
+        {
+            g_WorldObjectDepth = depthKey;
+            obj->Draw(x, y);
+            g_WorldObjectDepth = 0.0f;
+        }
+
+        const float flatCorners[4] = { float(y - 22), float(y), float(y), float(y + 22) };
+        if (obj->IsGameObject())
+        {
+            CRenderStaticObject *wetRso = obj->StaticGroupObjectPtr();
+            if (wetRso != nullptr && wetRso->GetStaticData() != nullptr &&
+                obj->m_DrawTextureColor[3] != 0 && wetRso->IsWet() &&
+                HD2DWater_IsWetStaticFlags(
+                    wetRso->GetStaticData()->Flags, wetRso->GetStaticHeight()))
+            {
+                const float water1aDepth =
+                    (float(obj->GetX() + obj->GetY()) - worldDepthRef) +
+                    (127.0f + priorityZ) * 0.01f;
+                HD2DWater_RecordTile(
+                    int16_t(obj->GetX()),
+                    int16_t(obj->GetY()),
+                    int8_t(obj->GetZ()),
+                    priorityZ,
+                    water1aDepth,
+                    float(x),
+                    flatCorners,
+                    false,
+                    true);
+            }
+        }
+        HD2DPassHost_RecordPass1aSurface(
+            int16_t(obj->GetX()),
+            int16_t(obj->GetY()),
+            int8_t(obj->GetZ()),
+            priorityZ,
+            flatCorners);
+    }
+
+    // Pass 1b: Ground overlays (telegraphs, stencil directional shadows & contact AO).
+    // HD2DShadows and HD2DWater read state.projection directly without modelTranslation, so
+    // fold (m_SmoothCamFracX, m_SmoothCamFracY) into state.projection via P * T(fracX, fracY, 0)
+    // for Pass 1b and restore the exact unshifted ortho matrix immediately afterward.
+    if (hasSmoothFrac)
+    {
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList,
+            SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
+        s_pass1bCamFrac.fracX = camOffX;
+        s_pass1bCamFrac.fracY = camOffY;
+        CustomPassCmd pass1bShiftCmd;
+        pass1bShiftCmd.callback = &ApplyPass1bSmoothProjectionCallback;
+        pass1bShiftCmd.userData = &s_pass1bCamFrac;
+        pass1bShiftCmd.label = "MOD018_Pass1bCamFrac";
+        pass1bShiftCmd.invalidateState = false;
+        RenderAdd_CustomPass(g_renderCmdList, pass1bShiftCmd);
+    }
+    HD2DPassHost_RunPass1b();
+    if (hasSmoothFrac)
+    {
+        HD2DPassHost_RestoreWorldViewParams(frameDesc.cameraNearZ, frameDesc.cameraFarZ);
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList,
+            SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
+    }
+
+    // Pass 1c: Upright statics, walls, roofs, bridges, foliage, mobiles, and translucent FX.
+    for (int i = 0; i < m_RenderListCount; i++)
+    {
+        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        CRenderWorldObject *obj = rod.Object;
+        if (obj == nullptr || obj->LandObjectPtr() != nullptr || IsPass1aFlatStaticObject(obj))
+        {
+            continue;
+        }
+
+        if (suppress2DTerrainAndWalls && !obj->IsGameObject())
+        {
+            CRenderStaticObject *rso = obj->StaticGroupObjectPtr();
+            if (rso != nullptr && (rso->IsWall() || rso->IsRoof()) && !rso->IsDoor() &&
+                !rso->IsFoliage())
+            {
+                continue;
+            }
+        }
+
+        g_OutOfRangeColor = rod.GrayColor;
+        g_UseCircleTrans = (g_ConfigManager.UseCircleTrans && obj->TranparentTest(playerZPlus5));
+
+        const int x = obj->DrawX;
+        const int y = obj->DrawY;
+        float depthKey = ComputeWorldObjectDepthKey(obj, worldDepthRef, nullptr);
+#if defined(XUO_SDL_GPU)
+        if (tierBActive && obj->IsGameObject() && ((CGameObject *)obj)->NPC)
+        {
+            float localSlopeZ = 0.0f;
+            bool adjacentSEWall = false;
+            QueryLocalTerrainSlopeAndSEWall(
+                obj->GetX(), obj->GetY(), int(obj->GetZ()), localSlopeZ, adjacentSEWall);
+            const DioramaFootPlaneBiasResult rsk12 =
+                DioramaWorldMesh_ComputeUprightSpriteFootPlaneBias(
+                    obj->GetX(),
+                    obj->GetY(),
+                    float(obj->GetZ()),
+                    localSlopeZ,
+                    adjacentSEWall,
+                    worldDepthRef);
+            depthKey += (rsk12.finalDepthKey - rsk12.baseDepthKey);
+        }
+#endif
+        g_WorldObjectDepth = depthKey;
+        obj->Draw(x, y);
+        g_WorldObjectDepth = 0.0f;
+
+        CollectCharacterHitsBar(obj, x, y);
+    }
+
+    if (hasSmoothFrac)
+    {
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList,
+            SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
+    }
+
+    RenderAdd_DisableDepth(g_renderCmdList);
+    // NOTE: m_ObjectHandlesList is intentionally hoisted out of the HDR Scene FBO
+    // and drawn in DrawHoistedWorldUI() after HD2DPassHost_EndWorldAndComposite().
+}
+
+void CGameScreen::DrawHoistedWorldUI(bool isGhost, uint32_t deathScreenTimer)
+{
+    SCOPED_GL_DEBUG_MARKER_LABEL("Hoisted-World-UI");
+
+    const bool smoothCam = IsSmoothCameraEnabled();
+    float camOffX = 0.0f;
+    float camOffY = 0.0f;
+    const bool hasSmoothFrac =
+        ComputeWorldCameraOffset(m_SmoothCamFracX, m_SmoothCamFracY, camOffX, camOffY);
+
+    if (hasSmoothFrac)
+    {
+        RenderAdd_SetModelViewTranslation(
+            g_renderCmdList,
+            SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
+    }
+
+    for (int i = 0; i < m_ObjectHandlesCount; i++)
+    {
+        DrawObjectHandleWithSubPixel(m_ObjectHandlesList[i], smoothCam);
+    }
+
+    if (deathScreenTimer == 0u)
+    {
+        if (!isGhost)
+        {
+            SCOPED_GL_DEBUG_MARKER_LABEL("Colorizer");
+            g_ColorizerShader.Enable();
+            DrawTargetGumpWithSubPixel(g_NewTargetSystem, smoothCam);
+            DrawTargetGumpWithSubPixel(g_TargetGump, smoothCam);
+            DrawTargetGumpWithSubPixel(g_AttackTargetGump, smoothCam);
+            g_ColorizerShader.Disable();
+        }
+
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
+        }
+
+        DrawGameWindowText(true);
+        DrawSmoothMonitorEffect();
+    }
+    else
+    {
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
+        }
+        RenderAdd_DrawUntexturedQuad(
+            g_renderCmdList,
+            DrawUntexturedQuadCmd{ g_RenderBounds.GameWindowPosX,
+                                   g_RenderBounds.GameWindowPosY,
+                                   uint32_t(g_RenderBounds.GameWindowWidth),
+                                   uint32_t(g_RenderBounds.GameWindowHeight),
+                                   g_ColorBlack });
+
+        g_FontManager.DrawA(
+            3,
+            "You are dead.",
+            0,
+            g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2) - 50,
+            g_RenderBounds.GameWindowPosY + (g_RenderBounds.GameWindowHeight / 2) - 20);
     }
 }
 
@@ -1462,6 +2900,17 @@ void CGameScreen::DrawGameWindow(bool render)
         RenderAdd_ClearRT(g_renderCmdList, ClearRTCmd{ ClearRT::ClearRT_Depth });
         const float worldDepthRef =
             (g_Player != nullptr) ? float(g_Player->GetX() + g_Player->GetY()) : 0.0f;
+        const bool smoothCam = IsSmoothCameraEnabled();
+        float camOffX = 0.0f;
+        float camOffY = 0.0f;
+        const bool hasSmoothFrac =
+            ComputeWorldCameraOffset(m_SmoothCamFracX, m_SmoothCamFracY, camOffX, camOffY);
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
+        }
         // two passes: all ground tiles first (the depth buffer keeps the
         // ground-under-objects order, and contiguous land tiles merge into a
         // few draw calls), then statics/characters in the original isometric
@@ -1497,28 +2946,30 @@ void CGameScreen::DrawGameWindow(bool render)
                 if (obj->IsGameObject() && ((CGameObject *)obj)->NPC)
                 {
                     CGameCharacter *gc = (CGameCharacter *)obj;
-                    const int ox = gc->OffsetX;
-                    const int oy = gc->OffsetY;
-                    if (ox > 0 && oy == 0) // Northeast
+                    const float ox = smoothCam ? gc->FloatOffsetX : static_cast<float>(gc->OffsetX);
+                    const float oy = smoothCam ? gc->FloatOffsetY : static_cast<float>(gc->OffsetY);
+                    const float oz = smoothCam ? gc->FloatOffsetZ : static_cast<float>(gc->OffsetZ);
+                    constexpr float kEps = 1e-4f;
+                    if (ox > kEps && std::fabs(oy) <= kEps) // Northeast
                     {
                         dx++;
                     }
-                    else if (ox > 0 && oy > 0) // East
+                    else if (ox > kEps && oy > kEps) // East
                     {
-                        priorityZ += (gc->OffsetZ > 0) ? gc->OffsetZ : 0;
+                        priorityZ += (oz > 0.0f) ? oz : 0.0f;
                         dx++;
                     }
-                    else if (ox == 0 && oy > 0) // Southeast
+                    else if (std::fabs(ox) <= kEps && oy > kEps) // Southeast
                     {
                         dx++;
                         dy++;
                     }
-                    else if (ox < 0 && oy > 0) // South
+                    else if (ox < -kEps && oy > kEps) // South
                     {
-                        priorityZ += (gc->OffsetZ > 0) ? gc->OffsetZ : 0;
+                        priorityZ += (oz > 0.0f) ? oz : 0.0f;
                         dy++;
                     }
-                    else if (ox < 0 && oy == 0) // Southwest
+                    else if (ox < -kEps && std::fabs(oy) <= kEps) // Southwest
                     {
                         dy++;
                     }
@@ -1644,8 +3095,14 @@ void CGameScreen::DrawGameWindow(bool render)
                             }
                         }
 
+                        const float subX =
+                            smoothCam ? (gc->FloatOffsetX - static_cast<float>(gc->OffsetX)) : 0.0f;
+                        const float subY =
+                            smoothCam ? ((gc->FloatOffsetY - gc->FloatOffsetZ) -
+                                         static_cast<float>(gc->OffsetY - gc->OffsetZ))
+                                      : 0.0f;
                         m_HitsStack.push_back(
-                            { x, y, color, width, healthColor, &gc->m_HitsTexture });
+                            { x, y, color, width, healthColor, &gc->m_HitsTexture, subX, subY });
                     }
                 }
             }
@@ -1655,7 +3112,14 @@ void CGameScreen::DrawGameWindow(bool render)
         //UnuseShader();
         for (int i = 0; i < m_ObjectHandlesCount; i++)
         {
-            m_ObjectHandlesList[i]->DrawObjectHandlesTexture();
+            DrawObjectHandleWithSubPixel(m_ObjectHandlesList[i], smoothCam);
+        }
+
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
         }
     }
     else
@@ -1686,6 +3150,12 @@ void CGameScreen::DrawGameWindowLight()
 {
     SCOPED_GL_DEBUG_MARKER_LABEL("CGameScreen::DrawGameWindowLight");
     RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
+
+    const bool hd2dActive = HD2DPassHost_IsActive();
+    if (hd2dActive && HD2DPassHost_RunLightPass())
+    {
+        return;
+    }
 
     if (!UseLight)
     {
@@ -1740,18 +3210,25 @@ void CGameScreen::DrawGameWindowLight()
         g_LightColorizerShader.Disable();
         g_LightBuffer.Release();
 
-        const auto windowSize = g_GameWindow.GetSize();
-        auto viewParams = SetViewParamsCmd{ g_RenderBounds.GameWindowPosX,
-                                            g_RenderBounds.GameWindowPosY,
-                                            g_RenderBounds.GameWindowWidth,
-                                            g_RenderBounds.GameWindowHeight,
-                                            windowSize.Width,
-                                            windowSize.Height,
-                                            -150,
-                                            150,
-                                            float(g_GlobalScale) };
+        if (hd2dActive)
+        {
+            HD2DPassHost_RestoreWorldViewParams(-150, 150);
+        }
+        else
+        {
+            const auto windowSize = g_GameWindow.GetSize();
+            auto viewParams = SetViewParamsCmd{ g_RenderBounds.GameWindowPosX,
+                                                g_RenderBounds.GameWindowPosY,
+                                                g_RenderBounds.GameWindowWidth,
+                                                g_RenderBounds.GameWindowHeight,
+                                                windowSize.Width,
+                                                windowSize.Height,
+                                                -150,
+                                                150,
+                                                float(g_GlobalScale) };
 
-        RenderAdd_SetViewParams(g_renderCmdList, viewParams);
+            RenderAdd_SetViewParams(g_renderCmdList, viewParams);
+        }
 
         RenderAdd_SetBlend(
             g_renderCmdList,
@@ -1777,6 +3254,18 @@ void CGameScreen::DrawGameWindowText(bool render)
 {
     if (render)
     {
+        const bool smoothCam = IsSmoothCameraEnabled();
+        float camOffX = 0.0f;
+        float camOffY = 0.0f;
+        const bool hasSmoothFrac =
+            ComputeWorldCameraOffset(m_SmoothCamFracX, m_SmoothCamFracY, camOffX, camOffY);
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
+        }
+
         g_FontColorizerShader.Enable();
         g_WorldTextRenderer.WorldDraw();
         g_FontColorizerShader.Disable();
@@ -1788,8 +3277,21 @@ void CGameScreen::DrawGameWindowText(bool render)
             {
                 for (auto it = m_HitsStack.begin(); it != m_HitsStack.end(); ++it)
                 {
+                    const bool hasSub = smoothCam && (it->SubX != 0.0f || it->SubY != 0.0f);
+                    if (hasSub)
+                    {
+                        RenderAdd_SetModelViewTranslation(
+                            g_renderCmdList,
+                            SetModelViewTranslationCmd{ { it->SubX, it->SubY, 0.0f } });
+                    }
                     CTextSprite *texture = it->HitsTexture;
                     texture->Draw(it->X, it->Y);
+                    if (hasSub)
+                    {
+                        RenderAdd_SetModelViewTranslation(
+                            g_renderCmdList,
+                            SetModelViewTranslationCmd{ { -it->SubX, -it->SubY, 0.0f } });
+                    }
                 }
             }
             else
@@ -1799,6 +3301,13 @@ void CGameScreen::DrawGameWindowText(bool render)
                 {
                     for (auto it = m_HitsStack.begin(); it != m_HitsStack.end(); ++it)
                     {
+                        const bool hasSub = smoothCam && (it->SubX != 0.0f || it->SubY != 0.0f);
+                        if (hasSub)
+                        {
+                            RenderAdd_SetModelViewTranslation(
+                                g_renderCmdList,
+                                SetModelViewTranslationCmd{ { it->SubX, it->SubY, 0.0f } });
+                        }
                         if (i == 0)
                         {
                             g_Game.DrawGump(0x1068, it->Color, it->X, it->Y);
@@ -1806,6 +3315,12 @@ void CGameScreen::DrawGameWindowText(bool render)
                         else if (it->Width != 0)
                         {
                             g_Game.DrawGump(0x1069, it->HealthColor, it->X, it->Y, it->Width, 0);
+                        }
+                        if (hasSub)
+                        {
+                            RenderAdd_SetModelViewTranslation(
+                                g_renderCmdList,
+                                SetModelViewTranslationCmd{ { -it->SubX, -it->SubY, 0.0f } });
                         }
                     }
                 }
@@ -1817,10 +3332,28 @@ void CGameScreen::DrawGameWindowText(bool render)
         {
             if (obj->NPC)
             {
-                CTextContainer &textContainer = obj->GameCharacterPtr()->m_DamageTextControl;
+                CGameCharacter *gc = obj->GameCharacterPtr();
+                CTextContainer &textContainer = gc->m_DamageTextControl;
                 if (textContainer.Empty())
                 {
                     continue;
+                }
+
+                float dmgSubX = 0.0f;
+                float dmgSubY = 0.0f;
+                bool hasDmgSub = false;
+                if (smoothCam)
+                {
+                    dmgSubX = gc->FloatOffsetX - static_cast<float>(gc->OffsetX);
+                    dmgSubY = (gc->FloatOffsetY - gc->FloatOffsetZ) -
+                              static_cast<float>(gc->OffsetY - gc->OffsetZ);
+                    if (dmgSubX != 0.0f || dmgSubY != 0.0f)
+                    {
+                        RenderAdd_SetModelViewTranslation(
+                            g_renderCmdList,
+                            SetModelViewTranslationCmd{ { dmgSubX, dmgSubY, 0.0f } });
+                        hasDmgSub = true;
+                    }
                 }
 
                 for (CTextData *text = (CTextData *)textContainer.m_Items; text != nullptr; text = (CTextData *)text->m_Next)
@@ -1847,9 +3380,23 @@ void CGameScreen::DrawGameWindowText(bool render)
                         }
                     }
                 }
+
+                if (hasDmgSub)
+                {
+                    RenderAdd_SetModelViewTranslation(
+                        g_renderCmdList,
+                        SetModelViewTranslationCmd{ { -dmgSubX, -dmgSubY, 0.0f } });
+                }
             }
         }
         RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
+
+        if (hasSmoothFrac)
+        {
+            RenderAdd_SetModelViewTranslation(
+                g_renderCmdList,
+                SetModelViewTranslationCmd{ { -camOffX, -camOffY, 0.0f } });
+        }
     }
     else
     {
@@ -2023,6 +3570,7 @@ void CGameScreen::Render()
     g_NewTargetSystem.TargetedCharacter = nullptr;
 
     m_LightCount = 0;
+    m_LightPrePassDone = false;
 
     const auto windowSize = g_GameWindow.GetSize();
     // near/far wide enough for the world pass isometric depth key
@@ -2038,66 +3586,159 @@ void CGameScreen::Render()
                                         float(g_GlobalScale) };
     RenderAdd_SetViewParams(g_renderCmdList, viewParams);
 
+    {
+        float fctCamOffX = 0.0f;
+        float fctCamOffY = 0.0f;
+        ComputeWorldCameraOffset(m_SmoothCamFracX, m_SmoothCamFracY, fctCamOffX, fctCamOffY);
+        CombatTextViewport fctVp;
+        fctVp.WinPosX = static_cast<float>(g_RenderBounds.GameWindowPosX);
+        fctVp.WinPosY = static_cast<float>(g_RenderBounds.GameWindowPosY);
+        fctVp.WinWidth = static_cast<float>(g_RenderBounds.GameWindowWidth);
+        fctVp.WinHeight = static_cast<float>(g_RenderBounds.GameWindowHeight);
+        fctVp.Scale = static_cast<float>(g_GlobalScale);
+        fctVp.UseScaling = g_ConfigManager.GetUseScaling();
+        fctVp.CamFracX = fctCamOffX;
+        fctVp.CamFracY = fctCamOffY;
+        g_CombatTextManager.SetLastFrameViewport(fctVp);
+    }
+
     g_DrawColor = 1.0f;
 
     if (!g_var_DisableRenderGame)
     {
-        if (g_GrayedPixels)
-        {
-            g_DeathShader.Enable();
-        }
-        else
-        {
-            g_ColorizerShader.Enable();
-        }
+        const bool isGhost = g_GrayedPixels;
+        bool renderedHD2D = false;
 
-        GL_DEBUG_MARKER_PUSH("GameScreen");
-        DrawGameWindow(true);
-        GL_DEBUG_MARKER_POP();
-
-        //UnuseShader();
+        if (HD2DPassHost_IsActive())
         {
-            SCOPED_GL_DEBUG_MARKER_LABEL("Post-GameScreen");
-            if (deathScreenTimer == 0u)
+            HD2DFrameDesc frameDesc;
+            frameDesc.viewportX = g_RenderBounds.GameWindowPosX;
+            frameDesc.viewportY = g_RenderBounds.GameWindowPosY;
+            frameDesc.viewportWidth = g_RenderBounds.GameWindowWidth;
+            frameDesc.viewportHeight = g_RenderBounds.GameWindowHeight;
+            frameDesc.windowWidth = windowSize.Width;
+            frameDesc.windowHeight = windowSize.Height;
+            frameDesc.sceneScale = float(g_GlobalScale);
+            frameDesc.cameraNearZ = -1024;
+            frameDesc.cameraFarZ = 1024;
+            frameDesc.worldDepthRef =
+                (g_Player != nullptr) ? float(g_Player->GetX() + g_Player->GetY()) : 0.0f;
+            frameDesc.visualPreset = HD2DPassHost_GetVisualPreset();
+            frameDesc.ghostTint = isGhost;
+            frameDesc.deathScreen = (deathScreenTimer != 0u);
+            frameDesc.usePhysicalRes = false; // Phase 1 logical-art resolution
+            frameDesc.pixelScale = g_GameWindow.GetPixelDensity();
+
+            if (HD2DPassHost_BeginFrame(frameDesc) && HD2DPassHost_BeginWorldPass(frameDesc))
             {
-                if (!g_GrayedPixels)
+                if (isGhost)
+                {
+                    g_DeathShader.Enable();
+                }
+                else
+                {
+                    g_ColorizerShader.Enable();
+                }
+
+                GL_DEBUG_MARKER_PUSH("GameScreen_HD2D");
+                DrawGameWindowHD2D(frameDesc);
+                GL_DEBUG_MARKER_POP();
+
+                if (deathScreenTimer == 0u && !isGhost)
                 {
                     DrawGameWindowLight();
-                    {
-                        SCOPED_GL_DEBUG_MARKER_LABEL("Colorizer");
-                        g_ColorizerShader.Enable();
-                        g_NewTargetSystem.Draw();
-                        g_TargetGump.Draw();
-                        g_AttackTargetGump.Draw();
-                        g_ColorizerShader.Disable();
-                    }
                     g_Weather.Draw(g_RenderBounds.GameWindowPosX, g_RenderBounds.GameWindowPosY);
                 }
 
-                DrawGameWindowText(true);
-                DrawSmoothMonitorEffect();
+                HD2DPassHost_EndWorldAndComposite(frameDesc);
+                DrawHoistedWorldUI(isGhost, deathScreenTimer);
+                renderedHD2D = true;
+            }
+        }
+
+        if (!renderedHD2D)
+        {
+            if (hd2d_particles_global_pool()->count > 0u)
+            {
+                hd2d_particles_pool_clear(hd2d_particles_global_pool());
+            }
+            if (isGhost)
+            {
+                g_DeathShader.Enable();
             }
             else
             {
-                RenderAdd_DrawUntexturedQuad(
-                    g_renderCmdList,
-                    DrawUntexturedQuadCmd{ g_RenderBounds.GameWindowPosX,
-                                        g_RenderBounds.GameWindowPosY,
-                                        uint32_t(g_RenderBounds.GameWindowWidth),
-                                        uint32_t(g_RenderBounds.GameWindowHeight),
-                                        g_ColorBlack });
+                g_ColorizerShader.Enable();
+            }
 
-                g_FontManager.DrawA(
-                    3,
-                    "You are dead.",
-                    0,
-                    g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2) - 50,
-                    g_RenderBounds.GameWindowPosY + (g_RenderBounds.GameWindowHeight / 2) - 20);
+            GL_DEBUG_MARKER_PUSH("GameScreen");
+            DrawGameWindow(true);
+            GL_DEBUG_MARKER_POP();
+
+            //UnuseShader();
+            {
+                SCOPED_GL_DEBUG_MARKER_LABEL("Post-GameScreen");
+                if (deathScreenTimer == 0u)
+                {
+                    if (!isGhost)
+                    {
+                        DrawGameWindowLight();
+                        {
+                            SCOPED_GL_DEBUG_MARKER_LABEL("Colorizer");
+                            const bool smoothTarget = IsSmoothCameraEnabled();
+                            float targetOffX = 0.0f;
+                            float targetOffY = 0.0f;
+                            const bool hasTargetFrac = ComputeWorldCameraOffset(
+                                m_SmoothCamFracX, m_SmoothCamFracY, targetOffX, targetOffY);
+                            if (hasTargetFrac)
+                            {
+                                RenderAdd_SetModelViewTranslation(
+                                    g_renderCmdList,
+                                    SetModelViewTranslationCmd{
+                                        { targetOffX, targetOffY, 0.0f } });
+                            }
+                            g_ColorizerShader.Enable();
+                            DrawTargetGumpWithSubPixel(g_NewTargetSystem, smoothTarget);
+                            DrawTargetGumpWithSubPixel(g_TargetGump, smoothTarget);
+                            DrawTargetGumpWithSubPixel(g_AttackTargetGump, smoothTarget);
+                            g_ColorizerShader.Disable();
+                            if (hasTargetFrac)
+                            {
+                                RenderAdd_SetModelViewTranslation(
+                                    g_renderCmdList,
+                                    SetModelViewTranslationCmd{
+                                        { -targetOffX, -targetOffY, 0.0f } });
+                            }
+                        }
+                        g_Weather.Draw(g_RenderBounds.GameWindowPosX, g_RenderBounds.GameWindowPosY);
+                    }
+
+                    DrawGameWindowText(true);
+                    DrawSmoothMonitorEffect();
+                }
+                else
+                {
+                    RenderAdd_DrawUntexturedQuad(
+                        g_renderCmdList,
+                        DrawUntexturedQuadCmd{ g_RenderBounds.GameWindowPosX,
+                                               g_RenderBounds.GameWindowPosY,
+                                               uint32_t(g_RenderBounds.GameWindowWidth),
+                                               uint32_t(g_RenderBounds.GameWindowHeight),
+                                               g_ColorBlack });
+
+                    g_FontManager.DrawA(
+                        3,
+                        "You are dead.",
+                        0,
+                        g_RenderBounds.GameWindowPosX + (g_RenderBounds.GameWindowWidth / 2) - 50,
+                        g_RenderBounds.GameWindowPosY + (g_RenderBounds.GameWindowHeight / 2) - 20);
+                }
             }
         }
     }
     g_OutOfRangeColor = 0;
     g_GrayedPixels = false;
+    m_LightPrePassDone = false;
     //UnuseShader();
 
     if (deathScreenTimer == 0u)
@@ -2339,8 +3980,30 @@ void CGameScreen::SelectObject()
     else if (m_GameScreenGump.Select() == nullptr)
     {
         CPoint2Di oldMouse = g_MouseManager.Position;
+        const bool smoothCam = IsSmoothCameraEnabled();
 
-        if (g_ConfigManager.GetUseScaling() && oldScale != 1.0f)
+        if (smoothCam)
+        {
+            float mappedX = static_cast<float>(oldMouse.X);
+            float mappedY = static_cast<float>(oldMouse.Y);
+            SmoothCameraMath::MapMouseToWorldDrawSpace(
+                static_cast<float>(oldMouse.X),
+                static_cast<float>(oldMouse.Y),
+                static_cast<float>(g_RenderBounds.GameWindowPosX),
+                static_cast<float>(g_RenderBounds.GameWindowPosY),
+                static_cast<float>(g_RenderBounds.GameWindowWidth),
+                static_cast<float>(g_RenderBounds.GameWindowHeight),
+                oldScale,
+                g_ConfigManager.GetUseScaling(),
+                m_SmoothCamFracX,
+                m_SmoothCamFracY,
+                mappedX,
+                mappedY);
+            g_MouseManager.Position.X = static_cast<int>(std::lround(mappedX));
+            g_MouseManager.Position.Y = static_cast<int>(std::lround(mappedY));
+        }
+        else if (g_ConfigManager.GetUseScaling() && oldScale != 1.0f &&
+                 g_RenderBounds.GameWindowWidth > 0 && g_RenderBounds.GameWindowHeight > 0)
         {
             const float scale = oldScale;
             const float px = (float)g_RenderBounds.GameWindowPosX;
@@ -2411,6 +4074,14 @@ void CGameScreen::SelectObject()
 // state is left stuck behind the overlay.
 static bool AssistantOverlay_WantsMouse()
 {
+    if (ModernHud_WantsMouse())
+    {
+        return true;
+    }
+    if (ImGui::GetCurrentContext() == nullptr)
+    {
+        return false;
+    }
     return AssistantWindow_IsVisible() && ImGui::GetIO().WantCaptureMouse;
 }
 #endif
@@ -2885,22 +4556,28 @@ void CGameScreen::OnMidMouseButtonScroll(bool up)
             return;
         }
 
+        if (!m_TargetZoomInitialized ||
+            std::fabs(g_GlobalScale - m_LastAppliedGlobalScale) > 1e-5f)
+        {
+            m_TargetGlobalScale = SmoothCameraMath::ClampZoomScale(g_GlobalScale);
+            m_TargetZoomInitialized = true;
+        }
+
         if (up)
         {
-            g_GlobalScale += 0.1f;
+            m_TargetGlobalScale += 0.1f;
         }
         else
         {
-            g_GlobalScale -= 0.1f;
+            m_TargetGlobalScale -= 0.1f;
         }
 
-        if (g_GlobalScale < 0.7f)
+        m_TargetGlobalScale = SmoothCameraMath::ClampZoomScale(m_TargetGlobalScale);
+
+        if (!IsSmoothCameraEnabled())
         {
-            g_GlobalScale = 0.7f;
-        }
-        else if (g_GlobalScale > 2.3f)
-        {
-            g_GlobalScale = 2.3f;
+            g_GlobalScale = m_TargetGlobalScale;
+            m_LastAppliedGlobalScale = g_GlobalScale;
         }
     }
 }
@@ -3134,6 +4811,36 @@ void CGameScreen::OnKeyDown(const KeyEvent &ev)
     else if (key == SDLK_Q && ctrlPressed)
     {
         g_GameConsole.ChangeConsoleMessage(false);
+    }
+
+    // MOD-020: Optional Contextual Interact (F) and WASD key conflict guard.
+    // Strictly gated by the null-safe chat / gump / Modern HUD / Assistant / modifier gate.
+    if (ev.scancode == SDL_SCANCODE_F)
+    {
+        const ModernInputGate::SafetyGateState gate =
+            CMouseManager::CaptureModernInputGateState();
+        if (CMouseManager::IsContextualInteractEnabled() &&
+            ModernInputGate::CanProcessModernGameplayInput(gate) &&
+            !g_ObjectInHand.Enabled)
+        {
+            if (!ev.repeat)
+            {
+                g_MouseManager.TryContextualInteract(g_Ticks);
+            }
+            return;
+        }
+    }
+    else if (
+        ev.scancode == SDL_SCANCODE_W || ev.scancode == SDL_SCANCODE_A ||
+        ev.scancode == SDL_SCANCODE_S || ev.scancode == SDL_SCANCODE_D)
+    {
+        const ModernInputGate::SafetyGateState gate =
+            CMouseManager::CaptureModernInputGateState();
+        if (CMouseManager::IsWasdEnabled() &&
+            ModernInputGate::CanProcessModernGameplayInput(gate))
+        {
+            return;
+        }
     }
 
     auto *macro = g_MacroManager.FindMacro(key, altPressed, ctrlPressed, shiftPressed);

@@ -53,6 +53,10 @@ enum RenderCommandType : uint8_t
     Cmd_PushDebugMarker,
     Cmd_PopDebugMarker,
 
+    // HD-2D pass host & depth-write mask control (MOD-007)
+    Cmd_DepthMask,
+    Cmd_CustomPass,
+
     RenderCommandType_Invalid = 0xff,
 };
 
@@ -112,6 +116,18 @@ struct DisableScissorCmd
     static constexpr RenderCommandType _type = RenderCommandType::Cmd_DisableScissor;
 };
 
+// Material binding flags for ADR-003 3-channel (_n / _e) shading (MOD-033).
+// Carried inside existing draw commands (no new RenderCommandType enum values,
+// keeping RenderDebug.cpp / XUO_DUMP_FRAME=1 switches 100% intact).
+enum RenderMaterialFlags : uint8_t
+{
+    RenderMaterial_None = 0,
+    RenderMaterial_HasNormal = (1u << 0),
+    RenderMaterial_HasEmissive = (1u << 1),
+    RenderMaterial_NormalDXT5nm = (1u << 2),
+    RenderMaterial_Explicit = (1u << 7),
+};
+
 struct DrawQuadCmd
 {
     static constexpr RenderCommandType _type = RenderCommandType::Cmd_DrawQuad;
@@ -129,6 +145,10 @@ struct DrawQuadCmd
                         // g_WorldObjectDepth by RenderAdd_DrawQuad)
     float v0 = 0.f;     // uv top offset in [0,1] - v spans [v0, v0+v]; used by
                         // the sliced animation bands (issue #285)
+    // Optional paired _n / _e handles (2D array or standalone 2D) & decode flags (MOD-033)
+    texture_handle_t normalTexture = RENDER_TEXTUREHANDLE_INVALID;
+    texture_handle_t emissiveTexture = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t materialFlags = RenderMaterial_None;
 };
 
 struct DrawCharacterSittingCmd
@@ -166,6 +186,10 @@ struct DrawLandTileCmd
     float u = 1.0f;      // uv scale of the tile inside the array layer
     float v = 1.0f;
     float depth = 0.f;   // world-pass isometric depth key
+    // Optional paired _n / _e handles (2D array or standalone 2D) & decode flags (MOD-033)
+    texture_handle_t normalTexture = RENDER_TEXTUREHANDLE_INVALID;
+    texture_handle_t emissiveTexture = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t materialFlags = RenderMaterial_None;
 };
 
 struct DrawShadowCmd
@@ -394,4 +418,21 @@ struct PushDebugMarkerCmd
 struct PopDebugMarkerCmd
 {
     static constexpr RenderCommandType _type = RenderCommandType::Cmd_PopDebugMarker;
+};
+
+using RenderCustomPassFn = void (*)(void *userData);
+
+struct DepthMaskCmd
+{
+    static constexpr RenderCommandType _type = RenderCommandType::Cmd_DepthMask;
+    bool writeEnabled = true;
+};
+
+struct CustomPassCmd
+{
+    static constexpr RenderCommandType _type = RenderCommandType::Cmd_CustomPass;
+    RenderCustomPassFn callback = nullptr;
+    void *userData = nullptr;
+    const char *label = nullptr; // Static label assumed valid until frame dump completes
+    bool invalidateState = true;
 };

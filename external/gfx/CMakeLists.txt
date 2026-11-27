@@ -15,6 +15,10 @@ set(EXTERNALGFX_SRC
     gfx.c
     glctx.c
     shaderbuilder.c
+    hd2d_post_tonemap.c
+    hd2d_post_dof.c
+    hd2d_particles.c
+    hd2d_upscale.c
     imgui/imgui.cpp
     imgui/imgui_demo.cpp
     imgui/imgui_draw.cpp
@@ -35,6 +39,11 @@ endif()
 # The DirectX11 backend is Windows-only (it includes <d3d11.h> unconditionally).
 if(WIN32)
     list(APPEND EXTERNALGFX_SRC imgui/imgui_impl_dx11.cpp)
+endif()
+
+# Native SDL_GPU ImGui backend (MOD-030 / ADR-001b; desktop builds only).
+if(NOT XUO_EMSC)
+    list(APPEND EXTERNALGFX_SRC imgui/imgui_impl_sdlgpu3.cpp)
 endif()
 
 add_library(${PROJECT_NAME} STATIC ${EXTERNALGFX_SRC} ${EXTERNALGFX_HEADERS})

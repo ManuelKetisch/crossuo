@@ -6,9 +6,17 @@
 #include "../Renderer/RenderAPI.h"
 #define RENDERER_INTERNAL
 #include "../Renderer/RenderInternal.h"
+#include "../Renderer/RenderBatch.h"
+#include "../Renderer/RenderTexture.h"
+#include "../Renderer/HD2DPassHost.h"
+#if defined(XUO_SDL_GPU)
+#include "GPU/RenderGPUDevice.h"
+#include "GPU/RenderGPUExecute.h"
+#endif
 #include "Debug/RenderDebug.h"
 #include "../Utility/PerfMarker.h"
 #include <external/gfx/gfx.h>
+#include <external/gfx/hd2d_upscale.h>
 
 // One-shot draw mode: the colorizer mode applies only to the draw that follows
 // its SetDrawMode command. Without the reset, a colored draw (text, hued
@@ -33,6 +41,107 @@
     }
 
 static std::deque<SetScissorCmd> s_ScissorList;
+
+// Implemented in RenderState.cpp (MOD-033: binds standalone 2D _n/_e and syncs
+// GL3 uMaterialParams for both 2D-array and standalone 2D HD draws).
+void RenderState_SetMaterialState(
+    RenderState *state,
+    TextureType textureType,
+    texture_handle_t normalTex,
+    texture_handle_t emissiveTex,
+    uint8_t materialFlags,
+    bool forced = false);
+
+static void BindDrawMaterialState(
+    RenderState *state,
+    TextureType texType,
+    texture_handle_t mainTex,
+    texture_handle_t cmdNormalTex,
+    texture_handle_t cmdEmissiveTex,
+    uint8_t cmdMaterialFlags)
+{
+    texture_handle_t normTex = RENDER_TEXTUREHANDLE_INVALID;
+    texture_handle_t emisTex = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t flags = RenderMaterial_None;
+
+    if (texType == TextureType::TextureType_Texture2DArray)
+    {
+        Render_GetPairedMaterialArrays(mainTex, normTex, emisTex);
+        if (normTex != RENDER_TEXTUREHANDLE_INVALID || emisTex != RENDER_TEXTUREHANDLE_INVALID)
+        {
+            if ((cmdMaterialFlags & RenderMaterial_Explicit) != 0u)
+            {
+                if ((cmdMaterialFlags & RenderMaterial_HasNormal) != 0u &&
+                    normTex != RENDER_TEXTUREHANDLE_INVALID)
+                {
+                    flags |= RenderMaterial_HasNormal;
+                    if ((cmdMaterialFlags & RenderMaterial_NormalDXT5nm) != 0u)
+                    {
+                        flags |= RenderMaterial_NormalDXT5nm;
+                    }
+                }
+                if ((cmdMaterialFlags & RenderMaterial_HasEmissive) != 0u &&
+                    emisTex != RENDER_TEXTUREHANDLE_INVALID)
+                {
+                    flags |= RenderMaterial_HasEmissive;
+                }
+            }
+            else
+            {
+                if (normTex != RENDER_TEXTUREHANDLE_INVALID)
+                {
+                    flags |= RenderMaterial_HasNormal;
+                    if (CRenderTexture::IsArrayNormalDxt5nm(mainTex))
+                    {
+                        flags |= RenderMaterial_NormalDXT5nm;
+                    }
+                }
+                if (emisTex != RENDER_TEXTUREHANDLE_INVALID)
+                {
+                    flags |= RenderMaterial_HasEmissive;
+                }
+            }
+        }
+        RenderState_SetMaterialArrays(state, mainTex, normTex, emisTex);
+        RenderState_SetMaterialState(state, texType, normTex, emisTex, flags);
+        return;
+    }
+
+    if (cmdNormalTex != RENDER_TEXTUREHANDLE_INVALID ||
+        cmdEmissiveTex != RENDER_TEXTUREHANDLE_INVALID ||
+        (cmdMaterialFlags & RenderMaterial_Explicit) != 0u)
+    {
+        normTex = cmdNormalTex;
+        emisTex = cmdEmissiveTex;
+        if (normTex != RENDER_TEXTUREHANDLE_INVALID &&
+            ((cmdMaterialFlags & RenderMaterial_HasNormal) != 0u ||
+             (cmdMaterialFlags & RenderMaterial_Explicit) == 0u))
+        {
+            flags |= RenderMaterial_HasNormal;
+            if ((cmdMaterialFlags & RenderMaterial_NormalDXT5nm) != 0u)
+            {
+                flags |= RenderMaterial_NormalDXT5nm;
+            }
+        }
+        if (emisTex != RENDER_TEXTUREHANDLE_INVALID &&
+            ((cmdMaterialFlags & RenderMaterial_HasEmissive) != 0u ||
+             (cmdMaterialFlags & RenderMaterial_Explicit) == 0u))
+        {
+            flags |= RenderMaterial_HasEmissive;
+        }
+    }
+    else
+    {
+        uint8_t lookupFlags = RenderMaterial_None;
+        if (CRenderTexture::LookupStandaloneMaterial(mainTex, normTex, emisTex, lookupFlags))
+        {
+            flags = uint8_t(lookupFlags & ~RenderMaterial_Explicit);
+        }
+    }
+    RenderState_SetTexture(state, TextureType::TextureType_Texture2D, mainTex);
+    RenderState_SetMaterialState(
+        state, TextureType::TextureType_Texture2D, normTex, emisTex, flags);
+}
 
 // Scissor boxes are authored in the coordinate space the caller draws in. Gump
 // item code draws gump-local, so while a gump pass is active every push has to
@@ -158,10 +267,28 @@ bool RenderDraw_DrawQuad(const DrawQuadCmd &cmd, RenderState *state)
 
     if (cmd.layer < 0)
     {
-        RenderState_SetTexture(state, TextureType::TextureType_Texture2D, cmd.texture);
+        BindDrawMaterialState(
+            state,
+            TextureType::TextureType_Texture2D,
+            cmd.texture,
+            cmd.normalTexture,
+            cmd.emissiveTexture,
+            cmd.materialFlags);
     }
-    // layer >= 0: cmd.texture is the art texture array, already bound to
-    // texture unit 1 for the sampler2DArray path
+    else
+    {
+        const texture_handle_t arrayTex =
+            (cmd.texture != RENDER_TEXTUREHANDLE_INVALID && Render_IsArtArrayTexture(cmd.texture))
+                ? cmd.texture
+                : Render_ArtArrayTexture();
+        BindDrawMaterialState(
+            state,
+            TextureType::TextureType_Texture2DArray,
+            arrayTex,
+            cmd.normalTexture,
+            cmd.emissiveTexture,
+            cmd.materialFlags);
+    }
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     const size_t vtxOffset = Render_UploadVertices(data, 4 * sizeof(GenericVertex));
@@ -222,6 +349,12 @@ bool RenderDraw_DrawRotatedQuad(const DrawRotatedQuadCmd &cmd, RenderState *stat
     model = glm::rotate(model, glm::radians(cmd.angle), glm::vec3(0.0f, 0.0f, 1.0f));
 
     RenderState_SetTexture(state, TextureType::TextureType_Texture2D, cmd.texture);
+    RenderState_SetMaterialState(
+        state,
+        TextureType::TextureType_Texture2D,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RenderMaterial_None);
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     const size_t vtxOffset = Render_UploadVertices(data, 4 * sizeof(GenericVertex));
@@ -326,7 +459,13 @@ bool RenderDraw_DrawCharacterSitting(const DrawCharacterSittingCmd &cmd, RenderS
         model = glm::translate(model, glm::vec3(state->modelTranslation[0], state->modelTranslation[1], state->modelTranslation[2]));
         model = glm::translate(model, glm::vec3(x, y, 0.0f));
 
-        RenderState_SetTexture(state, TextureType::TextureType_Texture2D, cmd.texture);
+        BindDrawMaterialState(
+            state,
+            TextureType::TextureType_Texture2D,
+            cmd.texture,
+            RENDER_TEXTUREHANDLE_INVALID,
+            RENDER_TEXTUREHANDLE_INVALID,
+            RenderMaterial_None);
         RenderState_SetupCachedState(state, model);
         RENDER_STATE_DUMP_BEFORE(state);
         const size_t vtxOffset = Render_UploadVertices(vertices, vertexCount * sizeof(GenericVertex));
@@ -414,10 +553,28 @@ bool RenderDraw_DrawLandTile(const DrawLandTileCmd &cmd, RenderState *state)
 
     if (cmd.layer < 0)
     {
-        RenderState_SetTexture(state, TextureType::TextureType_Texture2D, cmd.texture);
+        BindDrawMaterialState(
+            state,
+            TextureType::TextureType_Texture2D,
+            cmd.texture,
+            cmd.normalTexture,
+            cmd.emissiveTexture,
+            cmd.materialFlags);
     }
-    // layer >= 0: cmd.texture is the land texture array, already bound to
-    // texture unit 1 for the sampler2DArray path
+    else
+    {
+        const texture_handle_t arrayTex =
+            (cmd.texture != RENDER_TEXTUREHANDLE_INVALID && Render_IsArtArrayTexture(cmd.texture))
+                ? cmd.texture
+                : Render_ArtArrayTexture();
+        BindDrawMaterialState(
+            state,
+            TextureType::TextureType_Texture2DArray,
+            arrayTex,
+            cmd.normalTexture,
+            cmd.emissiveTexture,
+            cmd.materialFlags);
+    }
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     for (auto &v : vertices)
@@ -436,6 +593,25 @@ bool RenderDraw_DrawLandTile(const DrawLandTileCmd &cmd, RenderState *state)
 bool RenderDraw_DrawShadow(const DrawShadowCmd &cmd, RenderState *state)
 {
     ScopedPerfMarker(__FUNCTION__);
+    if (HD2DPassHost_IsActive())
+    {
+        // MOD-010: replaced by batched Pass 1b stencil-masked directional shadows + contact AO.
+        // Preserve caller blend post-condition cleanly with zero submitted draw calls.
+        if (cmd.keepBlend)
+        {
+            RenderState_SetBlend(
+                state,
+                true,
+                BlendFactor::BlendFactor_SrcAlpha,
+                BlendFactor::BlendFactor_OneMinusSrcAlpha,
+                BlendEquation::BlendEquation_Add);
+        }
+        else
+        {
+            RenderState_SetBlendEnabled(state, false);
+        }
+        return true;
+    }
     const auto width = (float)cmd.width;
     const auto height = cmd.height / 2.0f;
     const auto x = GLfloat(cmd.x);
@@ -468,6 +644,12 @@ bool RenderDraw_DrawShadow(const DrawShadowCmd &cmd, RenderState *state)
     model = glm::translate(model, glm::vec3(x, translateY, 0.0f));
 
     RenderState_SetTexture(state, TextureType::TextureType_Texture2D, cmd.texture);
+    RenderState_SetMaterialState(
+        state,
+        TextureType::TextureType_Texture2D,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RenderMaterial_None);
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     RenderState_SetBlend(
@@ -531,6 +713,12 @@ bool RenderDraw_DrawCircle(const DrawCircleCmd &cmd, RenderState *state)
     model = glm::translate(model, glm::vec3(cmd.x, cmd.y, 0.0f));
 
     RenderState_SetTexture(state, TextureType::TextureType_Texture2D, _whiteTex);
+    RenderState_SetMaterialState(
+        state,
+        TextureType::TextureType_Texture2D,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RenderMaterial_None);
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     const size_t vtxOffset = Render_UploadVertices(vertices, (segments + 1) * sizeof(GenericVertex));
@@ -564,6 +752,12 @@ bool RenderDraw_DrawUntexturedQuad(const DrawUntexturedQuadCmd &cmd, RenderState
     model = glm::translate(model, glm::vec3(cmd.x, cmd.y, 0.0f));
 
     RenderState_SetTexture(state, TextureType::TextureType_Texture2D, _whiteTex);
+    RenderState_SetMaterialState(
+        state,
+        TextureType::TextureType_Texture2D,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RenderMaterial_None);
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     const size_t vtxOffset = Render_UploadVertices(data, 4 * sizeof(GenericVertex));
@@ -602,6 +796,12 @@ bool RenderDraw_DrawLine(const DrawLineCmd &cmd, RenderState *state)
     model = glm::translate(model, glm::vec3(state->modelTranslation[0], state->modelTranslation[1], state->modelTranslation[2]));
 
     RenderState_SetTexture(state, TextureType::TextureType_Texture2D, _whiteTex);
+    RenderState_SetMaterialState(
+        state,
+        TextureType::TextureType_Texture2D,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RENDER_TEXTUREHANDLE_INVALID,
+        RenderMaterial_None);
     RenderState_SetupCachedState(state, model);
     RENDER_STATE_DUMP_BEFORE(state);
     const size_t vtxOffset = Render_UploadVertices(data, 2 * sizeof(GenericVertex));
@@ -701,6 +901,109 @@ bool RenderDraw_EnableDepthState(const EnableDepthStateCmd &, RenderState *state
     return RenderState_SetDepthEnabled(state, true);
 }
 
+bool RenderDraw_DepthMask(const DepthMaskCmd &cmd, RenderState *state)
+{
+    (void)state;
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return true;
+    }
+#endif
+    ScopedPerfMarker(__FUNCTION__);
+    GL_CHECK(glDepthMask(cmd.writeEnabled ? GL_TRUE : GL_FALSE));
+    return true;
+}
+
+bool RenderDraw_CustomPass(const CustomPassCmd &cmd, RenderState *state)
+{
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return true;
+    }
+#endif
+    ScopedPerfMarker(__FUNCTION__);
+    RenderBatch_Flush(state);
+    if (cmd.callback != nullptr)
+    {
+        cmd.callback(cmd.userData);
+    }
+    RenderBatch_Flush(state);
+    if (cmd.invalidateState)
+    {
+        GL_CHECK(glActiveTexture(GL_TEXTURE0));
+        const float savedOffscreenPixelScale =
+            (state != nullptr && state->framebuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+             state->framebuffer.handle != 0)
+                ? state->pixelScale
+                : 1.0f;
+        RenderState_InvalidateCache();
+        RenderState_FlushState(state);
+        if (state != nullptr)
+        {
+            if (state->framebuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+                state->framebuffer.handle != 0)
+            {
+                state->pixelScale = hd2d_pixel_scale_clamp(savedOffscreenPixelScale);
+            }
+            const int vpW = state->viewport.right - state->viewport.left;
+            const int vpH = state->viewport.sceneHeight;
+            if (vpW > 0 && vpH > 0)
+            {
+                const float ps = hd2d_pixel_scale_clamp(state->pixelScale);
+                if (state->framebuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+                    state->framebuffer.handle != 0)
+                {
+                    GL_CHECK(glViewport(
+                        int(state->viewportUniform[0]),
+                        int(state->viewportUniform[1]),
+                        hd2d_pixel_scale_round(vpW, ps),
+                        hd2d_pixel_scale_round(vpH, ps)));
+                }
+                else
+                {
+                    int physVp[4] = { 0, 0, 0, 0 };
+                    hd2d_pixel_scale_rect(
+                        state->viewport.left, state->viewport.bottom, vpW, vpH, ps, physVp);
+                    GL_CHECK(glViewport(physVp[0], physVp[1], physVp[2], physVp[3]));
+                }
+            }
+            // Re-apply scissor after glViewport is restored so Y-flip always reads the
+            // restored active-target viewport rather than any viewport left by the pass.
+            RenderState_SetScissor(
+                state,
+                state->scissor.enabled,
+                state->scissor.x,
+                state->scissor.y,
+                state->scissor.width,
+                state->scissor.height,
+                true);
+            if (state->pipeline.program == RENDER_SHADERPROGRAM_INVALID ||
+                state->pipeline.program == 0 ||
+                state->pipeline.program == (shaderprogram_handle_t)_pProg)
+            {
+                GL_CHECK(glUniformMatrix4fv(_uProjectionView, 1, GL_FALSE, state->projection));
+                GL_CHECK(glUniform2f(
+                    _uViewport, state->viewportUniform[0], state->viewportUniform[1]));
+                GL_CHECK(glUniform3f(
+                    _uCircleTrans,
+                    state->circleTrans[0],
+                    state->circleTrans[1],
+                    state->circleTrans[2]));
+                GL_CHECK(glUniform1fv(_uColors, 96, state->currentColors));
+            }
+        }
+        const texture_handle_t artArr = Render_ArtArrayTexture();
+        if (artArr != RENDER_TEXTUREHANDLE_INVALID && artArr != 0 &&
+            glctx_caps_get()->has_sampler_array)
+        {
+            RenderState_SetTexture(state, TextureType::TextureType_Texture2DArray, artArr, true);
+        }
+    }
+    return true;
+}
+
 bool RenderDraw_SetColorMask(const SetColorMaskCmd &cmd, RenderState *state)
 {
     return RenderState_SetColorMask(state, cmd.mask);
@@ -733,6 +1036,12 @@ bool RenderDraw_SetColorPalette(const SetColorPaletteCmd &cmd, RenderState *stat
 
 bool RenderDraw_ClearRT(const ClearRTCmd &cmd, RenderState *)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return true;
+    }
+#endif
     auto mask = (cmd.clearMask & ClearRT::ClearRT_Color) == ClearRT::ClearRT_Color ?
                     GL_COLOR_BUFFER_BIT :
                     0;
@@ -769,21 +1078,38 @@ bool RenderDraw_DisableShaderPipeline(const DisableShaderPipelineCmd &cmd, Rende
 
 bool RenderDraw_GetFrameBufferPixels(const GetFrameBufferPixelsCmd &cmd, RenderState *state)
 {
+    (void)state;
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return false;
+    }
+#endif
     const auto format = GL_UNSIGNED_BYTE;
-    const auto bpp = 4;
-    auto neededSize = (cmd.width * cmd.height) * bpp;
+    const size_t bpp = 4;
+    const size_t neededSize = size_t(cmd.width) * size_t(cmd.height) * bpp;
     assert(cmd.dataSize >= neededSize);
-    if (cmd.dataSize < neededSize)
+    if (cmd.data == nullptr || cmd.width == 0 || cmd.height == 0 || cmd.dataSize < neededSize)
     {
         return false;
     }
 
-    // game viewport isn't scaled, if the OS window is smaller than GameWindowPosY + GameWindowHeight, bottom will
-    // be negative by this difference
-    int needed_height = cmd.y + cmd.height;
-    int bottom = cmd.window_height - needed_height;
+    // Callers pass physical drawable coordinates (already scaled for Retina HiDPI
+    // in CScreenshotBuilder::GetScenePixels); flip Y from top-left to OpenGL bottom-left.
+    const int needed_height = cmd.y + int(cmd.height);
+    const int bottom = int(cmd.window_height) - needed_height;
 
-    glReadPixels(cmd.x, bottom, cmd.width, cmd.height, GL_RGBA, format, cmd.data);
+    GLint savedPackAlign = 4;
+    GL_CHECK(glGetIntegerv(GL_PACK_ALIGNMENT, &savedPackAlign));
+    if (savedPackAlign != 4)
+    {
+        GL_CHECK(glPixelStorei(GL_PACK_ALIGNMENT, 4));
+    }
+    GL_CHECK(glReadPixels(cmd.x, bottom, cmd.width, cmd.height, GL_RGBA, format, cmd.data));
+    if (savedPackAlign != 4)
+    {
+        GL_CHECK(glPixelStorei(GL_PACK_ALIGNMENT, savedPackAlign));
+    }
 
     return true;
 }
@@ -823,6 +1149,12 @@ bool RenderDraw_PopDebugMarker(const PopDebugMarkerCmd &cmd, RenderState *state)
 
 bool RenderDraw_Execute(RenderCmdList *cmdList)
 {
+#if defined(XUO_SDL_GPU)
+    if (Render_IsGPUBackend())
+    {
+        return RenderGPUExecute_Execute(cmdList);
+    }
+#endif
     if (cmdList->immediateMode)
     {
         return false;
@@ -879,6 +1211,8 @@ bool RenderDraw_Execute(RenderCmdList *cmdList)
             MATCH_CASE_DRAW(GetFrameBufferPixels, cmd, &cmdList->state)
             MATCH_CASE_DRAW(PushDebugMarker, cmd, &cmdList->state)
             MATCH_CASE_DRAW(PopDebugMarker, cmd, &cmdList->state)
+            MATCH_CASE_DRAW(DepthMask, cmd, &cmdList->state)
+            MATCH_CASE_DRAW(CustomPass, cmd, &cmdList->state)
 
             default:
                 assert(false);
