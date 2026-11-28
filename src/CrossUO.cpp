@@ -176,6 +176,9 @@
 #include "Gumps/GumpTextEntryDialog.h"
 #include "Gumps/GumpTip.h"
 #include "Gumps/GumpWorldMap.h"
+#if defined(XUO_ASSISTANT)
+#include "Assistant/ui/mapwindow.h"
+#endif
 #include "Gumps/GumpProperty.h"
 #include "Gumps/GumpPropertyIcon.h"
 
@@ -6338,6 +6341,14 @@ void CGame::OpenMinimap()
 
 void CGame::OpenWorldMap()
 {
+#if defined(XUO_ASSISTANT)
+    if (g_Config.AssistantEnabled)
+    {
+        g_GumpManager.CloseGump(0, 0, GT_WORLD_MAP);
+        xuoassist::MapWindow_Open();
+        return;
+    }
+#endif
     int x = g_ConfigManager.GameWindowX + (g_ConfigManager.GameWindowWidth / 2) - 200;
     int y = g_ConfigManager.GameWindowY + (g_ConfigManager.GameWindowHeight / 2) - 150;
 

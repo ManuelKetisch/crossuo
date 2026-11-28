@@ -3,10 +3,8 @@
 
 #include "../GameWindow.h" // GetDisplaySize
 #include "GumpWorldMap.h"
+#include "AtlasPlaces.h"
 #include <algorithm>
-#include <array>
-#include <map>
-#include <tuple>
 #include <common/utils.h>
 #include <cstdint>
 #include <external/zlib_amalg.h> // crc32 (whole-file running checksum)
@@ -18,10 +16,9 @@
 #include "../Managers/ColorManager.h"
 #include "../Managers/ConfigManager.h"
 #include "../Managers/MapManager.h"
-#include "../Managers/GumpManager.h"
-#include "../Network/ModernProtocol.h"
 #include "../SelectedObject.h"
 #include "../ToolTip.h"
+#include "../Sprite.h"
 #include "../Managers/MouseManager.h"
 #include "../GameObjects/GamePlayer.h"
 #include "../Renderer/RenderAPI.h"
@@ -32,57 +29,14 @@ namespace
 constexpr int MapLeft = 8;
 constexpr int MapTop = 32;
 constexpr int MapInset = 16;
-constexpr int MarkerRadius = 5;
+constexpr int MarkerRadius = 11;
 constexpr int LayersMenuX = 160;
 constexpr int LayersMenuWidth = 152;
 constexpr int LayerRowHeight = 21;
 
-struct AtlasLayerStyle
-{
-    const char *Name;
-    float4 Color;
-};
-
-const AtlasLayerStyle Layers[] = {
-    { "Banks", { 1.00f, 0.81f, 0.27f, 1.0f } },
-    { "Weapons & armor", { 0.99f, 0.48f, 0.39f, 1.0f } },
-    { "Magic shops", { 0.81f, 0.59f, 1.00f, 1.0f } },
-    { "Healers", { 1.00f, 0.70f, 0.76f, 1.0f } },
-    { "Inns", { 0.46f, 0.74f, 1.00f, 1.0f } },
-    { "Stables", { 1.00f, 0.66f, 0.35f, 1.0f } },
-    { "Other shops", { 0.72f, 0.78f, 0.84f, 1.0f } },
-    { "Ore discoveries", { 0.40f, 0.92f, 1.00f, 1.0f } },
-    { "Wood discoveries", { 0.59f, 0.94f, 0.44f, 1.0f } },
-};
-constexpr size_t OreLayer = 7;
-constexpr size_t WoodLayer = 8;
-constexpr size_t LayerCount = sizeof(Layers) / sizeof(Layers[0]);
-
-struct MarkerPosition
-{
-    uint16_t X;
-    uint16_t Y;
-    uint8_t Layer;
-
-    bool operator<(const MarkerPosition &other) const
-    {
-        return std::tie(X, Y, Layer) < std::tie(other.X, other.Y, other.Layer);
-    }
-};
-
-std::array<std::map<MarkerPosition, wstr_t>, MAX_MAPS_COUNT> s_Markers;
-
 bool LayerVisible(size_t layer)
 {
     return (g_ConfigManager.AtlasLayers & (1u << layer)) != 0;
-}
-
-void RedrawAtlas()
-{
-    if (auto *gump = g_GumpManager.GetGump(0, 0, GT_WORLD_MAP))
-    {
-        gump->WantRedraw = true;
-    }
 }
 
 void DrawMarkerRect(int x, int y, uint32_t width, uint32_t height, const float4 &color)
@@ -91,35 +45,24 @@ void DrawMarkerRect(int x, int y, uint32_t width, uint32_t height, const float4 
     RenderAdd_DrawUntexturedQuad(g_renderCmdList, DrawUntexturedQuadCmd{ x, y, width, height });
 }
 
-void DrawMarker(int x, int y, size_t layer)
+void DrawMarker(int x, int y, uint16_t graphic)
 {
-    const auto &color = Layers[layer].Color;
-    if (layer == OreLayer)
+    const auto *sprite = g_Game.ExecuteStaticArt(graphic);
+    if (sprite == nullptr || sprite->Texture == nullptr || sprite->Width == 0 || sprite->Height == 0)
     {
-        for (int dy = -4; dy <= 4; ++dy)
-        {
-            const int radius = 4 - std::abs(dy);
-            DrawMarkerRect(x - radius, y + dy, radius * 2 + 1, 1, g_ColorBlack);
-        }
-        for (int dy = -2; dy <= 2; ++dy)
-        {
-            const int radius = 2 - std::abs(dy);
-            DrawMarkerRect(x - radius, y + dy, radius * 2 + 1, 1, color);
-        }
+        return;
     }
-    else if (layer == WoodLayer)
-    {
-        DrawMarkerRect(x - 4, y - 4, 9, 6, g_ColorBlack);
-        DrawMarkerRect(x - 2, y + 2, 5, 3, g_ColorBlack);
-        DrawMarkerRect(x - 3, y - 3, 7, 4, color);
-        DrawMarkerRect(x - 1, y + 1, 3, 3, color);
-    }
-    else
-    {
-        DrawMarkerRect(x - 4, y - 4, 9, 9, g_ColorBlack);
-        DrawMarkerRect(x - 3, y - 3, 7, 7, color);
-    }
+
+    const int extent = 2 * MarkerRadius;
+    const int largest = std::max(sprite->Width, sprite->Height);
+    const auto width = static_cast<uint32_t>(std::max(1, sprite->Width * extent / largest));
+    const auto height = static_cast<uint32_t>(std::max(1, sprite->Height * extent / largest));
+    RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{ SDM_NO_COLOR });
+    RenderAdd_DrawQuad(g_renderCmdList, DrawQuadCmd{
+        sprite->Texture->Texture, x - static_cast<int>(width) / 2,
+        y - static_cast<int>(height) / 2, width, height, 1.f, 1.f, g_ColorWhite });
 }
+
 }
 
 const int m_Scales[7] = { 1, 1, 1, 2, 4, 6, 10 };
@@ -141,66 +84,6 @@ public:
         m_Atlas.DrawOverlay();
     }
 };
-
-void CGumpWorldMap::ReceiveMarkers(uint8_t op, const uint8_t *payload, size_t size)
-{
-    if (op != ModernProtocol::Op_Atlas || !ModernProtocol::HasCap(ModernProtocol::Cap_Atlas))
-    {
-        return;
-    }
-
-    // Validate each complete batch before applying it to the current character's map.
-    constexpr size_t FixedSize = 7;
-    struct ReceivedMarker
-    {
-        uint8_t Facet;
-        MarkerPosition Position;
-        wstr_t Label;
-    };
-    std::vector<ReceivedMarker> markers;
-    while (size >= FixedSize)
-    {
-        const uint8_t layer = payload[0];
-        const uint8_t facet = payload[1];
-        const uint16_t x = ModernProtocol::ReadU16BE(payload + 2);
-        const uint16_t y = ModernProtocol::ReadU16BE(payload + 4);
-        const size_t labelSize = payload[6];
-        if (layer >= LayerCount || facet >= s_Markers.size() || labelSize == 0 ||
-            labelSize > 63 || labelSize > size - FixedSize)
-        {
-            return;
-        }
-
-        const uint8_t *label = payload + FixedSize;
-        if (std::any_of(label, label + labelSize, [](uint8_t c) { return c < 32 || c > 126; }))
-        {
-            return;
-        }
-        markers.push_back({ facet, { x, y, layer }, wstr_t(label, label + labelSize) });
-        const size_t recordSize = FixedSize + labelSize;
-        size -= recordSize;
-        payload += recordSize;
-    }
-    if (size != 0)
-    {
-        return;
-    }
-
-    for (auto &marker : markers)
-    {
-        s_Markers[marker.Facet][marker.Position] = std::move(marker.Label);
-    }
-    RedrawAtlas();
-}
-
-void CGumpWorldMap::ClearMarkers()
-{
-    for (auto &facet : s_Markers)
-    {
-        facet.clear();
-    }
-    RedrawAtlas();
-}
 
 CGumpWorldMap::CGumpWorldMap(short x, short y)
     : CGump(GT_WORLD_MAP, 0, x, y)
@@ -291,16 +174,19 @@ CGumpWorldMap::CGumpWorldMap(short x, short y)
     m_LayersToggle->SetTextParameters(3, astr_t("Layers"), 0x03B2, STP_RIGHT_CENTER);
 
     m_LayersMenu = static_cast<CGUIDataBox *>(Add(new CGUIDataBox()));
-    const int menuHeight = LayerCount * LayerRowHeight + 16;
+    const int menuHeight = Atlas::Layers().size() * LayerRowHeight + 16;
     m_LayersMenu->Add(new CGUIResizepic(0, 0x0A3C, LayersMenuX, 24, LayersMenuWidth, menuHeight));
     m_LayersMenu->Add(new CGUIHitBox(0, LayersMenuX, 24, LayersMenuWidth, menuHeight));
-    for (size_t layer = 0; layer < LayerCount; ++layer)
+    for (size_t layer = 0; layer < Atlas::Layers().size(); ++layer)
     {
         auto *checkbox = static_cast<CGUICheckbox *>(m_LayersMenu->Add(new CGUICheckbox(
             ID_GWM_LAYER_FIRST + layer, 0x00D2, 0x00D3, 0x00D2,
             LayersMenuX + 11, 32 + static_cast<int>(layer) * LayerRowHeight)));
-        checkbox->SetTextParameters(3, astr_t(Layers[layer].Name), 0x03B2, STP_RIGHT_CENTER);
+        checkbox->SetTextParameters(3, astr_t(Atlas::Layers()[layer].Name), 0x03B2, STP_RIGHT_CENTER);
         checkbox->Checked = LayerVisible(layer);
+        m_LayersMenu->Add(new CGUITilepicScaled(
+            Atlas::Layers()[layer].Graphic, 0, LayersMenuX + LayersMenuWidth - 27,
+            34 + static_cast<int>(layer) * LayerRowHeight, 15, 15));
     }
     SetLayersMenuVisible(false);
 }
@@ -759,14 +645,14 @@ void CGumpWorldMap::DrawOverlay() const
     const int facet = GetCurrentMap();
     const int left = MapLeft + m_MapData->OffsetX;
     const int top = MapTop + m_MapData->OffsetY;
-    for (const auto &marker : s_Markers[facet])
+    for (const auto &marker : Atlas::ServerMarkers(facet))
     {
         const auto &position = marker.first;
         const int x = left + ScaleCoordinate(position.X);
         const int y = top + ScaleCoordinate(position.Y);
         if (LayerVisible(position.Layer) && MarkerInsideMap(x, y))
         {
-            DrawMarker(x, y, position.Layer);
+            DrawMarker(x, y, Atlas::MarkerGraphic(position.Layer, marker.second));
         }
     }
 
@@ -795,7 +681,7 @@ void CGumpWorldMap::InitToolTip()
     const int top = MapTop + m_MapData->OffsetY;
     wstr_t label;
     int nearest = MarkerRadius * MarkerRadius + 1;
-    for (const auto &marker : s_Markers[GetCurrentMap()])
+    for (const auto &marker : Atlas::ServerMarkers(GetCurrentMap()))
     {
         const auto &position = marker.first;
         const auto &name = marker.second;
@@ -1002,7 +888,7 @@ void CGumpWorldMap::GUMP_CHECKBOX_EVENT_C
         SetLayersMenuVisible(state);
     }
     else if (serial >= ID_GWM_LAYER_FIRST &&
-             serial < ID_GWM_LAYER_FIRST + static_cast<int>(LayerCount))
+             serial < ID_GWM_LAYER_FIRST + static_cast<int>(Atlas::Layers().size()))
     {
         const auto bit = static_cast<uint16_t>(1u << (serial - ID_GWM_LAYER_FIRST));
         if (state)

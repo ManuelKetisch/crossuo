@@ -858,11 +858,6 @@ void AssistantUI_Draw(bool *open, uint32_t sessionStartTicks)
     // draw pass, so it hides with the assistant shell (the lines stay; the
     // packet handlers keep running - only the pixels are gated)
     ScriptTextWindow_Draw();
-    // the secondary windows: the Map (radar + overlays + context menu), its
-    // settings form, the Object Inspector sections and the Text Dialog -
-    // each gated by its own open flag, viewport-safe like the shell
-    MapWindow_Draw(&g_AssistantMapOpen);
-    MapSettings_Draw();
     InspectorWindow_Draw();
     TextDialog_Draw();
 }

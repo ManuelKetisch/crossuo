@@ -88,6 +88,7 @@ CLIENT_MAP_CHARACTER_TYPE AssMap_GetCharacterType(const uint32_t &serial)
 void CMapSettings::Copy(const CMapSettings &settings)
 {
     ShowStatics = settings.ShowStatics;
+    XRayStatics = settings.XRayStatics;
     ApplyAltitude = settings.ApplyAltitude;
     AltitudeOnly = settings.AltitudeOnly;
     SmoothImage = settings.SmoothImage;
@@ -144,7 +145,7 @@ void CMapSettings::Copy(const CMapSettings &settings)
 // window's explicit facet selection. withStatics=false keeps the block
 // land-only (the ShowStatics toggle).
 static void GetRadarMapBlockForMap(
-    int map, int blockX, int blockY, bool withStatics, RADAR_MAP_BLOCK &mb)
+    int map, int blockX, int blockY, bool withStatics, bool xray, RADAR_MAP_BLOCK &mb)
 {
     CIndexMap *indexMap = ::g_MapManager.GetIndex(map, blockX, blockY);
     if (indexMap == nullptr || !indexMap->HasMapBlock())
@@ -159,7 +160,11 @@ static void GetRadarMapBlockForMap(
             return; // block bytes not servable right now (web)
         }
     #else
-        MAP_BLOCK *pmb = (MAP_BLOCK *)indexMap->MapAddress;
+        const MAP_BLOCK *pmb = (const MAP_BLOCK *)indexMap->MapAddress;
+        if (pmb == nullptr)
+        {
+            return;
+        }
     #endif
     for (int x = 0; x < 8; x++)
     {
@@ -174,19 +179,22 @@ static void GetRadarMapBlockForMap(
         }
     }
 
-    STATICS_BLOCK *sb =
-        withStatics ? (STATICS_BLOCK *)indexMap->StaticAddress : nullptr;
+    const STATICS_BLOCK *sb = withStatics || xray ? vfs_index_statics_block(indexMap) : nullptr;
     if (sb != nullptr)
     {
         int count = indexMap->StaticCount;
 
         for (int c = 0; c < count; c++)
         {
-            if ((sb->Color != 0u) && sb->Color != 0xFFFF &&
-                !CRenderStaticObject::IsNoDrawTile(sb->Color))
+            if (sb->Color != 0u && sb->Color != 0xFFFF &&
+                sb->X < 8 && sb->Y < 8 && !CRenderStaticObject::IsNoDrawTile(sb->Color))
             {
                 RADAR_MAP_CELLS &outCell = mb.Cells[sb->X][sb->Y];
-                if (outCell.Z <= sb->Z)
+                const auto landZ = pmb->Cells[sb->Y * 8 + sb->X].Z;
+                const bool show = xray
+                    ? sb->Z < landZ && (outCell.IsLand != 0 || outCell.Z <= sb->Z)
+                    : outCell.Z <= sb->Z;
+                if (show)
                 {
                     outCell.Graphic = sb->Color;
                     outCell.Hue = sb->Hue;
@@ -252,6 +260,7 @@ int s_TexHeight = 0;
 vector<ImTextureData *> s_Retired;
 
 uint64_t s_Hash = 0;
+XA_MAP_VIEW s_RenderedView;
 uint32_t s_LastBuildTick = 0;
 bool s_Invalidated = false;
 
@@ -289,7 +298,7 @@ uint32_t SampleTile(int map, int x, int y)
         s_Memo.BlockY = blockY;
         s_Memo.Block = RADAR_MAP_BLOCK{};
         GetRadarMapBlockForMap(
-            map, blockX, blockY, g_MapSettings.ShowStatics, s_Memo.Block);
+            map, blockX, blockY, g_MapSettings.ShowStatics, g_MapSettings.XRayStatics, s_Memo.Block);
         s_Memo.Valid = true;
     }
 
@@ -380,7 +389,8 @@ void RebuildPixels(const XA_MAP_VIEW &view)
 
 } // namespace
 
-ImTextureRef AssMap_RadarTexture(int width, int height, const XA_MAP_VIEW &view)
+ImTextureRef AssMap_RadarTexture(
+    int width, int height, const XA_MAP_VIEW &view, XA_MAP_VIEW &renderedView)
 {
     if (ImGui::GetCurrentContext() == nullptr)
     {
@@ -436,19 +446,22 @@ ImTextureRef AssMap_RadarTexture(int width, int height, const XA_MAP_VIEW &view)
     hash = fnv1a(hash, &view.Scale, sizeof(view.Scale));
     hash = fnv1a(hash, &view.Rotated, sizeof(view.Rotated));
     const bool statics = g_MapSettings.ShowStatics;
+    const bool xray = g_MapSettings.XRayStatics;
     const bool altitude = g_MapSettings.ApplyAltitude;
     const bool altitudeOnly = g_MapSettings.AltitudeOnly;
     hash = fnv1a(hash, &statics, sizeof(statics));
+    hash = fnv1a(hash, &xray, sizeof(xray));
     hash = fnv1a(hash, &altitude, sizeof(altitude));
     hash = fnv1a(hash, &altitudeOnly, sizeof(altitudeOnly));
 
     if (hash != s_Hash || s_Invalidated)
     {
-        s_Invalidated = false;
-        if ((g_Ticks - s_LastBuildTick) >= REBUILD_INTERVAL)
+        if (s_Hash == 0 || s_Invalidated || (g_Ticks - s_LastBuildTick) >= REBUILD_INTERVAL)
         {
+            s_Invalidated = false;
             s_LastBuildTick = g_Ticks;
             s_Hash = hash;
+            s_RenderedView = view;
             s_Memo.Valid = false;
             RebuildPixels(view);
             if (s_Tex->Status == ImTextureStatus_WantCreate)
@@ -456,6 +469,7 @@ ImTextureRef AssMap_RadarTexture(int width, int height, const XA_MAP_VIEW &view)
                 // first frame of this texture: the create upload carries the
                 // pixels - do NOT downgrade the status (the backend asserts
                 // if a texture is never created)
+                renderedView = s_RenderedView;
                 return s_Tex->GetTexRef();
             }
             // one full-texture upload (ImTextureData::Updates, ImGui 1.92)
@@ -470,6 +484,7 @@ ImTextureRef AssMap_RadarTexture(int width, int height, const XA_MAP_VIEW &view)
         }
     }
 
+    renderedView = s_RenderedView;
     return s_Tex->GetTexRef();
 }
 

@@ -4,6 +4,7 @@
 #define LOGGER_MODULE Assistant
 
 #include "AssistantWindow.h"
+#include "ui/mapwindow.h"
 #include "AssistantWindow_rules.h"
 #include "ModernHudHost.h"
 
@@ -642,6 +643,8 @@ void AssistantWindow_DrawOverlay()
     {
         xuoassist::ItemCounters_DrawHUD();
         xuoassist::AssistantUI_Draw(&s_visible, s_sessionStartTicks);
+        xuoassist::MapWindow_Draw(&xuoassist::g_AssistantMapOpen);
+        xuoassist::MapSettings_Draw();
     }
     if (ModernHud_IsActive())
     {

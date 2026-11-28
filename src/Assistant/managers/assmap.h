@@ -105,7 +105,8 @@ struct XA_MAP_VIEW
 //     backend teardown reclaims the GL name;
 //   - AssMap_AfterImGuiShutdown frees the CPU pixels AFTER the context is
 //     gone (called from AssistantWindow next to Icons_Shutdown).
-ImTextureRef AssMap_RadarTexture(int width, int height, const XA_MAP_VIEW &view);
+ImTextureRef AssMap_RadarTexture(
+    int width, int height, const XA_MAP_VIEW &view, XA_MAP_VIEW &renderedView);
 
 // Marks the cached pixels stale (the next texture call rebuilds). Used on
 // facet/statics/altitude changes even when the content hash would agree.

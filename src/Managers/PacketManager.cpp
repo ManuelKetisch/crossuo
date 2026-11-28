@@ -25,7 +25,7 @@
 #include "MapManager.h"
 #include "Walker/WalkData.h"
 #include "Waypoints.h"
-#include "../Gumps/GumpWorldMap.h"
+#include "../Gumps/AtlasPlaces.h"
 #include "ConnectionManager.h"
 #include "ChatManager.h"
 #include "SoundManager.h" // g_SoundManager (stop-music command)
@@ -879,7 +879,11 @@ static void EnsureCombatEventProtocolHandlersInstalled()
 
         if ((info.RevokedCapFlags & ModernProtocol::Cap_Atlas) != 0ULL)
         {
-            CGumpWorldMap::ClearMarkers();
+            Atlas::ClearServerMarkers();
+        }
+        if ((info.RevokedCapFlags & ModernProtocol::Cap_AtlasFeatures) != 0ULL)
+        {
+            Atlas::ClearParty();
         }
 
 #if defined(XUO_ASSISTANT)
@@ -892,7 +896,8 @@ static void EnsureCombatEventProtocolHandlersInstalled()
 
     ModernProtocol::RegisterHandler(
         ModernProtocol::Op_CombatEvent, HandleModernProtocolCombatEvent);
-    ModernProtocol::RegisterHandler(ModernProtocol::Op_Atlas, CGumpWorldMap::ReceiveMarkers);
+    ModernProtocol::RegisterHandler(ModernProtocol::Op_Atlas, Atlas::ReceiveMarkers);
+    ModernProtocol::RegisterHandler(ModernProtocol::Op_AtlasParty, Atlas::ReceiveParty);
 }
 
 } // namespace
@@ -1376,7 +1381,8 @@ PACKET_HANDLER(EnterWorld)
     g_ObjectPropertiesManager.ClearAll();
     g_CombatTextManager.Clear();
     g_Game.ClearWorld();
-    CGumpWorldMap::ClearMarkers();
+    Atlas::ClearServerMarkers();
+    Atlas::ClearParty();
 
     g_World = new CGameWorld(serial);
 

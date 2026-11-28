@@ -19,6 +19,8 @@ void MapWindow_Draw(bool *open);
 
 // TabMain::OpenMap / OIPMT_OPEN_MAP / ShowOnLogin.
 void MapWindow_Open();
+void MapWindow_Locate(int facet, int x, int y);
+void MapWindow_Follow(uint32_t serial);
 
 // The window visibility flag (assistantui.cpp draws the window while the
 // assistant is visible, gated by this).

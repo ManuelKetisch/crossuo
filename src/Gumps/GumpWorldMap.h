@@ -93,9 +93,6 @@ public:
 
     void UpdateSize();
 
-    static void ReceiveMarkers(uint8_t op, const uint8_t *payload, size_t size);
-    static void ClearMarkers();
-
     virtual bool CanBeDisplayed() override { return Called; }
     virtual void GenerateFrame() override;
     virtual void PrepareContent() override;

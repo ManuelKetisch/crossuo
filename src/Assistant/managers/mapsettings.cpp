@@ -82,6 +82,7 @@ void CMapSettings::Load()
     load_int(ini, "window_height", &WindowHeight);
 
     load_bool(ini, "show_statics", &ShowStatics);
+    load_bool(ini, "xray_statics", &XRayStatics);
     load_bool(ini, "apply_altitude", &ApplyAltitude);
     load_bool(ini, "altitude_only", &AltitudeOnly);
     load_bool(ini, "smooth_image", &SmoothImage);
@@ -143,6 +144,7 @@ void CMapSettings::Save() const
     set_int(ini, "window_height", WindowHeight);
 
     set_bool(ini, "show_statics", ShowStatics);
+    set_bool(ini, "xray_statics", XRayStatics);
     set_bool(ini, "apply_altitude", ApplyAltitude);
     set_bool(ini, "altitude_only", AltitudeOnly);
     set_bool(ini, "smooth_image", SmoothImage);

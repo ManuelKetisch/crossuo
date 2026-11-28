@@ -7,6 +7,7 @@
 #define LOGGER_MODULE Assistant
 
 #include "mapwindow.h"
+#include "atlas_tools.h"
 
 #if defined(XUO_ASSISTANT)
 
@@ -22,6 +23,10 @@
 #include "../managers/assmap.h"
 #include "../managers/guildmanager.h"
 #include "../core/world.h"
+#include "Gumps/AtlasPlaces.h"
+#include "CrossUO.h"
+#include <algorithm>
+#include <cmath>
 #include "Party.h" // ::g_Party (shared party data)
 #include "Managers/Waypoints.h"
 #include "widgets.h"
@@ -38,7 +43,12 @@ constexpr float MAP_WINDOW_DEFAULT_HEIGHT = 415.0f;
 // m_CurrentWorldCoordinates initial value
 int s_CenterX = 507;
 int s_CenterY = 840;
-bool s_CenterValid = false; // becomes true on the first pan/follow update
+bool s_CenterValid = false;
+bool s_FitFacet = false;
+bool s_Compact = false;
+uint32_t s_FollowMember = 0;
+CPoint2Di s_ContextPoint;
+bool s_ContextOnMap = false;
 
 // the drag-pan state
 bool s_Panning = false;
@@ -75,6 +85,40 @@ void MapWindow_Open()
     g_AssistantMapOpen = true;
 }
 
+void MapWindow_Locate(int facet, int x, int y)
+{
+    if (facet < 0 || facet >= MAX_MAPS_COUNT)
+    {
+        return;
+    }
+    s_FitFacet = false;
+    s_FollowMember = 0;
+    g_MapSettings.Facet = static_cast<uint32_t>(facet);
+    g_MapSettings.FollowPlayer = false;
+    s_CenterX = std::max(0, std::min(x, g_MapSize[facet].Width - 1));
+    s_CenterY = std::max(0, std::min(y, g_MapSize[facet].Height - 1));
+    s_CenterValid = true;
+    AssMap_Invalidate();
+    MapWindow_Open();
+}
+
+void MapWindow_Follow(uint32_t serial)
+{
+    if (serial == g_PlayerSerial)
+    {
+        s_FollowMember = 0;
+        g_MapSettings.Facet = 0xFFFFFFFF;
+        g_MapSettings.FollowPlayer = true;
+    }
+    else if (serial != 0 && g_Party.Contains(serial))
+    {
+        s_FollowMember = serial;
+        g_MapSettings.FollowPlayer = false;
+    }
+    s_FitFacet = false;
+    MapWindow_Open();
+}
+
 // The window geometry attributes (Map.ini window_x/y/width/height) stay in
 // the format and are honored for the first placement below; ongoing geometry
 // lives in the ImGui window ini like every other assistant window (the
@@ -85,6 +129,10 @@ void MapWindow_Shutdown()
     s_Panning = false;
     s_CenterValid = false;
     s_TrackActive = false;
+    s_FitFacet = false;
+    s_Compact = false;
+    s_FollowMember = 0;
+    AtlasTools_Reset();
     s_Overlays.clear();
     AssMap_Shutdown(); // drop the radar block memo + hash (idempotent)
     MapSettings_Shutdown();
@@ -151,6 +199,7 @@ bool g_AssistantMapOpen = false;
 
 void MapWindow_Draw(bool *open)
 {
+    AtlasTools_ObserveStructures();
     if (open != nullptr && !*open)
     {
         return;
@@ -170,11 +219,48 @@ void MapWindow_Draw(bool *open)
             ImGuiCond_Once);
     }
 
-    if (!ImGui::Begin("Map", open))
+    const ImGuiWindowFlags windowFlags = s_Compact
+        ? ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar
+        : ImGuiWindowFlags_None;
+    if (!ImGui::Begin("Atlas###AssistantMap", open, windowFlags))
     {
         ImGui::End();
         ImGui::PopStyleVar();
         return;
+    }
+
+    if (!s_Compact)
+    {
+        if (ImGui::Button("Places"))
+        {
+            AtlasTools_OpenPlaces();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Layers"))
+        {
+            ImGui::OpenPopup("Atlas layers");
+        }
+        if (ImGui::BeginPopup("Atlas layers"))
+        {
+            AtlasTools_DrawLayers();
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("View"))
+        {
+            s_ContextOnMap = false;
+            ImGui::OpenPopup("Atlas view");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Follow me"))
+        {
+            MapWindow_Follow(g_PlayerSerial);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(s_FitFacet ? "Exit overview" : "Fit facet"))
+        {
+            s_FitFacet = !s_FitFacet;
+        }
     }
 
     const ImVec2 canvasTopLeft = ImGui::GetCursorScreenPos();
@@ -183,7 +269,7 @@ void MapWindow_Draw(bool *open)
     const int height = canvasSize.y < 32.0f ? 32 : (int)canvasSize.y;
     const int halfW = width / 2;
     const int halfH = height / 2;
-    const float scale = MapSettings_Scale();
+    float scale = MapSettings_Scale();
 
     // the selected facet: 0xFFFFFFFF follows the client
     int map = (int)g_CurrentMap;
@@ -193,28 +279,66 @@ void MapWindow_Draw(bool *open)
         map = (int)facet;
     }
 
-    // follow: player-locked center, current facet only
     CPlayer *player = g_Player;
-    const bool following =
-        (g_World != nullptr && player != nullptr && g_MapSettings.FollowPlayer &&
-         facet == 0xFFFFFFFF);
-    if (following)
+    const bool followingPlayer = !s_FitFacet && player && g_MapSettings.FollowPlayer &&
+        (facet == 0xFFFFFFFF || map == g_CurrentMap);
+    bool followingMember = false;
+    if (!s_FitFacet && s_FollowMember != 0)
+    {
+        if (!g_Party.Contains(s_FollowMember))
+        {
+            s_FollowMember = 0;
+        }
+        else
+        {
+            for (auto &member : g_Party.Member)
+            {
+                if (member.Serial != s_FollowMember)
+                {
+                    continue;
+                }
+                auto *character = g_World ? g_World->FindWorldCharacter(member.Serial) : nullptr;
+                if (character)
+                {
+                    map = character->MapIndex;
+                    s_CenterX = character->GetX();
+                    s_CenterY = character->GetY();
+                    followingMember = true;
+                }
+                else if (member.X != 0 || member.Y != 0)
+                {
+                    map = member.MapIndex;
+                    s_CenterX = member.X;
+                    s_CenterY = member.Y;
+                    followingMember = true;
+                }
+                break;
+            }
+        }
+    }
+    if (map < 0 || map >= MAX_MAPS_COUNT)
+    {
+        map = g_CurrentMap;
+    }
+
+    if (followingPlayer)
     {
         s_CenterX = player->GetX();
         s_CenterY = player->GetY();
         s_CenterValid = true;
     }
+    else if (followingMember)
+    {
+        s_CenterValid = true;
+    }
     else if (!s_CenterValid)
     {
-        s_CenterX = 507;
-        s_CenterY = 840;
+        s_CenterX = g_MapSize[map].Width / 2;
+        s_CenterY = g_MapSize[map].Height / 2;
     }
 
-    // the world rect the canvas covers (the overlay cull)
-    const int minX = s_CenterX - int(halfW * scale) - 1;
-    const int minY = s_CenterY - int(halfH * scale) - 1;
-    const int maxX = s_CenterX + int(halfW * scale) + 1;
-    const int maxY = s_CenterY + int(halfH * scale) + 1;
+    const bool following = followingPlayer || followingMember;
+    const bool rotated = g_MapSettings.RotateMap && !s_FitFacet;
 
     // --- canvas input -----------------------------------------------------
     // the invisible button is the canvas: left drag pans (unless following),
@@ -223,7 +347,7 @@ void MapWindow_Draw(bool *open)
     const bool canvasHovered = ImGui::IsItemHovered();
     const bool canvasActive = ImGui::IsItemActive();
 
-    if (canvasActive && !following)
+    if (canvasActive && !s_FitFacet)
     {
         if (!s_Panning)
         {
@@ -238,17 +362,23 @@ void MapWindow_Draw(bool *open)
         // world point under the cursor follows it
         const float dx = (ImGui::GetIO().MousePos.x - s_PanStartMouse.x) * scale;
         const float dy = (ImGui::GetIO().MousePos.y - s_PanStartMouse.y) * scale;
+        if (following && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+        {
+            g_MapSettings.FollowPlayer = false;
+            s_FollowMember = 0;
+            g_MapSettings.Facet = static_cast<uint32_t>(map);
+        }
         int wx;
         int wy;
-        if (g_MapSettings.RotateMap)
+        if (rotated)
         {
-            wx = s_PanStartCenterX - int((dx + dy) / 2 + 0.5f);
-            wy = s_PanStartCenterY - int((dy - dx) / 2 + 0.5f);
+            wx = s_PanStartCenterX - static_cast<int>(std::lround((dx + dy) / 2));
+            wy = s_PanStartCenterY - static_cast<int>(std::lround((dy - dx) / 2));
         }
         else
         {
-            wx = s_PanStartCenterX - int(dx + 0.5f);
-            wy = s_PanStartCenterY - int(dy + 0.5f);
+            wx = s_PanStartCenterX - static_cast<int>(std::lround(dx));
+            wy = s_PanStartCenterY - static_cast<int>(std::lround(dy));
         }
 
         // clamp onto the facet
@@ -283,7 +413,7 @@ void MapWindow_Draw(bool *open)
     }
 
     // wheel zoom: index 1..8 with
-    if (canvasHovered)
+    if (canvasHovered && !s_FitFacet)
     {
         const int zoom = g_MapSettings.Zoom;
         if (ImGui::GetIO().MouseWheel > 0.0f && zoom > 1)
@@ -297,15 +427,18 @@ void MapWindow_Draw(bool *open)
     }
 
     // --- radar ---------------------------------------------------------------
-    XA_MAP_VIEW view;
-    view.Map = map;
-    view.CX = s_CenterX;
-    view.CY = s_CenterY;
-    view.Scale = scale;
-    view.Rotated = g_MapSettings.RotateMap != 0;
+    XA_MAP_VIEW desired;
+    desired.Map = map;
+    desired.CX = s_FitFacet ? g_MapSize[map].Width / 2 : s_CenterX;
+    desired.CY = s_FitFacet ? g_MapSize[map].Height / 2 : s_CenterY;
+    desired.Scale = s_FitFacet
+        ? std::max(float(g_MapSize[map].Width) / width, float(g_MapSize[map].Height) / height)
+        : scale;
+    desired.Rotated = rotated;
+    XA_MAP_VIEW view = desired;
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    const ImTextureRef tex = AssMap_RadarTexture(width, height, view);
+    const ImTextureRef tex = AssMap_RadarTexture(width, height, desired, view);
     if (tex.GetTexID() != ImTextureID_Invalid)
     {
         dl->AddImage(tex, canvasTopLeft, ImVec2(canvasTopLeft.x + width, canvasTopLeft.y + height));
@@ -318,14 +451,17 @@ void MapWindow_Draw(bool *open)
             IM_COL32(0, 0, 0, 255));
     }
 
-    const ImVec2 canvasCenter(canvasTopLeft.x + halfW, canvasTopLeft.y + halfH);
-    const auto project = [&](int worldX, int worldY) {
-        const float dx = float(worldX - s_CenterX);
-        const float dy = float(worldY - s_CenterY);
-        return view.Rotated
-            ? ImVec2(canvasCenter.x + (dx - dy) / scale, canvasCenter.y + (dx + dy) / scale)
-            : ImVec2(canvasCenter.x + dx / scale, canvasCenter.y + dy / scale);
-    };
+    map = view.Map;
+    const AtlasViewport viewport{ view, canvasTopLeft, ImVec2(float(width), float(height)) };
+    const auto project = [&](int worldX, int worldY) { return viewport.Project(worldX, worldY); };
+    const float radius = view.Rotated ? (halfW + halfH) * view.Scale : 0.0f;
+    const int extentX = int(radius > 0 ? radius : halfW * view.Scale) + 1;
+    const int extentY = int(radius > 0 ? radius : halfH * view.Scale) + 1;
+    const int minX = view.CX - extentX;
+    const int minY = view.CY - extentY;
+    const int maxX = view.CX + extentX;
+    const int maxY = view.CY + extentY;
+    AtlasTools_DrawOverlay(viewport, canvasHovered && !s_Panning);
 
     if (g_MapSettings.ShowServerWaypoints)
     {
@@ -361,6 +497,7 @@ void MapWindow_Draw(bool *open)
     MAP_DRAW_STYLE table[6];
     fill_styles(table);
 
+    dl->PushClipRect(canvasTopLeft, ImVec2(canvasTopLeft.x + width, canvasTopLeft.y + height), true);
     if (g_World != nullptr)
     {
         // party members the mirror does not know: from the packet-fed member
@@ -571,18 +708,45 @@ void MapWindow_Draw(bool *open)
     }
 
     // the coordinate line
-    if (g_MapSettings.DisplayCoordinates)
+    dl->PopClipRect();
+
+    if (canvasHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
     {
-        const char *name =
-            (map >= 0 && map < 6) ? g_FacetName[map] : g_FacetName[0];
-        char text[64] = { 0 };
-        snprintf(text, sizeof(text), "%s, x=%d y=%d", name, s_CenterX, s_CenterY);
-        dl->AddText(ImVec2(canvasTopLeft.x + 2.0f, canvasTopLeft.y + 2.0f), IM_COL32_WHITE, text);
+        s_ContextPoint = viewport.Unproject(ImGui::GetIO().MousePos);
+        s_ContextOnMap = s_ContextPoint.X >= 0 && s_ContextPoint.Y >= 0 &&
+            s_ContextPoint.X < g_MapSize[map].Width && s_ContextPoint.Y < g_MapSize[map].Height;
+        ImGui::OpenPopup("Atlas view");
     }
 
-    // --- context menu ---
-    if (ImGui::BeginPopupContextItem("##map_context"))
+    if (ImGui::BeginPopup("Atlas view"))
     {
+        if (s_ContextOnMap)
+        {
+            if (ImGui::MenuItem("Add place here"))
+            {
+                AtlasTools_AddPlace(map, s_ContextPoint.X, s_ContextPoint.Y);
+            }
+            if (ImGui::MenuItem("Guide to here"))
+            {
+                AtlasTools_SetDestination(map, s_ContextPoint.X, s_ContextPoint.Y, "Destination");
+            }
+        }
+        if (ImGui::MenuItem("Places and search"))
+        {
+            AtlasTools_OpenPlaces();
+        }
+        if (ImGui::MenuItem(s_Compact ? "Show window controls" : "Compact map"))
+        {
+            s_Compact = !s_Compact;
+        }
+        if (ImGui::BeginMenu("Layers"))
+        {
+            AtlasTools_DrawLayers();
+            ImGui::EndMenu();
+        }
+        AtlasTools_DrawDisplayOptions();
+        ImGui::Separator();
+
         if (ImGui::BeginMenu("Facet"))
         {
             if (ImGui::MenuItem("Current", nullptr, facet == 0xFFFFFFFF))
@@ -649,6 +813,11 @@ void MapWindow_Draw(bool *open)
         {
             g_MapSettings.Save();
         }
+        if (ImGui::MenuItem("X-ray view", nullptr, &g_MapSettings.XRayStatics))
+        {
+            AssMap_Invalidate();
+            g_MapSettings.Save();
+        }
         if (ImGui::MenuItem("Show altitude map", nullptr, g_MapSettings.AltitudeOnly != 0))
         {
             MapWindow_OnAction(OMA_ALTITUDE_ONLY, 0);
@@ -694,6 +863,7 @@ void MapWindow_Draw(bool *open)
 
     ImGui::End();
     ImGui::PopStyleVar();
+    AtlasTools_DrawPlaces(map, view.CX, view.CY);
 }
 
 // The original Map::OnActionSelect: the context-menu -> settings
@@ -710,13 +880,22 @@ void MapWindow_OnAction(uint32_t type, uint32_t extra)
             if (g_MapSettings.Facet != extra)
             {
                 g_MapSettings.Facet = extra;
+                s_FollowMember = 0;
+                s_CenterValid = false;
                 wantUpdateImage = true;
             }
             break;
         }
         case OMA_FOLLOW_CHARACTER:
         {
-            g_MapSettings.FollowPlayer = !g_MapSettings.FollowPlayer;
+            if (g_MapSettings.FollowPlayer && s_FollowMember == 0)
+            {
+                g_MapSettings.FollowPlayer = false;
+            }
+            else
+            {
+                MapWindow_Follow(g_PlayerSerial);
+            }
             break;
         }
         case OMA_ZOOM:
@@ -770,6 +949,7 @@ void MapWindow_OnAction(uint32_t type, uint32_t extra)
         }
     }
 
+    g_MapSettings.Save();
     if (wantRedraw && wantUpdateImage)
     {
         AssMap_Invalidate();

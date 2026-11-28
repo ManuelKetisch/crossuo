@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2016 Hotride
 
 #include "Party.h"
+#include "Gumps/AtlasPlaces.h"
 #include "CrossUO.h"
 #include <common/str.h>
 #include <cstdio>
@@ -126,6 +127,7 @@ void CParty::ParsePacketData(CDataReader &reader)
             {
                 Leader = 0;
                 Inviter = 0;
+                Atlas::ClearParty();
                 for (int i = 0; i < 10; i++)
                 {
                     CPartyObject &member = Member[i];
@@ -191,6 +193,10 @@ void CParty::ParsePacketData(CDataReader &reader)
                 Member[i].Character = g_World->FindWorldCharacter(serial);
                 if (i == 0)
                 {
+                    if (Leader != serial)
+                    {
+                        Atlas::ClearParty();
+                    }
                     Leader = serial;
                 }
                 done++;
@@ -226,6 +232,7 @@ void CParty::ParsePacketData(CDataReader &reader)
             // a remove that leaves the leader alone disbands the party
             if (done <= 1 && subCmd == 2u)
             {
+                Atlas::ClearParty();
                 for (int i = 0; i < 10; i++)
                 {
                     CPartyObject &member = Member[i];
@@ -267,7 +274,10 @@ void CParty::ParsePacketData(CDataReader &reader)
             {
                 if (Member[i].Serial == serial)
                 {
-                    astr_t str = "[" + Member[i].GetName((int)i) + "]: " + str_from(name);
+                    const auto speaker = Member[i].GetName(i);
+                    const auto text = str_from(name);
+                    Atlas::AddPartyChat(speaker, text);
+                    astr_t str = "[" + speaker + "]: " + text;
                     g_Game.CreateTextMessage(
                         TT_SYSTEM, serial, 3, g_ConfigManager.PartyMessageColor, str);
 

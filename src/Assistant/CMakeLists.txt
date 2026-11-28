@@ -76,6 +76,7 @@ set(XUOASSIST_SRCS
   "managers/assmap.cpp"
   "managers/mapsettings.cpp"
   "ui/mapwindow.cpp"
+  "ui/atlas_tools.cpp"
   "ui/mapsettings.cpp"
   "ui/inspector.cpp"
   "ui/tababout.cpp"

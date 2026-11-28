@@ -43,6 +43,7 @@
 #include "../Gumps/GumpStatusbar.h"
 #include "../Gumps/GumpPaperdoll.h"
 #include "../Gumps/GumpWorldMap.h"
+#include "../Gumps/AtlasPlaces.h"
 #include "../Gumps/GumpAbility.h"
 #include "../Gumps/GumpRacialAbility.h"
 #include "../Gumps/GumpRacialAbilitiesBook.h"
@@ -1440,6 +1441,7 @@ bool CGumpManager::OnKeyDown(const KeyEvent &ev, bool blocked)
 
 void CGumpManager::Load(const fs_path &path)
 {
+    Atlas::BindProfile(path);
     bool menubarFound = false;
     bool bufficonWindowFound = false;
     bool minimizedConsoleType = false;

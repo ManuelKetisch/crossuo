@@ -26,6 +26,7 @@ public:
     bool FollowPlayer = true;
     int Zoom = 2; // the original: index 1..16, scale = index * 0.25
     bool ShowStatics = true;
+    bool XRayStatics = false;
     bool ApplyAltitude = true;
     bool AltitudeOnly = false;
     bool SmoothImage = true; // menu-disabled in the original; kept for format parity
