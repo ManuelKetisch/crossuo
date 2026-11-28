@@ -54,12 +54,12 @@ void InvalidateClassicAtlas()
 
 const std::vector<Layer> LayerTable = {
     { "Banks", 0x0C0B },
-    { "Weapons & armor", 0x0BD9 },
+    { "Weapons & armor", 0x0BBF },
     { "Magic shops", 0x0BAD },
     { "Healers", 0x0BAB },
     { "Inns", 0x0BB3 },
     { "Stables", 0x0BB7 },
-    { "Other shops", 0x0BCB },
+    { "Other shops", 0x0E75 },
     { "Ore discoveries", 0x19B9 },
     { "Wood discoveries", 0x1BDD },
     { "Towns", 0x14F0 },
@@ -76,13 +76,23 @@ const std::vector<Layer> &Layers()
 
 uint16_t MarkerGraphic(size_t layer, const wstr_t &label)
 {
-    // Shop types with their own Britannia sign keep it even when they share a filter.
+    // Vendors with a dedicated sign or trade item use their own art within a shared layer.
     static const std::pair<const wchar_t *, uint16_t> signs[] = {
-        { L"Armorer", 0x0BBF }, { L"Blacksmith", 0x0BC7 }, { L"Bowyer", 0x0BCD },
-        { L"Alchemist", 0x0BC5 }, { L"Herbalist", 0x0BC5 }, { L"Baker", 0x0BA3 },
-        { L"Tailor", 0x0BA5 }, { L"Weaver", 0x0BA5 }, { L"Tinker", 0x0BA7 },
-        { L"Butcher", 0x0BA9 }, { L"Carpenter", 0x0BAF }, { L"Shipwright", 0x0BB5 },
-        { L"Jeweler", 0x0BC1 }, { L"TavernKeeper", 0x0BC3 }, { L"Barkeeper", 0x0BC3 },
+        { L"Alchemist", 0x0BC5 }, { L"Architect", 0x14F0 }, { L"Artist", 0x0BC9 },
+        { L"Baker", 0x0BA3 }, { L"Bard", 0x0BBB }, { L"BardGuildmaster", 0x0BDB },
+        { L"Barkeeper", 0x0BC3 }, { L"Beekeeper", 0x09EC }, { L"Blacksmith", 0x0BC7 },
+        { L"BlacksmithGuildmaster", 0x0BD7 }, { L"Bowyer", 0x0BCD }, { L"Butcher", 0x0BA9 },
+        { L"Carpenter", 0x0BAF }, { L"Cobbler", 0x170B }, { L"Cook", 0x0BC3 },
+        { L"CustomHairstylist", 0x0BB9 }, { L"Farmer", 0x0C71 }, { L"Fisherman", 0x09CC },
+        { L"FisherGuildmaster", 0x0BF3 }, { L"Furtrader", 0x1081 }, { L"HarborMaster", 0x0BB1 },
+        { L"HealerGuildmaster", 0x0BE5 }, { L"Herbalist", 0x0BC5 }, { L"Jeweler", 0x0BC1 },
+        { L"MageGuildmaster", 0x0BE7 }, { L"Mapmaker", 0x14EB }, { L"MerchantGuildmaster", 0x0C09 },
+        { L"MinerGuildmaster", 0x0BED }, { L"Provisioner", 0x0BCB }, { L"RealEstateBroker", 0x14F0 },
+        { L"RangerGuildmaster", 0x0BEF }, { L"Rancher", 0x0BB7 }, { L"Scribe", 0x0B95 },
+        { L"Shipwright", 0x0BB5 }, { L"Tailor", 0x0BA5 }, { L"TailorGuildmaster", 0x0BF9 },
+        { L"Tanner", 0x1081 }, { L"TavernKeeper", 0x0BC3 }, { L"ThiefGuildmaster", 0x0BFB },
+        { L"Tinker", 0x0BA7 }, { L"TinkerGuildmaster", 0x0C01 }, { L"Veterinarian", 0x0BB7 },
+        { L"Waiter", 0x0BC3 }, { L"WarriorGuildmaster", 0x0C03 }, { L"Weaver", 0x0BA5 },
     };
     if (layer == 1 || layer == 2 || layer == 6)
     {
@@ -460,7 +470,24 @@ uint16_t CategoryGraphic(const astr_t &category)
     if (type.find("mage") != astr_t::npos) return 0x0BAD;
     if (type.find("smith") != astr_t::npos) return 0x0BC7;
     if (type.find("weapon") != astr_t::npos) return 0x0BD9;
-    if (type.find("armor") != astr_t::npos) return 0x0BBF;
+    if (type.find("armor") != astr_t::npos || type.find("armour") != astr_t::npos ||
+        type == "arms") return 0x0BBF;
+    static const std::pair<const char *, uint16_t> signs[] = {
+        { "baker", 0x0BA3 }, { "magic", 0x0BAD }, { "stables", 0x0BB7 },
+        { "provisions", 0x0BCB }, { "provisioner", 0x0BCB }, { "reagents", 0x0BC5 },
+        { "tailor", 0x0BA5 }, { "tinker", 0x0BA7 }, { "butcher", 0x0BA9 },
+        { "carpenter", 0x0BAF }, { "jeweler", 0x0BC1 }, { "tavern", 0x0BC3 },
+        { "bowyer", 0x0BCD }, { "fletcher", 0x0BBD }, { "library", 0x0B95 },
+        { "painter", 0x0BC9 }, { "barbershop", 0x0BB9 }, { "bard", 0x0BBB },
+        { "customs", 0x0BB1 }, { "shipwright", 0x0BB5 },
+    };
+    for (const auto &sign : signs)
+    {
+        if (type == sign.first)
+        {
+            return sign.second;
+        }
+    }
     if (type.find("shop") != astr_t::npos) return 0x0BCB;
     return 0x1F14;
 }

@@ -24,10 +24,11 @@ public:
     int WindowHeight = 0;
     uint32_t Facet = 0xFFFFFFFF; // 0xFFFFFFFF = current client facet
     bool FollowPlayer = true;
-    int Zoom = 2; // the original: index 1..16, scale = index * 0.25
+    int Zoom = 4; // one tile per pixel
     bool ShowStatics = true;
     bool XRayStatics = false;
-    bool ApplyAltitude = true;
+    bool ClassicRadarColors = true;
+    bool ApplyAltitude = false;
     bool AltitudeOnly = false;
     bool SmoothImage = true; // menu-disabled in the original; kept for format parity
     int Opacity = 0; // 0=opaque, then 25%/50% steps (map.cpp:73)
@@ -36,7 +37,7 @@ public:
     bool ShowLastCorpse = true;
     bool ShowServerWaypoints = true;
     bool MarkDeadMobiles = true;
-    bool RotateMap = true;
+    bool RotateMap = false;
 
     int PlayerFontStyle = 0;
     uint32_t PlayerColor = 0xFF00FFFF; // rgba(0, 255, 255)

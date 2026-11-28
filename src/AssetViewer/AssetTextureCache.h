@@ -29,7 +29,8 @@ enum class AssetTextureKind : uint8_t
     Light,
     Animation,
     Multi,
-    AtlasIcon
+    AtlasIcon,
+    AtlasMarker
 };
 
 struct AssetTextureKey

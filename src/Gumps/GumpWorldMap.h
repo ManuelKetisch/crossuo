@@ -4,8 +4,10 @@
 #pragma once
 
 #include "Gump.h"
+#include "../Renderer/RenderTexture.h"
 #include <cstddef>
 #include <cstdint>
+#include <map>
 
 class CGumpWorldMap : public CGump
 {
@@ -65,6 +67,8 @@ private:
     int ScaleCoordinate(int coordinate) const;
     bool MarkerInsideMap(int x, int y) const;
     void DrawOverlay() const;
+    void DrawMarker(int x, int y, uint16_t graphic) const;
+    mutable std::map<uint16_t, CRenderTexture> m_MarkerArt;
     void SetLayersMenuVisible(bool visible);
 
     class AtlasTexture;

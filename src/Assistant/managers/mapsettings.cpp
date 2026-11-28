@@ -83,7 +83,6 @@ void CMapSettings::Load()
 
     load_bool(ini, "show_statics", &ShowStatics);
     load_bool(ini, "xray_statics", &XRayStatics);
-    load_bool(ini, "apply_altitude", &ApplyAltitude);
     load_bool(ini, "altitude_only", &AltitudeOnly);
     load_bool(ini, "smooth_image", &SmoothImage);
     load_bool(ini, "display_coordinates", &DisplayCoordinates);
@@ -92,7 +91,19 @@ void CMapSettings::Load()
     load_bool(ini, "show_server_waypoints", &ShowServerWaypoints);
     load_bool(ini, "mark_dead_mobiles", &MarkDeadMobiles);
     load_int(ini, "opacity", &Opacity);
-    load_bool(ini, "rotate_map", &RotateMap);
+    if (ini.Has(XA_MAP_INI_SECTION, "classic_radar_colors"))
+    {
+        load_bool(ini, "classic_radar_colors", &ClassicRadarColors);
+        load_bool(ini, "apply_altitude", &ApplyAltitude);
+        load_bool(ini, "rotate_map", &RotateMap);
+    }
+    else
+    {
+        // Older Atlas profiles inherited the assistant radar's tilted and shaded defaults.
+        ClassicRadarColors = true;
+        ApplyAltitude = false;
+        RotateMap = false;
+    }
 
     load_int(ini, "player_font_style", &PlayerFontStyle);
     load_color(ini, "player_color", &PlayerColor);
@@ -145,6 +156,7 @@ void CMapSettings::Save() const
 
     set_bool(ini, "show_statics", ShowStatics);
     set_bool(ini, "xray_statics", XRayStatics);
+    set_bool(ini, "classic_radar_colors", ClassicRadarColors);
     set_bool(ini, "apply_altitude", ApplyAltitude);
     set_bool(ini, "altitude_only", AltitudeOnly);
     set_bool(ini, "smooth_image", SmoothImage);

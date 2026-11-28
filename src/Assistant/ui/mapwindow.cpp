@@ -954,6 +954,11 @@ void MapWindow_Draw(bool *open)
 
         ImGui::Separator();
 
+        if (ImGui::MenuItem("Original radar colors", nullptr, &g_MapSettings.ClassicRadarColors))
+        {
+            AssMap_Invalidate();
+            g_MapSettings.Save();
+        }
         if (ImGui::MenuItem("Rotate map", nullptr, g_MapSettings.RotateMap != 0))
         {
             MapWindow_OnAction(OMA_ROTATE_MAP, 0);

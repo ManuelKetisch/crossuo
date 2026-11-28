@@ -4,6 +4,7 @@
 #include "../GameWindow.h" // GetDisplaySize
 #include "GumpWorldMap.h"
 #include "AtlasPlaces.h"
+#include "AtlasMarkerArt.h"
 #include <algorithm>
 #include <common/utils.h>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "../ToolTip.h"
 #include "../Sprite.h"
 #include "../Managers/MouseManager.h"
+#include "../Managers/UOFileReader.h"
 #include "../GameObjects/GamePlayer.h"
 #include "../Renderer/RenderAPI.h"
 #include "xuocore/enumlist.h"
@@ -29,7 +31,7 @@ namespace
 constexpr int MapLeft = 8;
 constexpr int MapTop = 32;
 constexpr int MapInset = 16;
-constexpr int MarkerRadius = 11;
+constexpr int MarkerRadius = 12;
 constexpr int LayersMenuX = 160;
 constexpr int LayersMenuWidth = 152;
 constexpr int LayerRowHeight = 21;
@@ -45,23 +47,6 @@ void DrawMarkerRect(int x, int y, uint32_t width, uint32_t height, const float4 
     RenderAdd_DrawUntexturedQuad(g_renderCmdList, DrawUntexturedQuadCmd{ x, y, width, height });
 }
 
-void DrawMarker(int x, int y, uint16_t graphic)
-{
-    const auto *sprite = g_Game.ExecuteStaticArt(graphic);
-    if (sprite == nullptr || sprite->Texture == nullptr || sprite->Width == 0 || sprite->Height == 0)
-    {
-        return;
-    }
-
-    const int extent = 2 * MarkerRadius;
-    const int largest = std::max(sprite->Width, sprite->Height);
-    const auto width = static_cast<uint32_t>(std::max(1, sprite->Width * extent / largest));
-    const auto height = static_cast<uint32_t>(std::max(1, sprite->Height * extent / largest));
-    RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{ SDM_NO_COLOR });
-    RenderAdd_DrawQuad(g_renderCmdList, DrawQuadCmd{
-        sprite->Texture->Texture, x - static_cast<int>(width) / 2,
-        y - static_cast<int>(height) / 2, width, height, 1.f, 1.f, g_ColorWhite });
-}
 
 }
 
@@ -638,6 +623,32 @@ bool CGumpWorldMap::MarkerInsideMap(int x, int y) const
     return x >= MapLeft + MarkerRadius && y >= MapTop + MarkerRadius &&
            x < MapLeft + Width - MapInset - MarkerRadius &&
            y < MapTop + Height - MapInset - MarkerRadius;
+}
+
+void CGumpWorldMap::DrawMarker(int x, int y, uint16_t graphic) const
+{
+    constexpr int extent = 2 * MarkerRadius;
+    if (graphic >= MAX_STATIC_DATA_INDEX_COUNT)
+    {
+        return;
+    }
+    auto &icon = m_MarkerArt[graphic];
+    if (icon.Texture == RENDER_TEXTUREHANDLE_INVALID)
+    {
+        short width = 0, height = 0;
+        const auto source = g_UOFileReader.GetArtPixels(
+            graphic, g_Index.m_Static[graphic], true, width, height, false);
+        std::vector<uint16_t> pixels;
+        if (!Atlas::FitMarkerArt(graphic, source, width, height, extent, pixels) ||
+            !icon.Init(extent, extent, TextureGPUFormat::TextureGPUFormat_RGB5_A1, pixels.data(),
+                TextureFormat::TextureFormat_Unsigned_A1_BGR5))
+        {
+            return;
+        }
+    }
+    RenderAdd_SetDrawMode(g_renderCmdList, SetDrawModeCmd{ SDM_NO_COLOR });
+    RenderAdd_DrawQuad(g_renderCmdList, DrawQuadCmd{
+        icon.Texture, x - MarkerRadius, y - MarkerRadius, extent, extent, 1.f, 1.f, g_ColorWhite });
 }
 
 void CGumpWorldMap::DrawOverlay() const

@@ -8,6 +8,7 @@
 #include "AssetViewer/AssetGrid.h"
 #include "CrossUO.h"
 #include "Gumps/AtlasPlaces.h"
+#include "Gumps/AtlasMarkerArt.h"
 #include "GameObjects/GameItem.h"
 #include "Managers/ConfigManager.h"
 #include "Party.h"
@@ -27,7 +28,7 @@ namespace xuoassist
 namespace
 {
 
-constexpr int IconSize = 22;
+constexpr int IconSize = 24;
 constexpr size_t NewPlace = std::numeric_limits<size_t>::max();
 constexpr size_t MaxSearchResults = 500;
 
@@ -91,13 +92,25 @@ void BeginEdit(size_t index, const Atlas::Place &place)
     s_Feedback.clear();
 }
 
+ImTextureRef AcquireMarkerArt(uint16_t graphic, int size)
+{
+    const auto dimension = static_cast<uint16_t>(size);
+    const AssetTextureKey key{ AssetTextureKind::AtlasMarker, graphic, 0, dimension, dimension };
+    return AssetTextureCache_AcquireLazy(key, [graphic, size](std::vector<uint16_t> &pixels) {
+        std::vector<uint16_t> source;
+        int width = 0, height = 0;
+        return AssetGrid_DecodeStatic(graphic, source, width, height) &&
+               Atlas::FitMarkerArt(graphic, source, width, height, size, pixels);
+    });
+}
+
 bool DrawGameArt(ImDrawList *draw, const ImVec2 &center, uint16_t graphic, int size)
 {
     if (graphic == 0)
     {
         return false;
     }
-    const auto texture = AssetGrid_AcquireThumb(AssetTextureKind::Static, graphic, size);
+    const auto texture = AcquireMarkerArt(graphic, size);
     if (texture.GetTexID() == ImTextureID_Invalid)
     {
         return false;
@@ -706,7 +719,7 @@ void AtlasTools_DrawLayers()
             g_Game.RequestDesktopSave();
         }
         ImGui::SameLine();
-        const auto texture = AssetGrid_AcquireThumb(AssetTextureKind::Static, layers[i].Graphic, 16);
+        const auto texture = AcquireMarkerArt(layers[i].Graphic, 18);
         if (texture.GetTexID() != ImTextureID_Invalid)
         {
             ImGui::Image(texture, ImVec2(16, 16));

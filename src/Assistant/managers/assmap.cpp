@@ -89,6 +89,7 @@ void CMapSettings::Copy(const CMapSettings &settings)
 {
     ShowStatics = settings.ShowStatics;
     XRayStatics = settings.XRayStatics;
+    ClassicRadarColors = settings.ClassicRadarColors;
     ApplyAltitude = settings.ApplyAltitude;
     AltitudeOnly = settings.AltitudeOnly;
     SmoothImage = settings.SmoothImage;
@@ -153,19 +154,11 @@ static void GetRadarMapBlockForMap(
         return;
     }
 
-    #if defined(XUO_EMSC)
-        const MAP_BLOCK *pmb = vfs_index_map_block(indexMap);
-        if (pmb == nullptr)
-        {
-            return; // block bytes not servable right now (web)
-        }
-    #else
-        const MAP_BLOCK *pmb = (const MAP_BLOCK *)indexMap->MapAddress;
-        if (pmb == nullptr)
-        {
-            return;
-        }
-    #endif
+    const MAP_BLOCK *pmb = vfs_index_map_block(indexMap);
+    if (pmb == nullptr)
+    {
+        return;
+    }
     for (int x = 0; x < 8; x++)
     {
         for (int y = 0; y < 8; y++)
@@ -235,9 +228,10 @@ static uint16_t RadarCellColor(const RADAR_MAP_CELLS &cell)
 // 16bpp 555/alpha-bit color -> opaque RGBA32 (the stb atlas format)
 static uint32_t Color16ToRGBA32(uint16_t color)
 {
-    const int r = ((color >> 10) & 0x1F) * 8;
-    const int g = ((color >> 5) & 0x1F) * 8;
-    const int b = (color & 0x1F) * 8;
+    const auto expand = [](int channel) { return (channel << 3) | (channel >> 2); };
+    const int r = expand((color >> 10) & 0x1F);
+    const int g = expand((color >> 5) & 0x1F);
+    const int b = expand(color & 0x1F);
     return 0xFF000000u | (uint32_t(b) << 16) | (uint32_t(g) << 8) | uint32_t(r);
 }
 
@@ -312,7 +306,9 @@ uint32_t SampleTile(int map, int x, int y)
         return Color16ToRGBA32(0x8000 | c);
     }
 
-    uint16_t color = RadarCellColor(cell);
+    const auto graphic = cell.Graphic + (cell.IsLand == 0 ? 0x4000 : 0);
+    uint16_t color = g_MapSettings.ClassicRadarColors
+        ? uo_radar_color(graphic) : RadarCellColor(cell);
     if (g_MapSettings.ApplyAltitude && cell.IsLand != 0 && cell.Graphic < 0x4000)
     {
         // the altitude blend uses a per-channel saturating add, so bright land
@@ -447,10 +443,12 @@ ImTextureRef AssMap_RadarTexture(
     hash = fnv1a(hash, &view.Rotated, sizeof(view.Rotated));
     const bool statics = g_MapSettings.ShowStatics;
     const bool xray = g_MapSettings.XRayStatics;
+    const bool classic = g_MapSettings.ClassicRadarColors;
     const bool altitude = g_MapSettings.ApplyAltitude;
     const bool altitudeOnly = g_MapSettings.AltitudeOnly;
     hash = fnv1a(hash, &statics, sizeof(statics));
     hash = fnv1a(hash, &xray, sizeof(xray));
+    hash = fnv1a(hash, &classic, sizeof(classic));
     hash = fnv1a(hash, &altitude, sizeof(altitude));
     hash = fnv1a(hash, &altitudeOnly, sizeof(altitudeOnly));
 
