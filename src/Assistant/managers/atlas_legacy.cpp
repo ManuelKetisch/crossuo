@@ -107,14 +107,14 @@ Bytes Envelope(uint8_t type, uint32_t sequence, size_t length)
     return packet;
 }
 
-Bytes BindPacket(uint32_t group, bool chat, uint32_t sequence)
+Bytes BindPacket(uint32_t group, bool chat, uint8_t context, uint32_t sequence)
 {
     auto packet = Envelope(11, sequence, 72);
     packet[16] = packet[18] = 0xd0;
     packet[17] = packet[19] = 0x16;
     Write32(packet, 20, group);
     packet[24] = 1;
-    packet[28] = chat ? 1 : 0;
+    packet[28] = context;
     packet[30] = 1;
     std::copy_n(chat ? ChatInterface : TrackingInterface, 16, packet.begin() + 32);
     packet[48] = 1;
@@ -123,20 +123,21 @@ Bytes BindPacket(uint32_t group, bool chat, uint32_t sequence)
     return packet;
 }
 
-Bytes Request(const LinkOptions &options, uint8_t operation, bool chat, size_t extra,
+Bytes Request(const LinkOptions &options, uint8_t operation, uint8_t context, size_t extra,
     uint32_t sequence)
 {
     auto packet = Envelope(0, sequence, RpcHeaderSize + 24 + extra);
     Write32(packet, 16, static_cast<uint32_t>(packet.size() - RpcHeaderSize));
-    packet[20] = chat ? 1 : 0;
+    packet[20] = context;
     packet[22] = operation;
     std::copy(options.Password.begin(), options.Password.end(), packet.begin() + RpcHeaderSize);
     return packet;
 }
 
-Bytes LocationPacket(const LinkOptions &options, const Player &position, uint32_t sequence)
+Bytes LocationPacket(
+    const LinkOptions &options, const Player &position, uint8_t operation, uint32_t sequence)
 {
-    auto packet = Request(options, 0, false, PlayerSize, sequence);
+    auto packet = Request(options, operation, 0, PlayerSize, sequence);
     auto *record = packet.data() + 48;
     std::copy(options.Name.begin(), options.Name.end(), record);
     record[78] = position.Distress ? 1 : 0;
@@ -158,23 +159,36 @@ void AppendString(Bytes &packet, const std::string &text)
     Append32(packet, count);
     packet.insert(packet.end(), text.begin(), text.end());
     packet.push_back(0);
-    Align(packet);
 }
 
-Bytes MessagePacket(const LinkOptions &options, const std::string &text, uint32_t sequence)
+void FinishRequest(Bytes &packet)
 {
-    auto packet = Request(options, 0, true, 0, sequence);
+    Write32(packet, 8, static_cast<uint32_t>(packet.size()));
+    Write32(packet, 16, static_cast<uint32_t>(packet.size() - RpcHeaderSize));
+}
+
+Bytes ChatPollPacket(const LinkOptions &options, uint8_t context, uint32_t sequence)
+{
+    auto packet = Request(options, 1, context, 0, sequence);
+    AppendString(packet, options.Name);
+    FinishRequest(packet);
+    return packet;
+}
+
+Bytes MessagePacket(
+    const LinkOptions &options, const std::string &text, uint8_t context, uint32_t sequence)
+{
+    auto packet = Request(options, 0, context, 0, sequence);
     Append32(packet, 0); // no recipient means a message to the session
     Append32(packet, 1);
     AppendString(packet, options.Name);
+    Align(packet);
     Append32(packet, static_cast<uint32_t>(text.size() + 1));
     Append32(packet, 0x00020004);
     Append32(packet, static_cast<uint32_t>(text.size() + 1));
     packet.insert(packet.end(), text.begin(), text.end());
     packet.push_back(0);
-    Align(packet);
-    Write32(packet, 8, static_cast<uint32_t>(packet.size()));
-    Write32(packet, 16, static_cast<uint32_t>(packet.size() - RpcHeaderSize));
+    FinishRequest(packet);
     return packet;
 }
 
@@ -261,6 +275,12 @@ public:
 
     bool Open(const LinkOptions &options)
     {
+        if (m_Handle)
+        {
+            curl_easy_cleanup(m_Handle);
+        }
+        m_Sequence = 1;
+        m_ReplyIds = ReplyIds::Unknown;
         m_Handle = curl_easy_init();
         if (!m_Handle)
         {
@@ -278,10 +298,11 @@ public:
         return !stopping && curl_easy_perform(m_Handle) == CURLE_OK;
     }
 
-    bool Bind(bool chat, uint32_t &group)
+    bool Bind(bool chat, uint32_t &group, uint8_t context = 0)
     {
+        m_Context = context;
         Bytes response;
-        if (!Exchange(BindPacket(group, chat, m_Sequence), response, 12) ||
+        if (!Exchange(BindPacket(group, chat, context, m_Sequence), response, 12) ||
             response.size() < RpcHeaderSize)
         {
             return false;
@@ -290,27 +311,47 @@ public:
         return true;
     }
 
-    bool Publish(const LinkOptions &options, const Player &position)
+    bool Publish(const LinkOptions &options, const Player &position, bool first = false)
     {
         Bytes response;
-        return Exchange(LocationPacket(options, position, m_Sequence), response, 2);
+        return Exchange(LocationPacket(options, position, first ? 0 : 1, m_Sequence), response, 2) &&
+               response.size() == 28 && Read32(response.data() + RpcHeaderSize) == 0;
     }
 
     bool Poll(const LinkOptions &options, std::vector<Player> &players)
     {
         Bytes response;
-        return Exchange(Request(options, 2, false, 0, m_Sequence), response, 2) &&
+        return Exchange(Request(options, 2, 0, 0, m_Sequence), response, 2) &&
                ReadPlayers(response, players);
+    }
+
+    bool OpenChat(const LinkOptions &options, uint32_t group, std::string &message)
+    {
+        // The original client binds context zero. uoamhub dispatches chat on context one.
+        for (const uint8_t context : { 0, 1 })
+        {
+            uint32_t association = group;
+            if (Open(options) && Bind(true, association, context) && ExchangeChat(options, {}, message))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool ExchangeChat(const LinkOptions &options, const std::string &out, std::string &message)
     {
         Bytes response;
-        if (!out.empty() && !Exchange(MessagePacket(options, out, m_Sequence), response, 2))
+        if (!out.empty())
         {
-            return false;
+            if (!Exchange(MessagePacket(options, out, m_Context, m_Sequence), response, 2) ||
+                response.size() != 28 || Read32(response.data() + RpcHeaderSize) != 0)
+            {
+                return false;
+            }
+            response.clear();
         }
-        if (!Exchange(Request(options, 1, true, 4, m_Sequence), response, 2))
+        if (!Exchange(ChatPollPacket(options, m_Context, m_Sequence), response, 2) || response.size() < 44)
         {
             return false;
         }
@@ -319,8 +360,35 @@ public:
     }
 
 private:
+    enum class ReplyIds { Unknown, Echo, FixedOne };
     CURL *m_Handle = nullptr;
     uint32_t m_Sequence = 1;
+    uint8_t m_Context = 0;
+    ReplyIds m_ReplyIds = ReplyIds::Unknown;
+
+    bool ValidReplyId(uint32_t request, uint32_t reply)
+    {
+        if (m_ReplyIds == ReplyIds::FixedOne)
+        {
+            return reply == 1;
+        }
+        if (request == reply)
+        {
+            if (request != 1)
+            {
+                m_ReplyIds = ReplyIds::Echo;
+            }
+            return true;
+        }
+        // The original standalone server under Wine responds with call ID 1.
+        // Each socket has only one outstanding request.
+        if (m_ReplyIds == ReplyIds::Unknown && reply == 1)
+        {
+            m_ReplyIds = ReplyIds::FixedOne;
+            return true;
+        }
+        return false;
+    }
 
     bool Transfer(void *buffer, size_t length, bool send, Clock::time_point deadline)
     {
@@ -362,7 +430,7 @@ private:
             Bytes fragment(HeaderSize);
             if (!Transfer(fragment.data(), fragment.size(), false, deadline) ||
                 fragment[0] != 5 || fragment[1] != 0 || fragment[2] != expectedType ||
-                fragment[4] != 0x10 || Read32(fragment.data() + 12) != sequence ||
+                fragment[4] != 0x10 || !ValidReplyId(sequence, Read32(fragment.data() + 12)) ||
                 ((fragment[3] & 1u) != 0) != first)
             {
                 return false;
@@ -406,12 +474,17 @@ void Run(LinkOptions options)
         std::lock_guard<std::mutex> guard(linkMutex);
         position = localPosition;
     }
-    healthy = healthy && tracking.Publish(options, position);
-    bool chatReady = healthy && chat.Open(options) && chat.Bind(true, group);
+    healthy = healthy && tracking.Publish(options, position, true);
+    std::string initialMessage;
+    bool chatReady = healthy && chat.OpenChat(options, group, initialMessage);
     {
         std::lock_guard<std::mutex> guard(linkMutex);
         linkView.Connected = healthy;
         linkView.ChatAvailable = chatReady;
+        if (!initialMessage.empty())
+        {
+            linkView.Chat.push_back(std::move(initialMessage));
+        }
         linkView.Status = healthy ? (chatReady ? "Linked" : "Linked — chat unavailable") : "Could not join the UOAM session.";
     }
 
