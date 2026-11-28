@@ -23,7 +23,7 @@ const lumberResults = {
     success: new Set([500498, 1072540, 1072541, 1072542, 1072543, 1072544, 1072545, 1072546]),
     blocked: new Set([500487, 500489, 500497])
 };
-const blockedForBoth = new Set([500446, 1005213, 1019045, 1042001, 1061637, 1062334]);
+const blockedForBoth = new Set([500237, 500446, 1005213, 1019045, 1042001, 1061637, 1062334]);
 const brokenTool = new Set([500499, 1044038]);
 const pollInterval = 50;
 const toolUseInterval = 1100;

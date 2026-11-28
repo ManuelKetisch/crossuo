@@ -231,7 +231,7 @@ public:
     virtual bool Walking() { return (LastStepTime > (uint32_t)(g_Ticks - WALKING_DELAY)); }
     virtual bool NoIterateAnimIndex()
     {
-        return ((LastStepTime > (uint32_t)(g_Ticks - WALKING_DELAY)) && m_Steps.empty());
+        return !AnimationFromServer && Walking() && m_Steps.empty();
     }
 
     void UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChange = false);

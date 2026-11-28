@@ -4703,7 +4703,8 @@ static void DrawResizepicGump_Internal(uint16_t id, int x, int y, int width, int
         {
             continue;
         }
-        if (hdPlaced || th[i]->StandaloneU < 1.0f || th[i]->StandaloneV < 1.0f)
+        if (hdPlaced || th[i]->StandaloneU < 1.0f || th[i]->StandaloneV < 1.0f ||
+            th[i]->TrackedStandaloneVramBytes > 0)
         {
             th[i]->Draw(drawX, drawY, drawWidth, drawHeight, false);
         }

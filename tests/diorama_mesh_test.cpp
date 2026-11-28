@@ -516,6 +516,105 @@ void TestRsk12UprightSpriteNonClipping()
         100, 100, 0.0f, 101, 100, 20.0f, 40.0f, false));
 }
 
+void TestMultiTileTreeShadowsAndNonCanopyClassification()
+{
+    // 1. Non-canopy tiles must not be misclassified as tall foliage shadow casters.
+    const DioramaMaterialParams treeTerrain =
+        DioramaMaterialTable_ClassifyStatic(0x2E69u, 0ull, 0u, false, 0u, "tree terrain");
+    EXPECT_TRUE(!treeTerrain.isFoliage);
+    EXPECT_TRUE(!treeTerrain.castsShadow);
+    EXPECT_TRUE(treeTerrain.extrusionTemplate == DioramaExtrusionTemplate::FlatFloorDecal);
+
+    const DioramaMaterialParams fallenLeaves =
+        DioramaMaterialTable_ClassifyStatic(0x1B1Fu, 0ull, 0u, false, 0u, "leaves");
+    EXPECT_TRUE(!fallenLeaves.isFoliage);
+    EXPECT_TRUE(!fallenLeaves.castsShadow);
+
+    const DioramaMaterialParams stump =
+        DioramaMaterialTable_ClassifyStatic(0x0DACu, kDioramaTileFlag_Impassable, 6u, false, 0u, "tree stump");
+    EXPECT_TRUE(!stump.isFoliage);
+    EXPECT_TRUE(stump.materialClass == DioramaMaterialClass::Wood);
+
+    const DioramaMaterialParams sail =
+        DioramaMaterialTable_ClassifyStatic(0x3E59u, kDioramaTileFlag_Foliage, 20u, false, 0u, "sail");
+    EXPECT_TRUE(!sail.isFoliage);
+
+    const DioramaMaterialParams vines =
+        DioramaMaterialTable_ClassifyStatic(0x0D81u, 0ull, 10u, false, 0u, "vines");
+    EXPECT_TRUE(!vines.castsShadow);
+
+    const DioramaMaterialParams fern =
+        DioramaMaterialTable_ClassifyStatic(0x0C9Fu, 0ull, 0u, false, 0u, "fern");
+    EXPECT_TRUE(!fern.castsShadow);
+
+    // 2. Large multi-tile tree (Jhelom-style 5-tile horizontal diagonal span: 1 impassable trunk
+    //    tile + 4 overhang tree/leaves strips) must:
+    //    - Emit ZERO foliage vertices in opaqueIndices (no opaque G-Buffer card self-shadowing!)
+    //    - Deduplicate overlapping tree+leaves on the same tile
+    //    - Emit grounded trunk vertices ONLY on the impassable trunk tile (not on outer strips)
+    DioramaChunkInput chunk = MakeFlatGrassChunk(0u, 10, 10, 0);
+    for (int k = 0; k < 5; ++k)
+    {
+        const uint8_t lx = uint8_t(1 + k);
+        const uint8_t ly = uint8_t(6 - k);
+        if (k >= 1 && k <= 3)
+        {
+            DioramaStaticInstance treeSlice;
+            treeSlice.localX = lx;
+            treeSlice.localY = ly;
+            treeSlice.z = 0;
+            treeSlice.graphic = uint16_t(0x0D6Eu + k);
+            treeSlice.tileFlags = (k == 2) ? kDioramaTileFlag_Impassable : 0ull;
+            treeSlice.height = 20u;
+            std::strncpy(treeSlice.nameHint, "tree", sizeof(treeSlice.nameHint) - 1u);
+            chunk.statics.push_back(treeSlice);
+        }
+        DioramaStaticInstance leavesSlice;
+        leavesSlice.localX = lx;
+        leavesSlice.localY = ly;
+        leavesSlice.z = 0;
+        leavesSlice.graphic = uint16_t(0x0D7Au + k);
+        leavesSlice.tileFlags = kDioramaTileFlag_Foliage;
+        leavesSlice.height = 2u;
+        std::strncpy(leavesSlice.nameHint, "leaves", sizeof(leavesSlice.nameHint) - 1u);
+        chunk.statics.push_back(leavesSlice);
+    }
+
+    DioramaChunkMeshData mesh;
+    DioramaWorldMesh_BuildChunk(chunk, &mesh);
+
+    // Terrain-only opaque indices (64 quads * 6 indices = 384): zero opaque foliage cards!
+    EXPECT_TRUE(mesh.opaqueIndexCount == 64u * 6u);
+    EXPECT_TRUE(mesh.shadowProxyIndexCount > 0u);
+
+    // Verify all shadow proxy vertices belong to foliage and that ground-level trunk vertices
+    // (worldZ == 0) exist ONLY near the single trunk tile (lx=3, ly=4 -> cx=(83-84)*22 = -22).
+    const float trunkCx = float((10 * 8 + 3) - (10 * 8 + 4)) * 22.0f;
+    uint32_t groundTrunkVerts = 0u;
+    uint32_t strayGroundVerts = 0u;
+    for (uint32_t idx = mesh.shadowProxyIndexOffset;
+         idx < mesh.shadowProxyIndexOffset + mesh.shadowProxyIndexCount;
+         ++idx)
+    {
+        const DioramaWorldVertex &v = mesh.vertices[mesh.indices[idx]];
+        EXPECT_TRUE((v.materialFlags & kDioramaVertexFlag_CastsShadow) != 0u);
+        EXPECT_TRUE((v.materialFlags & kDioramaVertexFlag_ProxyShadow) != 0u);
+        if (v.worldZ < 1.0f)
+        {
+            if (std::fabs(v.pos[0] - trunkCx) <= 10.0f)
+            {
+                ++groundTrunkVerts;
+            }
+            else
+            {
+                ++strayGroundVerts;
+            }
+        }
+    }
+    EXPECT_TRUE(groundTrunkVerts > 0u);
+    EXPECT_TRUE(strayGroundVerts == 0u);
+}
+
 } // namespace
 
 int main()
@@ -525,6 +624,7 @@ int main()
     TestArchitectureTemplatesProxyShadowsAndCutaway();
     TestLruChunkCacheBudgetAndInactiveRelease();
     TestRsk12UprightSpriteNonClipping();
+    TestMultiTileTreeShadowsAndNonCanopyClassification();
 
     if (g_Failures != 0)
     {

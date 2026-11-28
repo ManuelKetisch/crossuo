@@ -123,6 +123,15 @@ struct GridIconFitRect
     float Scale = 1.0f;
 };
 
+struct GridInventoryStackSource
+{
+    uint32_t Serial = 0u;
+    uint32_t ParentSerial = 0u;
+    uint32_t Count = 1u;
+    uint8_t NestDepth = 0u;
+    std::string ContainerPath; // "" for direct child of active container; else e.g. "Reagent Bag"
+};
+
 struct GridInventoryEntry
 {
     uint32_t Serial = 0;
@@ -131,19 +140,51 @@ struct GridInventoryEntry
     uint16_t DrawGraphic = 0;
     uint16_t Hue = 0;
     uint32_t Count = 1;
+    uint32_t MaxSingleStackCount = 1; // Largest single real stack count (split ceiling)
     uint16_t Weight = 0;
     uint8_t Layer = 0;
     uint8_t NestDepth = 0; // 0 = direct child of active container, 1+ = inside nested sub-bag(s)
     uint64_t TileFlags = 0;
     bool IsContainer = false;
+    bool IsStackable = false;
     bool PartialHue = false;
     bool DoubleDraw = false;
     bool ContainerOpened = false;
     uint32_t ChildCount = 0; // Direct loaded children count for bag containers
     ItemCategory Category = ItemCategory::Misc;
     std::string Name;
-    std::string ContainerPath; // "" for direct children; e.g. "Reagent Bag" or "Loot Bag > Gems"
-    std::string SearchText; // pre-lowercased name + OPL text for fast <1 ms filtering
+    std::string SortName;      // Normalized lowercased item name without leading count/articles
+    std::string ContainerPath; // "" for direct children; e.g. "Reagent Bag" or "2 bags"
+    std::string SearchText;    // pre-lowercased name + OPL text for fast <1 ms filtering
+    std::vector<GridInventoryStackSource> StackSources; // All real stacks merged into this slot
+};
+
+struct GridInventoryHoverInfo
+{
+    uint32_t Serial = 0u;
+    uint32_t TotalCount = 0u;
+    bool IsAggregated = false;
+    uint8_t NestDepth = 0u;
+    std::string ContainerPath;
+    std::vector<GridInventoryStackSource> StackSources;
+};
+
+enum class GridSlotPressAction : uint8_t
+{
+    None = 0,
+    OpenSplit,
+    PickupWhole
+};
+
+struct GridSlotPressState
+{
+    uint32_t Serial = 0u;
+    bool IsStackable = false;
+    uint32_t MaxSingleStackCount = 1u;
+    uint32_t StartTicks = 0u;
+    float StartMouseX = 0.0f;
+    float StartMouseY = 0.0f;
+    bool Triggered = false;
 };
 
 struct GridInventoryRawItem
@@ -214,6 +255,11 @@ bool GridInventory_IsPotionGraphic(uint16_t graphic);
 bool GridInventory_IsScrollGraphic(uint16_t graphic);
 bool GridInventory_IsBagContainer(uint16_t graphic, uint64_t tileFlags);
 bool GridInventory_IsTrappedContainerText(const char *nameLower, const char *oplLower);
+uint16_t GridInventory_CanonicalStackGraphic(uint16_t graphic);
+bool GridInventory_IsStackable(uint16_t graphic, uint64_t tileFlags, uint32_t count = 1u);
+bool GridInventory_IsBookDropTarget(uint16_t graphic);
+std::string GridInventory_NormalizeSortName(const std::string &name);
+std::string GridInventory_NormalizeStackName(const std::string &name);
 
 ItemCategory GridInventory_ClassifyItem(
     uint16_t graphic,
@@ -229,6 +275,23 @@ void GridInventory_CollectEntries(
     void *userData,
     std::vector<GridInventoryEntry> &outEntries,
     GridInventoryCollectStats *outStats = nullptr);
+
+void GridInventory_AggregateStackables(std::vector<GridInventoryEntry> &entries);
+
+GridSlotPressAction GridInventory_EvaluateSlotPress(
+    GridSlotPressState &state,
+    uint32_t nowTicks,
+    float mouseX,
+    float mouseY,
+    bool mouseDown,
+    bool shiftHeld,
+    uint32_t longPressDelayMs = 350u,
+    float dragThresholdPx = 5.0f);
+
+uint32_t GridInventory_ResolveDropTarget(
+    const CursorDragState &cursor,
+    const GridInventoryEntry &targetEntry,
+    uint32_t activeContainerSerial);
 
 std::vector<uint32_t> GridInventory_BuildBreadcrumb(
     uint32_t rootSerial,
@@ -354,6 +417,9 @@ void GridInventoryHud_Toggle();
 
 // Exports the hovered item serial for MOD-017 (ItemTooltipHud); 0 when none.
 uint32_t GridInventoryHud_GetHoveredSerial();
+
+// Exports aggregated stack / bag provenance metadata for the currently hovered grid slot.
+bool GridInventoryHud_GetHoveredInfo(GridInventoryHoverInfo &outInfo);
 
 void GridInventoryHud_Draw();
 void GridInventoryHud_DrawCursorOverlay();

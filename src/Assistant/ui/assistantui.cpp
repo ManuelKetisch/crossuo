@@ -310,6 +310,8 @@ void AssistantUI_Init()
     {
         return;
     }
+    // Logout closes the script queue. Reopen it before this session can start scripts.
+    ScriptQueue_Reset();
     // install the UI events consumer (journal pane feed); handlers unchanged
     s_PreviousEvents = g_AssistantEvents;
     g_AssistantEvents = AssistantUIEvents_Get();

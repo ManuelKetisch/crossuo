@@ -292,6 +292,7 @@ static std::unordered_map<uint64_t, DioramaBlockSigCacheEntry> s_dioramaBlockSig
 static uint64_t s_dioramaSigFrame = 0ull;
 static int s_dioramaSigLastMap = -1;
 static uint32_t s_dioramaSigLastTeleportGen = 0u;
+static uint32_t s_dioramaSigLastFoliageMode = ~0u;
 static DioramaChunkInput s_dioramaReusableChunkInput;
 
 static int8_t SampleBlockLandZ(int map, int worldX, int worldY, int8_t fallbackZ)
@@ -431,13 +432,20 @@ static void SyncDioramaWorldChunks(
     const int patchesCount = g_MapManager.PatchesCount;
     const bool editingCustomHouse = (g_CustomHouseGump != nullptr);
 
+    const uint32_t foliageModeBits =
+        (uint32_t(g_Season) << 2u) |
+        (g_ConfigManager.GetDrawStumps() ? 2u : 0u) |
+        (g_ConfigManager.GetNoVegetation() ? 1u : 0u);
+
     ++s_dioramaSigFrame;
     if (actualMap != s_dioramaSigLastMap || teleportGen != s_dioramaSigLastTeleportGen ||
+        foliageModeBits != s_dioramaSigLastFoliageMode ||
         s_dioramaBlockSigCache.size() > 1024u)
     {
         s_dioramaBlockSigCache.clear();
         s_dioramaSigLastMap = actualMap;
         s_dioramaSigLastTeleportGen = teleportGen;
+        s_dioramaSigLastFoliageMode = foliageModeBits;
     }
 
     const auto isNeighborBlockLoaded = [&](int nbx, int nby) -> bool {
@@ -512,7 +520,7 @@ static void SyncDioramaWorldChunks(
                 cacheEntry.hasMulti = blockHasMulti;
                 cacheEntry.lastVerifiedFrame = s_dioramaSigFrame;
             }
-            const uint32_t sig = cacheEntry.signature;
+            const uint32_t sig = MixHashU32(cacheEntry.signature, foliageModeBits);
             if (!HD2DGpuPipelines_NeedsDioramaChunkBuild(key, sig))
             {
                 continue;
@@ -574,6 +582,10 @@ static void SyncDioramaWorldChunks(
                         }
                         CRenderStaticObject *rso = ro->StaticGroupObjectPtr();
                         if (rso == nullptr || rso->GetStaticData() == nullptr)
+                        {
+                            continue;
+                        }
+                        if (!rso->CheckDrawFoliage() || !rso->CheckDrawVegetation())
                         {
                             continue;
                         }

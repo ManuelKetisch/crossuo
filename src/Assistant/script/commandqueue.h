@@ -242,8 +242,7 @@ void ScriptQueue_Drain();
 // ScriptQueue_Exec fail fast for late pushers. Never blocks.
 void ScriptQueue_Shutdown();
 
-// Test hook: re-arms the queue after Shutdown (the client never calls this -
-// a fresh process starts fresh; the harness restarts the flow in-process).
+// Reopen the queue after shutdown, before starting scripts in a new session.
 void ScriptQueue_Reset();
 
 // Queue capacity (drop-oldest beyond this). The default covers interactive

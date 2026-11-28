@@ -26,7 +26,6 @@
 #include "CrossUO.h"
 #include "GameObjects/ObjectOnCursor.h"
 #include "Globals.h"
-#include "Gumps/GumpDrag.h"
 #include "Managers/GumpManager.h"
 #include "Managers/MouseManager.h"
 #include "Managers/ObjectPropertiesManager.h"
@@ -119,6 +118,7 @@ void CollectEntriesRecursive(
         entry.Graphic = raw.Graphic;
         entry.Hue = GridInventory_MaskHue(raw.RawColor);
         entry.Count = (raw.Count > 0u) ? raw.Count : 1u;
+        entry.MaxSingleStackCount = entry.Count;
         entry.Weight = raw.Weight;
         entry.Layer = raw.Layer;
         entry.NestDepth = depth;
@@ -127,11 +127,24 @@ void CollectEntriesRecursive(
             entry.Graphic, entry.Count, entry.TileFlags, entry.DoubleDraw);
         const bool isLoaded = raw.ContentsSynced || raw.Opened || raw.DirectChildCount > 0u;
         entry.IsContainer = isBag;
+        entry.IsStackable = !isBag && GridInventory_IsStackable(entry.Graphic, entry.TileFlags, entry.Count);
         entry.PartialHue = GridInventory_ResolvePartialHue(raw.RawColor, raw.TilePartialHue);
         entry.ContainerOpened = isBag && isLoaded;
         entry.ChildCount = isBag ? raw.DirectChildCount : 0u;
         entry.Name = raw.Name;
+        entry.SortName = GridInventory_NormalizeSortName(entry.Name);
         entry.ContainerPath = pathPrefix;
+
+        if (entry.IsStackable)
+        {
+            GridInventoryStackSource src;
+            src.Serial = entry.Serial;
+            src.ParentSerial = entry.ParentSerial;
+            src.Count = entry.Count;
+            src.NestDepth = entry.NestDepth;
+            src.ContainerPath = entry.ContainerPath;
+            entry.StackSources.push_back(std::move(src));
+        }
 
         const std::string nameLower = GridInventory_ToLowerAscii(entry.Name);
         const std::string oplLower = GridInventory_ToLowerAscii(raw.OplText);
@@ -341,6 +354,166 @@ bool GridInventory_IsTrappedContainerText(const char *nameLower, const char *opl
     return ContainsSubstring(nameLower, "trapped") || ContainsSubstring(oplLower, "trapped");
 }
 
+uint16_t GridInventory_CanonicalStackGraphic(uint16_t graphic)
+{
+    if (graphic == 0x0EEEu || graphic == 0x0EEFu)
+    {
+        return 0x0EEDu;
+    }
+    if (graphic == 0x0EF1u || graphic == 0x0EF2u)
+    {
+        return 0x0EF0u;
+    }
+    return graphic;
+}
+
+bool GridInventory_IsStackable(uint16_t graphic, uint64_t tileFlags, uint32_t count)
+{
+    return ((tileFlags & kFlagGeneric) != 0ULL) || GridInventory_IsGoldGraphic(graphic) || count > 1u;
+}
+
+bool GridInventory_IsBookDropTarget(uint16_t graphic)
+{
+    switch (graphic)
+    {
+        case 0x0E3Bu:
+        case 0x0EFAu:
+        case 0x2252u:
+        case 0x2253u:
+        case 0x2254u:
+        case 0x2259u:
+        case 0x225Au:
+        case 0x225Bu:
+        case 0x22C5u:
+        case 0x238Cu:
+        case 0x23A0u:
+        case 0x2D50u:
+        case 0x2D9Du:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::string GridInventory_NormalizeSortName(const std::string &name)
+{
+    // Trim & collapse internal whitespace while lowercasing ASCII.
+    std::string lower;
+    lower.reserve(name.size());
+    bool prevSpace = true;
+    for (size_t i = 0; i < name.size(); ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        if (std::isspace(ch))
+        {
+            if (!prevSpace)
+            {
+                lower.push_back(' ');
+                prevSpace = true;
+            }
+        }
+        else
+        {
+            lower.push_back(static_cast<char>(std::tolower(ch)));
+            prevSpace = false;
+        }
+    }
+    if (!lower.empty() && lower.back() == ' ')
+    {
+        lower.pop_back();
+    }
+
+    // Strip leading UO OPL stack count prefix (e.g. "8028 gold coins", "20,000 silver coins").
+    size_t pos = 0u;
+    if (pos < lower.size() && std::isdigit(static_cast<unsigned char>(lower[pos])))
+    {
+        size_t scan = pos;
+        while (scan < lower.size() &&
+               (std::isdigit(static_cast<unsigned char>(lower[scan])) ||
+                lower[scan] == ',' || lower[scan] == '.'))
+        {
+            ++scan;
+        }
+        if (scan < lower.size() && lower[scan] == ' ')
+        {
+            size_t rest = scan + 1u;
+            bool hasAlpha = false;
+            for (size_t k = rest; k < lower.size(); ++k)
+            {
+                if (std::isalpha(static_cast<unsigned char>(lower[k])))
+                {
+                    hasAlpha = true;
+                    break;
+                }
+            }
+            if (hasAlpha)
+            {
+                pos = rest;
+            }
+        }
+    }
+
+    // Strip leading indefinite article ("a " / "an ") so "a black pearl" sorts & stacks cleanly.
+    if (pos + 2u < lower.size() && lower[pos] == 'a' && lower[pos + 1u] == ' ')
+    {
+        pos += 2u;
+    }
+    else if (pos + 3u < lower.size() && lower[pos] == 'a' && lower[pos + 1u] == 'n' &&
+             lower[pos + 2u] == ' ')
+    {
+        pos += 3u;
+    }
+
+    return lower.substr(pos);
+}
+
+std::string GridInventory_NormalizeStackName(const std::string &name)
+{
+    std::string base = GridInventory_NormalizeSortName(name);
+    if (base.size() <= 3u)
+    {
+        return base;
+    }
+
+    // Normalize simple English plural suffixes on the trailing word so "1 Gold Coin" /
+    // tiledata "gold coin" and "8028 Gold Coins" share one canonical stack identity,
+    // while distinct names like "Lesser Poison Potion" vs "Greater Poison Potion" stay separate.
+    const size_t lastSpace = base.rfind(' ');
+    const size_t wordStart = (lastSpace == std::string::npos) ? 0u : (lastSpace + 1u);
+    const size_t wordLen = base.size() - wordStart;
+    if (wordLen <= 3u)
+    {
+        return base;
+    }
+
+    auto endsWith = [&base](const char *suffix) -> bool {
+        const size_t slen = std::strlen(suffix);
+        return base.size() >= slen && base.compare(base.size() - slen, slen, suffix) == 0;
+    };
+
+    if (wordLen > 4u && endsWith("ies"))
+    {
+        base.resize(base.size() - 3u);
+        base.push_back('y');
+    }
+    else if (wordLen > 4u &&
+             (endsWith("ches") || endsWith("shes") || endsWith("xes") ||
+              endsWith("zes") || endsWith("sses")))
+    {
+        base.resize(base.size() - 2u);
+    }
+    else if (base.back() == 's')
+    {
+        const char prev = base[base.size() - 2u];
+        if (prev != 's' && prev != 'u' && prev != 'i')
+        {
+            base.pop_back();
+        }
+    }
+
+    return base;
+}
+
 ItemCategory GridInventory_ClassifyItem(
     uint16_t graphic,
     uint64_t tileFlags,
@@ -411,6 +584,309 @@ void GridInventory_CollectEntries(
     {
         *outStats = std::move(localStats);
     }
+}
+
+void GridInventory_AggregateStackables(std::vector<GridInventoryEntry> &entries)
+{
+    if (entries.size() <= 1u)
+    {
+        return;
+    }
+
+    struct StackGroupKey
+    {
+        uint16_t Graphic = 0u;
+        uint16_t Hue = 0u;
+        uint8_t Category = 0u;
+        std::string StackName;
+
+        bool operator==(const StackGroupKey &other) const
+        {
+            return Graphic == other.Graphic &&
+                   Hue == other.Hue &&
+                   Category == other.Category &&
+                   StackName == other.StackName;
+        }
+    };
+
+    struct StackGroupKeyHash
+    {
+        size_t operator()(const StackGroupKey &k) const
+        {
+            size_t h = static_cast<size_t>(k.Graphic);
+            h = (h * 1315423911u) ^ static_cast<size_t>(k.Hue);
+            h = (h * 1315423911u) ^ static_cast<size_t>(k.Category);
+            h ^= std::hash<std::string>{}(k.StackName) + 0x9E3779B9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    std::vector<GridInventoryEntry> merged;
+    merged.reserve(entries.size());
+    std::unordered_map<StackGroupKey, size_t, StackGroupKeyHash> groupToMergedIdx;
+    groupToMergedIdx.reserve(entries.size());
+
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        GridInventoryEntry &item = entries[i];
+        const bool isStackable =
+            !item.IsContainer &&
+            (item.IsStackable || GridInventory_IsStackable(item.Graphic, item.TileFlags, item.Count));
+        if (!isStackable)
+        {
+            merged.push_back(std::move(item));
+            continue;
+        }
+
+        item.IsStackable = true;
+        if (item.StackSources.empty())
+        {
+            GridInventoryStackSource src;
+            src.Serial = item.Serial;
+            src.ParentSerial = item.ParentSerial;
+            src.Count = item.Count;
+            src.NestDepth = item.NestDepth;
+            src.ContainerPath = item.ContainerPath;
+            item.StackSources.push_back(std::move(src));
+        }
+
+        StackGroupKey key;
+        key.Graphic = GridInventory_CanonicalStackGraphic(item.Graphic);
+        key.Hue = item.Hue;
+        key.Category = static_cast<uint8_t>(item.Category);
+        key.StackName = GridInventory_NormalizeStackName(item.Name);
+
+        auto it = groupToMergedIdx.find(key);
+        if (it == groupToMergedIdx.end())
+        {
+            const size_t newIdx = merged.size();
+            groupToMergedIdx.emplace(std::move(key), newIdx);
+            merged.push_back(std::move(item));
+        }
+        else
+        {
+            GridInventoryEntry &dst = merged[it->second];
+
+            // Saturating total count & weight accumulation.
+            const uint64_t totalCount =
+                static_cast<uint64_t>(dst.Count) + static_cast<uint64_t>(item.Count);
+            dst.Count = (totalCount > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(totalCount);
+
+            const uint32_t totalWeight =
+                static_cast<uint32_t>(dst.Weight) + static_cast<uint32_t>(item.Weight);
+            dst.Weight = (totalWeight > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(totalWeight);
+
+            dst.TileFlags |= item.TileFlags;
+            dst.PartialHue = dst.PartialHue || item.PartialHue;
+
+            // Merge search text cleanly so searching any constituent's text/OPL still matches.
+            if (!item.SearchText.empty() &&
+                dst.SearchText.find(item.SearchText) == std::string::npos)
+            {
+                if (!dst.SearchText.empty())
+                {
+                    dst.SearchText.push_back(' ');
+                }
+                dst.SearchText += item.SearchText;
+            }
+
+            // Append constituent stack sources.
+            for (size_t s = 0; s < item.StackSources.size(); ++s)
+            {
+                dst.StackSources.push_back(std::move(item.StackSources[s]));
+            }
+
+            // Prefer the richer display name (e.g. non-empty, longer descriptive name) if dst had fallback.
+            if (dst.Name.empty() && !item.Name.empty())
+            {
+                dst.Name = item.Name;
+                dst.SortName = GridInventory_NormalizeSortName(dst.Name);
+            }
+        }
+    }
+
+    // Finalize merged entries: pick primary representative stack (largest Count, shallowest bag,
+    // lowest Serial), recompute stack draw graphic & double-draw from total Count, and summarize bag provenance.
+    for (size_t i = 0; i < merged.size(); ++i)
+    {
+        GridInventoryEntry &e = merged[i];
+        if (e.SortName.empty() && !e.Name.empty())
+        {
+            e.SortName = GridInventory_NormalizeSortName(e.Name);
+        }
+        if (!e.IsStackable || e.StackSources.empty())
+        {
+            continue;
+        }
+
+        std::sort(
+            e.StackSources.begin(),
+            e.StackSources.end(),
+            [](const GridInventoryStackSource &a, const GridInventoryStackSource &b) {
+                if (a.Count != b.Count)
+                {
+                    return a.Count > b.Count;
+                }
+                if (a.NestDepth != b.NestDepth)
+                {
+                    return a.NestDepth < b.NestDepth;
+                }
+                return a.Serial < b.Serial;
+            });
+
+        const GridInventoryStackSource &primary = e.StackSources[0];
+        e.Serial = primary.Serial;
+        e.ParentSerial = primary.ParentSerial;
+        e.MaxSingleStackCount = primary.Count;
+
+        // Recompute draw graphic & double-draw from the aggregated total count.
+        const uint16_t baseGraphic = GridInventory_CanonicalStackGraphic(e.Graphic);
+        e.DrawGraphic = GridInventory_ResolveStackDrawGraphic(
+            baseGraphic, e.Count, e.TileFlags, e.DoubleDraw);
+
+        if (e.StackSources.size() == 1u)
+        {
+            e.NestDepth = primary.NestDepth;
+            e.ContainerPath = primary.ContainerPath;
+        }
+        else
+        {
+            std::unordered_set<uint32_t> distinctParents;
+            uint8_t minDepth = 255u;
+            uint8_t maxDepth = 0u;
+            for (size_t s = 0; s < e.StackSources.size(); ++s)
+            {
+                distinctParents.insert(e.StackSources[s].ParentSerial);
+                if (e.StackSources[s].NestDepth < minDepth)
+                {
+                    minDepth = e.StackSources[s].NestDepth;
+                }
+                if (e.StackSources[s].NestDepth > maxDepth)
+                {
+                    maxDepth = e.StackSources[s].NestDepth;
+                }
+            }
+
+            if (distinctParents.size() <= 1u)
+            {
+                e.NestDepth = primary.NestDepth;
+                e.ContainerPath = primary.ContainerPath;
+            }
+            else
+            {
+                e.NestDepth = maxDepth;
+                char bagSummary[48] = {};
+                std::snprintf(
+                    bagSummary,
+                    sizeof(bagSummary),
+                    "%u bags (%u stacks)",
+                    static_cast<unsigned>(distinctParents.size()),
+                    static_cast<unsigned>(e.StackSources.size()));
+                e.ContainerPath = bagSummary;
+            }
+        }
+    }
+
+    entries = std::move(merged);
+}
+
+GridSlotPressAction GridInventory_EvaluateSlotPress(
+    GridSlotPressState &state,
+    uint32_t nowTicks,
+    float mouseX,
+    float mouseY,
+    bool mouseDown,
+    bool shiftHeld,
+    uint32_t longPressDelayMs,
+    float dragThresholdPx)
+{
+    if (!mouseDown)
+    {
+        state = GridSlotPressState();
+        return GridSlotPressAction::None;
+    }
+
+    if (state.Serial == 0u || state.Triggered)
+    {
+        return GridSlotPressAction::None;
+    }
+
+    const uint32_t effectiveDelay = (longPressDelayMs < 150u) ? 150u : longPressDelayMs;
+    const float effectiveDist = (dragThresholdPx < 1.0f) ? 1.0f : dragThresholdPx;
+    const float dx = mouseX - state.StartMouseX;
+    const float dy = mouseY - state.StartMouseY;
+    const bool dragged = (dx * dx + dy * dy) >= (effectiveDist * effectiveDist);
+    const bool longPressed = (nowTicks - state.StartTicks) >= effectiveDelay;
+
+    if (!dragged && !longPressed)
+    {
+        return GridSlotPressAction::None;
+    }
+
+    state.Triggered = true;
+    if (state.IsStackable && state.MaxSingleStackCount > 1u && !shiftHeld)
+    {
+        return GridSlotPressAction::OpenSplit;
+    }
+    return GridSlotPressAction::PickupWhole;
+}
+
+uint32_t GridInventory_ResolveDropTarget(
+    const CursorDragState &cursor,
+    const GridInventoryEntry &targetEntry,
+    uint32_t activeContainerSerial)
+{
+    if (!cursor.Enabled || cursor.Serial == 0u)
+    {
+        return 0u;
+    }
+
+    if (targetEntry.IsContainer)
+    {
+        return targetEntry.Serial;
+    }
+
+    if (GridInventory_IsBookDropTarget(targetEntry.Graphic))
+    {
+        return targetEntry.Serial;
+    }
+
+    // Dropping a stackable item onto a matching stackable slot stacks directly onto
+    // an eligible constituent stack (preferring one with room below UO's 60,000 stack cap).
+    const uint16_t cursorGraphic = GridInventory_CanonicalStackGraphic(cursor.Graphic);
+    const uint16_t targetGraphic = GridInventory_CanonicalStackGraphic(targetEntry.Graphic);
+    const uint16_t cursorHue = GridInventory_MaskHue(cursor.Hue);
+    if (targetEntry.IsStackable && cursorGraphic == targetGraphic && cursorHue == targetEntry.Hue)
+    {
+        constexpr uint32_t kUoMaxStackCount = 60000u;
+        uint32_t fallbackSerial = 0u;
+        for (size_t i = 0; i < targetEntry.StackSources.size(); ++i)
+        {
+            const GridInventoryStackSource &src = targetEntry.StackSources[i];
+            if (src.Serial == 0u || src.Serial == cursor.Serial)
+            {
+                continue;
+            }
+            if (fallbackSerial == 0u)
+            {
+                fallbackSerial = src.Serial;
+            }
+            if (src.Count + static_cast<uint32_t>(cursor.Count) <= kUoMaxStackCount)
+            {
+                return src.Serial;
+            }
+        }
+        if (fallbackSerial != 0u)
+        {
+            return fallbackSerial;
+        }
+        if (targetEntry.Serial != 0u && targetEntry.Serial != cursor.Serial)
+        {
+            return targetEntry.Serial;
+        }
+    }
+
+    return activeContainerSerial;
 }
 
 std::vector<uint32_t> GridInventory_BuildBreadcrumb(
@@ -598,14 +1074,28 @@ void GridInventory_FilterAndSort(
         }
     }
 
-    auto nameKey = [](const GridInventoryEntry &e) -> const std::string & {
-        return !e.SearchText.empty() ? e.SearchText : e.Name;
+    auto nameKey = [](const GridInventoryEntry &e) -> std::string {
+        if (!e.SortName.empty())
+        {
+            return e.SortName;
+        }
+        if (!e.Name.empty())
+        {
+            return GridInventory_NormalizeSortName(e.Name);
+        }
+        return e.SearchText;
     };
+
+    std::vector<std::string> sortKeys(items.size());
+    for (size_t idx : outIndices)
+    {
+        sortKeys[idx] = nameKey(items[idx]);
+    }
 
     std::sort(
         outIndices.begin(),
         outIndices.end(),
-        [&items, sortMode, &nameKey](size_t lhsIdx, size_t rhsIdx) {
+        [&items, &sortKeys, sortMode](size_t lhsIdx, size_t rhsIdx) {
             const GridInventoryEntry &a = items[lhsIdx];
             const GridInventoryEntry &b = items[rhsIdx];
 
@@ -643,8 +1133,8 @@ void GridInventory_FilterAndSort(
                     break;
             }
 
-            const std::string &na = nameKey(a);
-            const std::string &nb = nameKey(b);
+            const std::string &na = sortKeys[lhsIdx];
+            const std::string &nb = sortKeys[rhsIdx];
             if (na != nb)
             {
                 return na < nb;
@@ -954,8 +1444,8 @@ GridInventoryLayout GridInventory_ComputeLayout(
     constexpr float kFooterSingleH = 26.0f;
     constexpr float kFooterCompactH = 42.0f;
 
-    // Representative widths for the 6 category pills: All, Gear, Reagents, Potions, Scrolls, Quest.
-    static const float kDefaultChipWidths[6] = { 34.0f, 44.0f, 68.0f, 58.0f, 54.0f, 52.0f };
+    // Representative widths for the 7 category pills: All, Gear, Reagents, Potions, Scrolls, Quest, Misc.
+    static const float kDefaultChipWidths[7] = { 34.0f, 44.0f, 68.0f, 58.0f, 54.0f, 52.0f, 44.0f };
 
     const float clampedW = std::max(kGridInventoryMinW, windowWidth);
     const float clampedH = std::max(kGridInventoryMinH, windowHeight);
@@ -971,7 +1461,7 @@ GridInventoryLayout GridInventory_ComputeLayout(
     layout.SearchInputWidth = std::max(80.0f, layout.ContentWidth - layout.SortComboWidth - searchGap);
 
     layout.CategoryChipRows = GridInventory_ComputeWrapRows(
-        kDefaultChipWidths, 6u, layout.ContentWidth, 4.0f);
+        kDefaultChipWidths, 7u, layout.ContentWidth, 4.0f);
 
     const float sbReserve = std::max(0.0f, scrollbarReserve);
     const float gridAvailW = std::max(120.0f, layout.ContentWidth - sbReserve);
@@ -1155,6 +1645,24 @@ struct TrimmedStaticInfo
     int FailFrame = 0;
 };
 
+struct SplitPopupState
+{
+    bool Open = false;
+    bool JustOpened = false;
+    bool FocusInput = false;
+    bool WaitingForRelease = false;
+    ImVec2 AnchorPos = ImVec2(0.0f, 0.0f);
+    std::string ItemName;
+    uint16_t DrawGraphic = 0u;
+    uint16_t Hue = 0u;
+    bool PartialHue = false;
+    bool DoubleDraw = false;
+    uint32_t TotalAggregatedCount = 0u;
+    std::vector<GridInventoryStackSource> Sources;
+    size_t SelectedSourceIdx = 0u;
+    int SplitAmount = 1;
+};
+
 bool s_GridOpen = false;
 bool s_IncludeSubBags = true;
 char s_SearchBuf[96] = {};
@@ -1163,7 +1671,11 @@ GridSortMode s_SortMode = GridSortMode::Name;
 std::vector<uint32_t> s_ContainerStack;
 GridInventorySubBagScanState s_SubBagScan;
 uint32_t s_HoveredSerial = 0;
+GridInventoryHoverInfo s_HoveredInfo;
 uint64_t s_LastInventoryRevision = 0;
+GridSlotPressState s_SlotPress;
+SplitPopupState s_SplitPopup;
+int s_LastPickupFrame = -1;
 
 // Session-persistent window geometry & 4-edge/4-corner drag state.
 GridInventoryRect s_WindowRect;
@@ -1804,6 +2316,359 @@ void NavigateToContainer(uint32_t backpackSerial, uint32_t targetContainerSerial
     s_ContainerStack =
         GridInventory_BuildBreadcrumb(backpackSerial, targetContainerSerial, WorldParentProvider, nullptr);
     s_SubBagScan = {};
+    s_SplitPopup.Open = false;
+}
+
+uint32_t ResolveLongPressDelayMs()
+{
+    const uint32_t configured = static_cast<uint32_t>(g_MouseManager.DoubleClickDelay);
+    if (configured < 250u)
+    {
+        return 250u;
+    }
+    if (configured > 600u)
+    {
+        return 600u;
+    }
+    return configured;
+}
+
+bool OpenSplitPopupForEntry(
+    const GridInventoryEntry &entry,
+    const ImVec2 &anchorPos,
+    bool fromLongPressOrDrag)
+{
+    if (g_World == nullptr || g_Player == nullptr || g_Player->IsDead() ||
+        g_ObjectInHand.Enabled || g_Target.IsTargeting())
+    {
+        return false;
+    }
+
+    std::vector<GridInventoryStackSource> splittable;
+    if (!entry.StackSources.empty())
+    {
+        for (size_t i = 0; i < entry.StackSources.size(); ++i)
+        {
+            const GridInventoryStackSource &src = entry.StackSources[i];
+            CGameItem *worldItem = g_World->FindWorldItem(src.Serial);
+            if (worldItem != nullptr && !worldItem->Dragged && worldItem->Count > 1u)
+            {
+                GridInventoryStackSource live = src;
+                live.Count = worldItem->Count;
+                splittable.push_back(std::move(live));
+            }
+        }
+    }
+    else
+    {
+        CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
+        if (worldItem != nullptr && !worldItem->Dragged && worldItem->Count > 1u)
+        {
+            GridInventoryStackSource live;
+            live.Serial = worldItem->Serial;
+            live.ParentSerial = worldItem->Container;
+            live.Count = worldItem->Count;
+            live.NestDepth = entry.NestDepth;
+            live.ContainerPath = entry.ContainerPath;
+            splittable.push_back(std::move(live));
+        }
+    }
+
+    if (splittable.empty())
+    {
+        return false;
+    }
+
+    s_SplitPopup = SplitPopupState();
+    s_SplitPopup.Open = true;
+    s_SplitPopup.JustOpened = true;
+    s_SplitPopup.FocusInput = true;
+    s_SplitPopup.WaitingForRelease = fromLongPressOrDrag && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    s_SplitPopup.AnchorPos = anchorPos;
+    s_SplitPopup.ItemName = !entry.Name.empty() ? entry.Name : std::string("Stack");
+    s_SplitPopup.DrawGraphic = (entry.DrawGraphic != 0u) ? entry.DrawGraphic : entry.Graphic;
+    s_SplitPopup.Hue = entry.Hue;
+    s_SplitPopup.PartialHue = entry.PartialHue;
+    s_SplitPopup.DoubleDraw = entry.DoubleDraw;
+    s_SplitPopup.TotalAggregatedCount = entry.Count;
+    s_SplitPopup.Sources = std::move(splittable);
+    s_SplitPopup.SelectedSourceIdx = 0u;
+    s_SplitPopup.SplitAmount = static_cast<int>(s_SplitPopup.Sources[0].Count);
+    return true;
+}
+
+void DrawSplitStackPopup(const ImGuiViewport *viewport)
+{
+    if (!s_SplitPopup.Open || viewport == nullptr)
+    {
+        return;
+    }
+
+    if (!s_GridOpen || g_World == nullptr || g_Player == nullptr ||
+        g_Player->IsDead() || g_ObjectInHand.Enabled || g_Target.IsTargeting() ||
+        s_SplitPopup.Sources.empty())
+    {
+        s_SplitPopup.Open = false;
+        return;
+    }
+
+    if (s_SplitPopup.WaitingForRelease && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+    {
+        s_SplitPopup.WaitingForRelease = false;
+    }
+
+    // Revalidate live sources from world state each frame.
+    if (s_SplitPopup.SelectedSourceIdx >= s_SplitPopup.Sources.size())
+    {
+        s_SplitPopup.SelectedSourceIdx = 0u;
+    }
+    const GridInventoryStackSource &activeSrc = s_SplitPopup.Sources[s_SplitPopup.SelectedSourceIdx];
+    CGameItem *targetItem = g_World->FindWorldItem(activeSrc.Serial);
+    if (targetItem == nullptr || targetItem->Dragged || targetItem->Count <= 1u)
+    {
+        s_SplitPopup.Open = false;
+        return;
+    }
+
+    const int maxCount = static_cast<int>(targetItem->Count);
+    if (s_SplitPopup.SplitAmount < 1)
+    {
+        s_SplitPopup.SplitAmount = 1;
+    }
+    if (s_SplitPopup.SplitAmount > maxCount)
+    {
+        s_SplitPopup.SplitAmount = maxCount;
+    }
+
+    const float popupW = 264.0f;
+    const float approxH = (s_SplitPopup.Sources.size() > 1u) ? 214.0f : 176.0f;
+    const float margin = 8.0f;
+    const float minX = viewport->WorkPos.x + margin;
+    const float minY = viewport->WorkPos.y + margin;
+    const float maxX = std::max(minX, viewport->WorkPos.x + viewport->WorkSize.x - popupW - margin);
+    const float maxY = std::max(minY, viewport->WorkPos.y + viewport->WorkSize.y - approxH - margin);
+    const float posX = ClampFloat(std::floor(s_SplitPopup.AnchorPos.x - popupW * 0.5f), minX, maxX);
+    const float posY = ClampFloat(std::floor(s_SplitPopup.AnchorPos.y - 26.0f), minY, maxY);
+
+    ImGui::SetNextWindowViewport(viewport->ID);
+    ImGui::SetNextWindowPos(
+        ImVec2(posX, posY),
+        s_SplitPopup.JustOpened ? ImGuiCond_Always : ImGuiCond_Appearing);
+    s_SplitPopup.JustOpened = false;
+    ImGui::SetNextWindowSize(ImVec2(popupW, 0.0f), ImGuiCond_Always);
+
+    const ImGuiWindowFlags popupFlags = ImGuiWindowFlags_NoTitleBar |
+                                        ImGuiWindowFlags_NoBackground |
+                                        ImGuiWindowFlags_NoResize |
+                                        ImGuiWindowFlags_NoCollapse |
+                                        ImGuiWindowFlags_NoScrollbar |
+                                        ImGuiWindowFlags_NoDocking |
+                                        ImGuiWindowFlags_NoSavedSettings |
+                                        ImGuiWindowFlags_AlwaysAutoResize;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
+
+    bool confirmSplit = false;
+    bool cancelSplit = false;
+
+    if (ImGui::Begin("##GridInvSplitPopup", nullptr, popupFlags))
+    {
+        if (s_SplitPopup.FocusInput)
+        {
+            ImGui::SetWindowFocus();
+        }
+
+        const ImVec2 wPos = ImGui::GetWindowPos();
+        const ImVec2 wSize = ImGui::GetWindowSize();
+        const ImVec2 wMax(wPos.x + wSize.x, wPos.y + wSize.y);
+        ImDrawList *pDl = ImGui::GetWindowDrawList();
+
+        DrawOrnatePanel(
+            pDl,
+            wPos,
+            wMax,
+            ThemePalette::FiligreeGold,
+            4.0f,
+            /*withShadow=*/true,
+            /*withFiligree=*/true,
+            /*withFinials=*/false);
+
+        const float innerW = std::max(120.0f, wSize.x - 24.0f);
+
+        // Header row: crisp 1:1 icon + "Split Stack" title + item label.
+        const ImVec2 headerPos = ImGui::GetCursorScreenPos();
+        const float wellSz = 34.0f;
+        const ImVec2 wellMin = headerPos;
+        const ImVec2 wellMax(wellMin.x + wellSz, wellMin.y + wellSz);
+        DrawOrnateSlotWell(pDl, wellMin, wellMax, ThemePalette::StatValueGold, false, false, false, 3.0f);
+        GridIconFitRect fitRect;
+        const ImTextureRef thumb = AcquireCrispItemThumb(
+            s_SplitPopup.DrawGraphic,
+            s_SplitPopup.Hue,
+            s_SplitPopup.PartialHue,
+            wellSz,
+            2.0f,
+            fitRect);
+        DrawNativeItemIcon(pDl, thumb, wellMin, wellMax, fitRect, s_SplitPopup.DoubleDraw);
+
+        const float textX = wellMax.x + 8.0f;
+        const float textClipMaxX = wMax.x - 12.0f;
+        pDl->PushClipRect(ImVec2(textX, wellMin.y - 2.0f), ImVec2(textClipMaxX, wellMax.y + 4.0f), true);
+        pDl->AddText(ImVec2(textX + 1.0f, wellMin.y + 1.0f), ThemePalette::TextShadow, "Split Stack");
+        pDl->AddText(ImVec2(textX, wellMin.y), ThemePalette::IvoryTitle, "Split Stack");
+        pDl->AddText(
+            ImVec2(textX, wellMin.y + 16.0f),
+            ThemePalette::WarmParchment,
+            s_SplitPopup.ItemName.c_str());
+        pDl->PopClipRect();
+
+        ImGui::Dummy(ImVec2(innerW, wellSz + 2.0f));
+        OrnateSeparator(ThemePalette::BurnishedBrass, 3.0f);
+
+        if (s_SplitPopup.Sources.size() > 1u)
+        {
+            ImGui::TextColored(
+                ColorU32ToVec4Grid(ThemePalette::StatValueGold),
+                "Total: %u across %u bags",
+                static_cast<unsigned>(s_SplitPopup.TotalAggregatedCount),
+                static_cast<unsigned>(s_SplitPopup.Sources.size()));
+
+            const std::string curLabel =
+                (activeSrc.ContainerPath.empty() ? std::string("Current Bag") : activeSrc.ContainerPath) +
+                " (" + std::to_string(targetItem->Count) + ")";
+            ImGui::SetNextItemWidth(innerW);
+            if (ImGui::BeginCombo("##SplitSourceBag", curLabel.c_str()))
+            {
+                for (size_t i = 0; i < s_SplitPopup.Sources.size(); ++i)
+                {
+                    const GridInventoryStackSource &s = s_SplitPopup.Sources[i];
+                    CGameItem *liveIt = g_World->FindWorldItem(s.Serial);
+                    const uint32_t liveCnt = (liveIt != nullptr) ? liveIt->Count : s.Count;
+                    const std::string optLabel =
+                        (s.ContainerPath.empty() ? std::string("Current Bag") : s.ContainerPath) +
+                        " (" + std::to_string(liveCnt) + ")##src" + std::to_string(i);
+                    const bool isSelected = (i == s_SplitPopup.SelectedSourceIdx);
+                    if (ImGui::Selectable(optLabel.c_str(), isSelected))
+                    {
+                        s_SplitPopup.SelectedSourceIdx = i;
+                        s_SplitPopup.SplitAmount = static_cast<int>(liveCnt);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        // Amount slider + numeric input box (auto-focused so typing a number works immediately).
+        ImGui::SetNextItemWidth(innerW);
+        ImGui::SliderInt("##SplitSlider", &s_SplitPopup.SplitAmount, 1, maxCount);
+
+        if (s_SplitPopup.FocusInput)
+        {
+            ImGui::SetKeyboardFocusHere();
+            s_SplitPopup.FocusInput = false;
+        }
+        ImGui::SetNextItemWidth(innerW);
+        const ImGuiInputTextFlags inputFlags =
+            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue;
+        if (ImGui::InputInt("##SplitInput", &s_SplitPopup.SplitAmount, 1, 100, inputFlags))
+        {
+            confirmSplit = true;
+        }
+        if (s_SplitPopup.SplitAmount < 1)
+        {
+            s_SplitPopup.SplitAmount = 1;
+        }
+        if (s_SplitPopup.SplitAmount > maxCount)
+        {
+            s_SplitPopup.SplitAmount = maxCount;
+        }
+
+        // Quick preset buttons: 1 / Half / Max.
+        const float presetGap = 4.0f;
+        const float presetW = std::floor((innerW - 2.0f * presetGap) / 3.0f);
+        const float presetH = 21.0f;
+        bool p1Clicked = false, p1Hov = false;
+        DrawOrnateSmallButton(pDl, "##SplitOne", "1", presetW, presetH, s_SplitPopup.SplitAmount == 1, p1Clicked, p1Hov);
+        if (p1Clicked && !s_SplitPopup.WaitingForRelease)
+        {
+            s_SplitPopup.SplitAmount = 1;
+        }
+        ImGui::SameLine(0.0f, presetGap);
+        const int halfVal = std::max(1, maxCount / 2);
+        bool pHalfClicked = false, pHalfHov = false;
+        DrawOrnateSmallButton(pDl, "##SplitHalf", "Half", presetW, presetH, s_SplitPopup.SplitAmount == halfVal, pHalfClicked, pHalfHov);
+        if (pHalfClicked && !s_SplitPopup.WaitingForRelease)
+        {
+            s_SplitPopup.SplitAmount = halfVal;
+        }
+        ImGui::SameLine(0.0f, presetGap);
+        bool pMaxClicked = false, pMaxHov = false;
+        DrawOrnateSmallButton(pDl, "##SplitMax", "Max", presetW, presetH, s_SplitPopup.SplitAmount == maxCount, pMaxClicked, pMaxHov);
+        if (pMaxClicked && !s_SplitPopup.WaitingForRelease)
+        {
+            s_SplitPopup.SplitAmount = maxCount;
+        }
+
+        ImGui::Dummy(ImVec2(1.0f, 2.0f));
+
+        // Action row: Pick Up / Cancel.
+        const float actGap = 6.0f;
+        const float actW = std::floor((innerW - actGap) * 0.5f);
+        const float actH = 24.0f;
+        bool okClicked = false, okHov = false;
+        DrawOrnateSmallButton(
+            pDl, "##SplitOk", "Pick Up", actW, actH, true, okClicked, okHov, ThemePalette::FiligreeGold);
+        if (okClicked && !s_SplitPopup.WaitingForRelease)
+        {
+            confirmSplit = true;
+        }
+        ImGui::SameLine(0.0f, actGap);
+        bool cancelClicked = false, cancelHov = false;
+        DrawOrnateSmallButton(
+            pDl, "##SplitCancel", "Cancel", actW, actH, false, cancelClicked, cancelHov, ThemePalette::AgedBronze);
+        if (cancelClicked && !s_SplitPopup.WaitingForRelease)
+        {
+            cancelSplit = true;
+        }
+
+        // Escape cancels; clicking outside the popup (after initial release) cancels.
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        {
+            cancelSplit = true;
+        }
+        else if (!s_SplitPopup.WaitingForRelease &&
+                 (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                  ImGui::IsMouseClicked(ImGuiMouseButton_Right)))
+        {
+            const ImVec2 m = ImGui::GetMousePos();
+            const bool insidePopup =
+                (m.x >= wPos.x && m.x <= wMax.x && m.y >= wPos.y && m.y <= wMax.y);
+            if (!insidePopup && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+            {
+                cancelSplit = true;
+            }
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+
+    if (confirmSplit)
+    {
+        const int amount = std::max(1, std::min(s_SplitPopup.SplitAmount, maxCount));
+        if (!g_Player->IsDead() && !g_ObjectInHand.Enabled && !g_Target.IsTargeting() &&
+            !targetItem->Dragged && amount <= static_cast<int>(targetItem->Count))
+        {
+            g_Game.PickupItem(targetItem, amount, false);
+            s_LastPickupFrame = ImGui::GetFrameCount();
+        }
+        s_SplitPopup.Open = false;
+    }
+    else if (cancelSplit)
+    {
+        s_SplitPopup.Open = false;
+    }
 }
 
 void CollectContainerEntries(
@@ -1854,7 +2719,10 @@ void GridInventoryHud_SetOpen(bool open)
     if (!open)
     {
         s_HoveredSerial = 0;
+        s_HoveredInfo = GridInventoryHoverInfo();
         s_SubBagScan = {};
+        s_SlotPress = GridSlotPressState();
+        s_SplitPopup.Open = false;
         s_ActiveResizeMask = GridResizeEdge_None;
         s_DraggingMove = false;
     }
@@ -1870,6 +2738,16 @@ uint32_t GridInventoryHud_GetHoveredSerial()
     return s_HoveredSerial;
 }
 
+bool GridInventoryHud_GetHoveredInfo(GridInventoryHoverInfo &outInfo)
+{
+    if (s_HoveredSerial == 0u || s_HoveredInfo.Serial == 0u)
+    {
+        return false;
+    }
+    outInfo = s_HoveredInfo;
+    return true;
+}
+
 void GridInventoryHud_Reset()
 {
     s_GridOpen = false;
@@ -1880,6 +2758,10 @@ void GridInventoryHud_Reset()
     s_ContainerStack.clear();
     s_SubBagScan = {};
     s_HoveredSerial = 0;
+    s_HoveredInfo = GridInventoryHoverInfo();
+    s_SlotPress = GridSlotPressState();
+    s_SplitPopup = SplitPopupState();
+    s_LastPickupFrame = -1;
     s_LastInventoryRevision = 0;
     s_HasWindowRect = false;
     s_ActiveResizeMask = GridResizeEdge_None;
@@ -1890,11 +2772,14 @@ void GridInventoryHud_Reset()
 void GridInventoryHud_Draw()
 {
     s_HoveredSerial = 0;
+    s_HoveredInfo = GridInventoryHoverInfo();
 
     if (!s_GridOpen || ImGui::GetCurrentContext() == nullptr || g_Player == nullptr || g_World == nullptr)
     {
         s_ActiveResizeMask = GridResizeEdge_None;
         s_DraggingMove = false;
+        s_SlotPress = GridSlotPressState();
+        s_SplitPopup.Open = false;
         return;
     }
 
@@ -2073,6 +2958,8 @@ void GridInventoryHud_Draw()
         std::vector<GridInventoryEntry> entries;
         GridInventoryCollectStats collectStats;
         CollectContainerEntries(activeContainer, s_IncludeSubBags, entries, &collectStats);
+        const size_t rawEntryCount = entries.size();
+        GridInventory_AggregateStackables(entries);
         std::vector<size_t> visibleIndices;
         GridInventory_FilterAndSort(entries, s_SearchBuf, s_CategoryFilter, s_SortMode, visibleIndices);
 
@@ -2196,7 +3083,7 @@ void GridInventoryHud_Draw()
         const float moveH = std::max(12.0f, bannerMax.y - moveMin.y);
         ImGui::SetCursorScreenPos(moveMin);
         ImGui::InvisibleButton("##GridInvHeaderMove", ImVec2(moveW, moveH));
-        if (!cursorState.Enabled && s_ActiveResizeMask == GridResizeEdge_None && ImGui::IsItemActivated())
+        if (!cursorState.Enabled && !s_SplitPopup.Open && s_ActiveResizeMask == GridResizeEdge_None && ImGui::IsItemActivated())
         {
             s_DraggingMove = true;
             s_MoveStartRect = s_WindowRect;
@@ -2227,10 +3114,12 @@ void GridInventoryHud_Draw()
             if (clickedUp)
             {
                 s_ContainerStack.pop_back();
+                s_SplitPopup.Open = false;
             }
             crumbRowX += upW + 4.0f;
         }
 
+        const bool sameFrameAsPickup = (ImGui::GetFrameCount() == s_LastPickupFrame);
         for (size_t crumbIdx = 0; crumbIdx < s_ContainerStack.size(); ++crumbIdx)
         {
             if (crumbIdx > 0u || s_ContainerStack.size() > 1u)
@@ -2270,20 +3159,37 @@ void GridInventoryHud_Draw()
             }
 
             ImGui::PushID(static_cast<int>(crumbIdx));
-            bool clickedCrumb = false;
-            bool hoveredCrumb = false;
-            DrawOrnateSmallButton(
+            const ImVec2 crumbMin = ImGui::GetCursorScreenPos();
+            const float effCrumbW = std::min(crumbW, contentAvailW);
+            const ImVec2 crumbMax(crumbMin.x + effCrumbW, crumbMin.y + btnH);
+            const bool clickedCrumb = ImGui::InvisibleButton("##crumb", ImVec2(effCrumbW, btnH));
+            const ImGuiHoveredFlags crumbHoverFlags =
+                cursorState.Enabled ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem
+                                    : ImGuiHoveredFlags_None;
+            const bool hoveredCrumb = ImGui::IsItemHovered(crumbHoverFlags);
+            const bool canDropOnCrumb =
+                cursorState.Enabled && !sameFrameAsPickup && !g_Player->IsDead() &&
+                GridInventory_CanDropIntoContainer(cursorState, crumbSerial) &&
+                !IsInsideContainerHierarchy(crumbSerial, cursorState.Serial);
+            DrawOrnateTab(
                 winDl,
-                "##crumb",
+                crumbMin,
+                crumbMax,
                 crumbLabel.c_str(),
-                std::min(crumbW, contentAvailW),
-                btnH,
-                isActiveCrumb,
-                clickedCrumb,
-                hoveredCrumb);
-            if (clickedCrumb)
+                isActiveCrumb || (hoveredCrumb && canDropOnCrumb),
+                hoveredCrumb,
+                (hoveredCrumb && canDropOnCrumb) ? ThemePalette::HighlightGild : ThemePalette::FiligreeGold);
+
+            if (hoveredCrumb && canDropOnCrumb &&
+                (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+                 ImGui::IsMouseReleased(ImGuiMouseButton_Left)))
+            {
+                g_Game.DropItem(static_cast<int>(crumbSerial), 0xFFFF, 0xFFFF, 0);
+            }
+            else if (clickedCrumb && !cursorState.Enabled)
             {
                 s_ContainerStack.resize(crumbIdx + 1u);
+                s_SplitPopup.Open = false;
             }
             ImGui::PopID();
             crumbRowX += crumbW + 4.0f;
@@ -2365,9 +3271,36 @@ void GridInventoryHud_Draw()
         ImGui::SetCursorScreenPos(ImVec2(contentLeft, ImGui::GetCursorScreenPos().y + 1.0f));
         const float sortW = layout.SortComboWidth;
         const float searchGap = 6.0f;
-        const float searchW = std::max(80.0f, contentAvailW - sortW - searchGap);
+        const bool hasSearchText = (s_SearchBuf[0] != '\0');
+        const float clearBtnW = hasSearchText ? 22.0f : 0.0f;
+        const float clearGap = hasSearchText ? 4.0f : 0.0f;
+        const float searchW = std::max(64.0f, contentAvailW - sortW - searchGap - clearBtnW - clearGap);
         ImGui::SetNextItemWidth(searchW);
         ImGui::InputTextWithHint("##GridInvSearch", "Search items...", s_SearchBuf, sizeof(s_SearchBuf));
+        if (hasSearchText)
+        {
+            ImGui::SameLine(0.0f, clearGap);
+            bool clearClicked = false;
+            bool clearHovered = false;
+            DrawOrnateSmallButton(
+                winDl,
+                "##GridInvClearSearch",
+                "x",
+                clearBtnW,
+                ImGui::GetFrameHeight(),
+                false,
+                clearClicked,
+                clearHovered,
+                ThemePalette::AgedBronze);
+            if (clearClicked)
+            {
+                s_SearchBuf[0] = '\0';
+            }
+            if (clearHovered)
+            {
+                DrawOrnateStyledTooltipText("Clear search filter");
+            }
+        }
         ImGui::SameLine(0.0f, searchGap);
         ImGui::SetNextItemWidth(sortW);
         static const char *const kSortLabels[] = { "Name", "Category", "Weight", "Hue" };
@@ -2384,7 +3317,8 @@ void GridInventoryHud_Draw()
             ItemCategory::Reagents,
             ItemCategory::Potions,
             ItemCategory::Scrolls,
-            ItemCategory::Quest
+            ItemCategory::Quest,
+            ItemCategory::Misc
         };
         const size_t chipCount = sizeof(kFilterChips) / sizeof(kFilterChips[0]);
         const float chipH = 22.0f;
@@ -2587,6 +3521,16 @@ void GridInventoryHud_Draw()
 
             ImDrawList *dl = ImGui::GetWindowDrawList();
             bool clickedAnyCell = false;
+            const bool allowSlotInteraction = !s_SplitPopup.Open;
+            const bool leftMouseDown = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            const ImVec2 mouseNow = ImGui::GetMousePos();
+            const uint32_t longPressDelayMs = ResolveLongPressDelayMs();
+
+            if (!leftMouseDown || cursorState.Enabled || targeting || g_Player->IsDead() ||
+                s_SplitPopup.Open || s_ActiveResizeMask != GridResizeEdge_None || s_DraggingMove)
+            {
+                s_SlotPress = GridSlotPressState();
+            }
 
             if (visibleIndices.empty())
             {
@@ -2625,14 +3569,26 @@ void GridInventoryHud_Draw()
                         cursorState.Enabled ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem
                                             : ImGuiHoveredFlags_None;
                     const bool hovered =
+                        allowSlotInteraction &&
                         (s_ActiveResizeMask == GridResizeEdge_None) && !s_DraggingMove &&
                         ImGui::IsItemHovered(hoverFlags);
-                    const bool active = ImGui::IsItemActive();
+                    const bool active = allowSlotInteraction && ImGui::IsItemActive();
 
                     if (hovered)
                     {
                         s_HoveredSerial = entry.Serial;
-                        if (entry.NestDepth > 0u && !entry.ContainerPath.empty())
+                        s_HoveredInfo.Serial = entry.Serial;
+                        s_HoveredInfo.TotalCount = entry.Count;
+                        s_HoveredInfo.IsAggregated = (entry.StackSources.size() > 1u);
+                        s_HoveredInfo.NestDepth = entry.NestDepth;
+                        s_HoveredInfo.ContainerPath = entry.ContainerPath;
+                        s_HoveredInfo.StackSources = entry.StackSources;
+
+                        if (entry.StackSources.size() > 1u && !entry.ContainerPath.empty())
+                        {
+                            hoveredProvenanceHint = "Across " + entry.ContainerPath;
+                        }
+                        else if (entry.NestDepth > 0u && !entry.ContainerPath.empty())
                         {
                             hoveredProvenanceHint = "Bag: " + entry.ContainerPath;
                         }
@@ -2671,7 +3627,7 @@ void GridInventoryHud_Draw()
                         drawGraphic, entry.Hue, entry.PartialHue, slotSize, kGridInventoryIconPadding, fitRect);
                     DrawNativeItemIcon(dl, thumb, pMin, pMax, fitRect, entry.DoubleDraw);
 
-                    // Container corner indicator ("+" loaded, "?" unopened) or nested-bag corner gem.
+                    // Container corner indicator ("+" loaded, "?" unopened) or nested/merged corner gem.
                     if (entry.IsContainer)
                     {
                         const bool unopenedBag = (!entry.ContainerOpened && entry.ChildCount == 0u);
@@ -2694,16 +3650,19 @@ void GridInventoryHud_Draw()
                             unopenedBag ? ThemePalette::HighlightGild : ThemePalette::FiligreeGold,
                             tagTxt);
                     }
-                    else if (entry.NestDepth > 0u)
+                    else if (entry.StackSources.size() > 1u || entry.NestDepth > 0u)
                     {
-                        // Subtle nested-bag corner diamond indicator.
+                        // Subtle nested-bag / multi-bag merged corner diamond indicator.
                         const float cx = pMin.x + 6.5f;
                         const float cy = pMin.y + 6.5f;
                         const ImVec2 dTop(cx, cy - 3.0f);
                         const ImVec2 dRight(cx + 3.0f, cy);
                         const ImVec2 dBot(cx, cy + 3.0f);
                         const ImVec2 dLeft(cx - 3.0f, cy);
-                        dl->AddQuadFilled(dTop, dRight, dBot, dLeft, ThemePalette::FiligreeGold);
+                        const ImU32 gemCol = (entry.StackSources.size() > 1u)
+                                                 ? ThemePalette::HighlightGild
+                                                 : ThemePalette::FiligreeGold;
+                        dl->AddQuadFilled(dTop, dRight, dBot, dLeft, gemCol);
                         dl->AddQuad(dTop, dRight, dBot, dLeft, ThemePalette::WroughtIron, 1.0f);
                     }
 
@@ -2715,14 +3674,36 @@ void GridInventoryHud_Draw()
                         DrawOrnateQuantityPill(dl, pMax, cntBuf, ThemePalette::BrightGold);
                     }
 
-                    // Drag-and-drop, targeting & click interaction (100% preserved).
-                    if (hovered && cursorState.Enabled &&
+                    // Subtle gilded long-press hold-charge bar on splittable stacks.
+                    if (s_SlotPress.Serial == entry.Serial && !s_SlotPress.Triggered &&
+                        s_SlotPress.IsStackable && s_SlotPress.MaxSingleStackCount > 1u &&
+                        !io.KeyShift && leftMouseDown)
+                    {
+                        const uint32_t heldMs = g_Ticks - s_SlotPress.StartTicks;
+                        if (heldMs >= 70u && longPressDelayMs > 70u)
+                        {
+                            const float frac = ClampFloat(
+                                static_cast<float>(heldMs - 70u) /
+                                    static_cast<float>(longPressDelayMs - 70u),
+                                0.0f,
+                                1.0f);
+                            const float barW = std::max(2.0f, (slotSize - 6.0f) * frac);
+                            dl->AddRectFilled(
+                                ImVec2(pMin.x + 3.0f, pMax.y - 3.5f),
+                                ImVec2(pMin.x + 3.0f + barW, pMax.y - 1.5f),
+                                ThemePalette::HighlightGild,
+                                1.0f);
+                        }
+                    }
+
+                    // Drag-and-drop (supports containers, matching stacks, and spellbooks/runebooks).
+                    if (hovered && cursorState.Enabled && !sameFrameAsPickup && !g_Player->IsDead() &&
                         (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                          ImGui::IsMouseReleased(ImGuiMouseButton_Left)))
                     {
                         clickedAnyCell = true;
                         const uint32_t dropTarget =
-                            entry.IsContainer ? entry.Serial : activeContainer->Serial;
+                            GridInventory_ResolveDropTarget(cursorState, entry, activeContainer->Serial);
                         if (GridInventory_CanDropIntoContainer(cursorState, dropTarget) &&
                             !IsInsideContainerHierarchy(dropTarget, cursorState.Serial))
                         {
@@ -2736,10 +3717,11 @@ void GridInventoryHud_Draw()
                         g_Target.SendTargetObject(static_cast<int>(entry.Serial));
                     }
 
-                    if (hovered && !cursorState.Enabled && !targeting &&
-                        ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    if (hovered && allowSlotInteraction && !cursorState.Enabled && !targeting &&
+                        !g_Player->IsDead() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
                     {
                         clickedAnyCell = true;
+                        s_SlotPress.Triggered = true;
                         if (entry.IsContainer)
                         {
                             NavigateToContainer(backpack->Serial, entry.Serial);
@@ -2756,20 +3738,9 @@ void GridInventoryHud_Draw()
                                 }
                             }
                         }
-                        else if (io.KeyAlt && entry.Count > 1u &&
-                                 (entry.TileFlags & kFlagGeneric) != 0ULL)
+                        else if (io.KeyAlt && entry.IsStackable && entry.MaxSingleStackCount > 1u)
                         {
-                            CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
-                            if (worldItem != nullptr && !worldItem->Dragged &&
-                                g_GumpManager.GetGump(worldItem->Serial, 0, GT_DRAG) == nullptr)
-                            {
-                                g_GumpManager.AddGump(new CGumpDrag(
-                                    worldItem->Serial,
-                                    static_cast<short>(g_MouseManager.Position.X - 80),
-                                    static_cast<short>(g_MouseManager.Position.Y - 38),
-                                    CGumpDrag::StackAction::Split,
-                                    worldItem->Container));
-                            }
+                            OpenSplitPopupForEntry(entry, mouseNow, /*fromLongPressOrDrag=*/false);
                         }
                         else
                         {
@@ -2777,33 +3748,57 @@ void GridInventoryHud_Draw()
                         }
                     }
 
-                    if (active && !cursorState.Enabled && !targeting &&
-                        s_ActiveResizeMask == GridResizeEdge_None && !s_DraggingMove &&
-                        ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f))
+                    // Classic UO long-press & drag parity:
+                    // Hold LMB (>= DoubleClickDelay) or drag (>= 5px) on a stackable item with count > 1
+                    // opens the ornate Split Stack popup; hold Shift to pick up the entire stack immediately.
+                    if (allowSlotInteraction && !cursorState.Enabled && !targeting && !g_Player->IsDead() &&
+                        s_ActiveResizeMask == GridResizeEdge_None && !s_DraggingMove)
                     {
-                        CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
-                        if (worldItem != nullptr && !worldItem->Dragged)
+                        if (ImGui::IsItemActivated())
                         {
-                            if (io.KeyShift && worldItem->IsStackable() && worldItem->Count > 1u &&
-                                g_GumpManager.GetGump(worldItem->Serial, 0, GT_DRAG) == nullptr)
+                            s_SlotPress = GridSlotPressState();
+                            s_SlotPress.Serial = entry.Serial;
+                            s_SlotPress.IsStackable = entry.IsStackable;
+                            s_SlotPress.MaxSingleStackCount = entry.MaxSingleStackCount;
+                            s_SlotPress.StartTicks = g_Ticks;
+                            s_SlotPress.StartMouseX = mouseNow.x;
+                            s_SlotPress.StartMouseY = mouseNow.y;
+                            s_SlotPress.Triggered = false;
+                        }
+
+                        if (s_SlotPress.Serial == entry.Serial && !s_SlotPress.Triggered)
+                        {
+                            const GridSlotPressAction pressAction = GridInventory_EvaluateSlotPress(
+                                s_SlotPress,
+                                g_Ticks,
+                                mouseNow.x,
+                                mouseNow.y,
+                                leftMouseDown,
+                                io.KeyShift,
+                                longPressDelayMs,
+                                5.0f);
+
+                            if (pressAction == GridSlotPressAction::OpenSplit)
                             {
-                                g_GumpManager.AddGump(new CGumpDrag(
-                                    worldItem->Serial,
-                                    static_cast<short>(g_MouseManager.Position.X - 80),
-                                    static_cast<short>(g_MouseManager.Position.Y - 38),
-                                    CGumpDrag::StackAction::Split,
-                                    worldItem->Container));
+                                OpenSplitPopupForEntry(entry, mouseNow, /*fromLongPressOrDrag=*/true);
                             }
-                            else
+                            else if (pressAction == GridSlotPressAction::PickupWhole)
                             {
-                                g_Game.PickupItem(worldItem, 0, false);
+                                CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
+                                if (worldItem != nullptr && !worldItem->Dragged)
+                                {
+                                    g_Game.PickupItem(worldItem, 0, false);
+                                    s_LastPickupFrame = ImGui::GetFrameCount();
+                                }
                             }
                         }
                     }
 
-                    if (ImGui::BeginPopupContextItem("##cellCtx"))
+                    if (!cursorState.Enabled && !targeting && allowSlotInteraction &&
+                        ImGui::BeginPopupContextItem("##cellCtx"))
                     {
-                        if (ImGui::MenuItem(entry.IsContainer ? "Open Container" : "Use Item"))
+                        const bool canAct = !g_Player->IsDead();
+                        if (ImGui::MenuItem(entry.IsContainer ? "Open Container" : "Use Item", nullptr, false, canAct || entry.IsContainer))
                         {
                             if (entry.IsContainer)
                             {
@@ -2815,53 +3810,82 @@ void GridInventoryHud_Draw()
                                     {
                                         PlayerInventory_RequestSilentSync(entry.Serial);
                                     }
-                                    else
+                                    else if (canAct)
                                     {
                                         g_Game.DoubleClick(entry.Serial);
                                     }
                                 }
                             }
-                            else
+                            else if (canAct)
                             {
                                 g_Game.DoubleClick(entry.Serial);
                             }
                         }
                         if (!entry.IsContainer && entry.Layer >= 1u && entry.Layer <= 24u &&
                             entry.Layer != kLayerBackpack &&
-                            ImGui::MenuItem("Equip", nullptr, false, !cursorState.Enabled))
+                            ImGui::MenuItem("Equip", nullptr, false, canAct && !cursorState.Enabled))
                         {
                             g_Assistant.MoveEquip(entry.Serial, entry.Layer, g_PlayerSerial);
                         }
-                        if (ImGui::MenuItem("Pick Up", nullptr, false, !cursorState.Enabled))
+                        char pickupLabel[48] = "Pick Up";
+                        if (entry.StackSources.size() > 1u)
+                        {
+                            std::snprintf(
+                                pickupLabel,
+                                sizeof(pickupLabel),
+                                "Pick Up Stack (%u)",
+                                static_cast<unsigned>(entry.MaxSingleStackCount));
+                        }
+                        if (ImGui::MenuItem(pickupLabel, nullptr, false, canAct && !cursorState.Enabled))
                         {
                             CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
-                            if (worldItem != nullptr)
+                            if (worldItem != nullptr && !worldItem->Dragged)
                             {
                                 g_Game.PickupItem(worldItem, 0, false);
+                                s_LastPickupFrame = ImGui::GetFrameCount();
                             }
                         }
-                        if (!entry.IsContainer && entry.Count > 1u &&
-                            (entry.TileFlags & kFlagGeneric) != 0ULL &&
-                            ImGui::MenuItem("Split Stack", nullptr, false, !cursorState.Enabled))
+                        if (!entry.IsContainer && entry.IsStackable && entry.MaxSingleStackCount > 1u &&
+                            ImGui::MenuItem("Split Stack...", nullptr, false, canAct && !cursorState.Enabled))
                         {
-                            CGameItem *worldItem = g_World->FindWorldItem(entry.Serial);
-                            if (worldItem != nullptr && !worldItem->Dragged &&
-                                g_GumpManager.GetGump(worldItem->Serial, 0, GT_DRAG) == nullptr)
+                            OpenSplitPopupForEntry(entry, mouseNow, /*fromLongPressOrDrag=*/false);
+                        }
+                        if (!entry.IsContainer && entry.StackSources.size() > 1u)
+                        {
+                            if (ImGui::BeginMenu("Containing Bags"))
                             {
-                                g_GumpManager.AddGump(new CGumpDrag(
-                                    worldItem->Serial,
-                                    static_cast<short>(g_MouseManager.Position.X - 80),
-                                    static_cast<short>(g_MouseManager.Position.Y - 38),
-                                    CGumpDrag::StackAction::Split,
-                                    worldItem->Container));
+                                for (size_t s = 0; s < entry.StackSources.size(); ++s)
+                                {
+                                    const GridInventoryStackSource &src = entry.StackSources[s];
+                                    if (src.ParentSerial == 0u)
+                                    {
+                                        continue;
+                                    }
+                                    char bagItemLabel[96] = {};
+                                    const char *bagName = src.ContainerPath.empty()
+                                                              ? "Current Bag"
+                                                              : src.ContainerPath.c_str();
+                                    std::snprintf(
+                                        bagItemLabel,
+                                        sizeof(bagItemLabel),
+                                        "%s (%u)##srcBag%u",
+                                        bagName,
+                                        static_cast<unsigned>(src.Count),
+                                        static_cast<unsigned>(s));
+                                    if (ImGui::MenuItem(bagItemLabel))
+                                    {
+                                        NavigateToContainer(backpack->Serial, src.ParentSerial);
+                                    }
+                                }
+                                ImGui::EndMenu();
                             }
                         }
-                        if (!entry.IsContainer && entry.NestDepth > 0u && entry.ParentSerial != 0u &&
-                            ImGui::MenuItem("Open Containing Bag"))
+                        else if (!entry.IsContainer && entry.NestDepth > 0u && entry.ParentSerial != 0u &&
+                                 ImGui::MenuItem("Open Containing Bag"))
                         {
                             NavigateToContainer(backpack->Serial, entry.ParentSerial);
                         }
-                        if (entry.IsContainer && ImGui::MenuItem("Open Classic Gump"))
+                        if (entry.IsContainer && ImGui::MenuItem("Open Classic Gump", nullptr, false, canAct))
                         {
                             g_Game.DoubleClick(entry.Serial);
                         }
@@ -2874,7 +3898,7 @@ void GridInventoryHud_Draw()
 
                     // Fallback SOTA-styled tooltip when ItemTooltipHud doesn't have OPL loaded
                     // (avoids overlapping a duplicate box on top of ItemTooltipHud's SOTA card).
-                    if (hovered && !cursorState.Enabled)
+                    if (hovered && !cursorState.Enabled && allowSlotInteraction)
                     {
                         const CObjectProperty *itemProp = g_ObjectPropertiesManager.Find(entry.Serial);
                         const bool modernCardActive =
@@ -2892,10 +3916,35 @@ void GridInventoryHud_Draw()
                             {
                                 ImGui::TextColored(
                                     ColorU32ToVec4Grid(ThemePalette::StatValueGold),
-                                    "Amount: %u",
-                                    static_cast<unsigned>(entry.Count));
+                                    entry.StackSources.size() > 1u ? "Total: %u (%u stacks)" : "Amount: %u",
+                                    static_cast<unsigned>(entry.Count),
+                                    static_cast<unsigned>(entry.StackSources.size()));
                             }
-                            if (entry.NestDepth > 0u && !entry.ContainerPath.empty())
+                            if (entry.StackSources.size() > 1u)
+                            {
+                                const size_t maxShown = std::min<size_t>(entry.StackSources.size(), 6u);
+                                for (size_t s = 0; s < maxShown; ++s)
+                                {
+                                    const GridInventoryStackSource &src = entry.StackSources[s];
+                                    const char *bagLabel = src.ContainerPath.empty()
+                                                               ? "Current Bag"
+                                                               : src.ContainerPath.c_str();
+                                    ImGui::TextColored(
+                                        ColorU32ToVec4Grid(ThemePalette::WarmAmberAccent),
+                                        "  %s: %u",
+                                        bagLabel,
+                                        static_cast<unsigned>(src.Count));
+                                }
+                                if (entry.StackSources.size() > maxShown)
+                                {
+                                    ImGui::TextColored(
+                                        ColorU32ToVec4Grid(ThemePalette::MutedAshText),
+                                        "  +%u more stack%s",
+                                        static_cast<unsigned>(entry.StackSources.size() - maxShown),
+                                        (entry.StackSources.size() - maxShown) == 1u ? "" : "s");
+                                }
+                            }
+                            else if (entry.NestDepth > 0u && !entry.ContainerPath.empty())
                             {
                                 ImGui::TextColored(
                                     ColorU32ToVec4Grid(ThemePalette::WarmAmberAccent),
@@ -2934,8 +3983,11 @@ void GridInventoryHud_Draw()
                             OrnateSeparator(ThemePalette::AgedBronzeDim, 3.0f);
                             ImGui::TextColored(
                                 ColorU32ToVec4Grid(ThemePalette::MutedAshText),
-                                "%s  |  Drag to move  |  Double-click to %s",
+                                "%s  |  %s  |  Double-click to %s",
                                 GridInventory_CategoryLabel(entry.Category),
+                                (entry.IsStackable && entry.MaxSingleStackCount > 1u)
+                                    ? "Hold/Drag to split (Shift: full)"
+                                    : "Drag to move",
                                 entry.IsContainer ? "open" : "use");
                             ImGui::EndTooltip();
                         }
@@ -2946,7 +3998,8 @@ void GridInventoryHud_Draw()
             }
 
             // Clicking or releasing on empty grid background while holding a UO cursor item drops it into active container.
-            if (cursorState.Enabled && !clickedAnyCell &&
+            if (cursorState.Enabled && !clickedAnyCell && !sameFrameAsPickup && !g_Player->IsDead() &&
+                allowSlotInteraction &&
                 ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
                 (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                  ImGui::IsMouseReleased(ImGuiMouseButton_Left)))
@@ -2998,20 +4051,38 @@ void GridInventoryHud_Draw()
             static_cast<unsigned>(entries.size()));
 
         if (ImGui::IsItemHovered() &&
-            (collectStats.NestedItems > 0u || collectStats.LoadedSubBags > 0u ||
-             collectStats.UnopenedSubBags > 0u))
+            (rawEntryCount != entries.size() || collectStats.NestedItems > 0u ||
+             collectStats.LoadedSubBags > 0u || collectStats.UnopenedSubBags > 0u))
         {
-            char statsTip[160] = {};
-            std::snprintf(
-                statsTip,
-                sizeof(statsTip),
-                "Direct: %u  |  In sub-bags: %u\nSub-bags: %u %s, %u %s",
-                static_cast<unsigned>(collectStats.DirectItems),
-                static_cast<unsigned>(collectStats.NestedItems),
-                static_cast<unsigned>(collectStats.LoadedSubBags),
-                silentSync ? "synced" : "loaded",
-                static_cast<unsigned>(collectStats.UnopenedSubBags),
-                silentSync ? "unsynced" : "unopened");
+            char statsTip[224] = {};
+            if (rawEntryCount > entries.size())
+            {
+                std::snprintf(
+                    statsTip,
+                    sizeof(statsTip),
+                    "Slots: %u (merged from %u items)\nDirect: %u  |  In sub-bags: %u\nSub-bags: %u %s, %u %s",
+                    static_cast<unsigned>(entries.size()),
+                    static_cast<unsigned>(rawEntryCount),
+                    static_cast<unsigned>(collectStats.DirectItems),
+                    static_cast<unsigned>(collectStats.NestedItems),
+                    static_cast<unsigned>(collectStats.LoadedSubBags),
+                    silentSync ? "synced" : "loaded",
+                    static_cast<unsigned>(collectStats.UnopenedSubBags),
+                    silentSync ? "unsynced" : "unopened");
+            }
+            else
+            {
+                std::snprintf(
+                    statsTip,
+                    sizeof(statsTip),
+                    "Direct: %u  |  In sub-bags: %u\nSub-bags: %u %s, %u %s",
+                    static_cast<unsigned>(collectStats.DirectItems),
+                    static_cast<unsigned>(collectStats.NestedItems),
+                    static_cast<unsigned>(collectStats.LoadedSubBags),
+                    silentSync ? "synced" : "loaded",
+                    static_cast<unsigned>(collectStats.UnopenedSubBags),
+                    silentSync ? "unsynced" : "unopened");
+            }
             DrawOrnateStyledTooltipText(statsTip);
         }
 
@@ -3034,7 +4105,7 @@ void GridInventoryHud_Draw()
         // 7) Dedicated 4-Edge (6px) & 4-Corner (12x12px) Interactive Resize Grips.
         // Placed strictly within [winPos, winMax] outside interior padding so they never
         // overlap widgets, scrollbars, or the close button, and always capture mouse cleanly.
-        if (!cursorState.Enabled && !s_DraggingMove)
+        if (!cursorState.Enabled && !s_DraggingMove && !s_SplitPopup.Open)
         {
             const float eThick = kGridInventoryEdgeGripThickness;
             const float cSize = kGridInventoryCornerGripSize;
@@ -3092,6 +4163,8 @@ void GridInventoryHud_Draw()
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
+
+    DrawSplitStackPopup(viewport);
 }
 
 void GridInventoryHud_DrawCursorOverlay()

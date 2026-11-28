@@ -84,9 +84,18 @@ static inline uint64_t HashChunkRef(uint64_t h, const DioramaGpuChunkDrawRef &ch
 static inline bool ChunkOverlapsTorchSphere(
     const DioramaGpuChunkDrawRef &chunk, float lx, float ly, float radius)
 {
-    const float cullRadY = radius + 144.0f;
-    return !(lx + radius < chunk.aabbMin[0] || lx - radius > chunk.aabbMax[0] ||
-             ly + cullRadY < chunk.aabbMin[1] || ly - cullRadY > chunk.aabbMax[1]);
+    // Derive conservative metric-3D Y bounds from screen-Y + isoDepthKey elevation so
+    // upper floors and elevated cliffs (Z > 36) are never falsely culled from torch shadows.
+    const float minH =
+        ClampFloat((chunk.aabbMin[2] * 22.0f - chunk.aabbMax[1] - 27.94f) * 0.9478673f, -256.0f, 512.0f);
+    const float maxH =
+        ClampFloat((chunk.aabbMax[2] * 22.0f - chunk.aabbMin[1] - 27.94f) * 0.9478673f, -256.0f, 512.0f);
+    const float loH = std::min(minH, maxH) - 16.0f;
+    const float hiH = std::max(minH, maxH) + 16.0f;
+    const float minMetricY = chunk.aabbMin[1] + std::min(loH, 0.0f) - 24.0f;
+    const float maxMetricY = chunk.aabbMax[1] + std::max(hiH, 0.0f) + 24.0f;
+    return !(lx + radius < chunk.aabbMin[0] - 24.0f || lx - radius > chunk.aabbMax[0] + 24.0f ||
+             ly + radius < minMetricY || ly - radius > maxMetricY);
 }
 
 static bool ChunkOverlapsSunFrustum(

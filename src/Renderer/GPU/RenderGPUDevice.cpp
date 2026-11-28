@@ -226,9 +226,9 @@ struct GPUDeviceState
     uint32_t swapchainDepthW = 0;
     uint32_t swapchainDepthH = 0;
 
-    // Default samplers & fallback textures
-    SDL_GPUSampler *nearestSampler = nullptr;
-    SDL_GPUSampler *linearSampler = nullptr;
+    // Default samplers indexed by wrapMode = (repeatU ? 1 : 0) | (repeatV ? 2 : 0)
+    SDL_GPUSampler *nearestSamplers[4] = {};
+    SDL_GPUSampler *linearSamplers[4] = {};
     texture_handle_t defaultTexHandle = RENDER_TEXTUREHANDLE_INVALID;
     texture_handle_t whiteTexHandle = RENDER_TEXTUREHANDLE_INVALID;
     texture_handle_t dummyArrayHandle = RENDER_TEXTUREHANDLE_INVALID;
@@ -753,40 +753,50 @@ static bool GPUHDArray_AllocateTier(
 
 static bool CreateDefaultTexturesAndSamplers()
 {
-    SDL_GPUSamplerCreateInfo nearestInfo = {};
-    nearestInfo.min_filter = SDL_GPU_FILTER_NEAREST;
-    nearestInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
-    nearestInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-    nearestInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    nearestInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    nearestInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    nearestInfo.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-    nearestInfo.max_anisotropy = 1.0f;
-    nearestInfo.min_lod = 0.0f;
-    nearestInfo.max_lod = 0.0f;
-    s_gpu.nearestSampler = SDL_CreateGPUSampler(s_gpu.device, &nearestInfo);
-    if (s_gpu.nearestSampler == nullptr)
+    for (uint32_t i = 0u; i < 4u; ++i)
     {
-        Error(Renderer, "SDL_GPU: failed to create nearest sampler: %s", SDL_GetError());
-        return false;
-    }
+        const SDL_GPUSamplerAddressMode addrU = ((i & 1u) != 0u)
+                                                    ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT
+                                                    : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        const SDL_GPUSamplerAddressMode addrV = ((i & 2u) != 0u)
+                                                    ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT
+                                                    : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
 
-    SDL_GPUSamplerCreateInfo linearInfo = {};
-    linearInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-    linearInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-    linearInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
-    linearInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    linearInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    linearInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    linearInfo.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-    linearInfo.max_anisotropy = 1.0f;
-    linearInfo.min_lod = 0.0f;
-    linearInfo.max_lod = 1000.0f;
-    s_gpu.linearSampler = SDL_CreateGPUSampler(s_gpu.device, &linearInfo);
-    if (s_gpu.linearSampler == nullptr)
-    {
-        Error(Renderer, "SDL_GPU: failed to create linear sampler: %s", SDL_GetError());
-        return false;
+        SDL_GPUSamplerCreateInfo nearestInfo = {};
+        nearestInfo.min_filter = SDL_GPU_FILTER_NEAREST;
+        nearestInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
+        nearestInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        nearestInfo.address_mode_u = addrU;
+        nearestInfo.address_mode_v = addrV;
+        nearestInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        nearestInfo.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+        nearestInfo.max_anisotropy = 1.0f;
+        nearestInfo.min_lod = 0.0f;
+        nearestInfo.max_lod = 0.0f;
+        s_gpu.nearestSamplers[i] = SDL_CreateGPUSampler(s_gpu.device, &nearestInfo);
+        if (s_gpu.nearestSamplers[i] == nullptr)
+        {
+            Error(Renderer, "SDL_GPU: failed to create nearest sampler[%u]: %s", i, SDL_GetError());
+            return false;
+        }
+
+        SDL_GPUSamplerCreateInfo linearInfo = {};
+        linearInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+        linearInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+        linearInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        linearInfo.address_mode_u = addrU;
+        linearInfo.address_mode_v = addrV;
+        linearInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        linearInfo.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+        linearInfo.max_anisotropy = 1.0f;
+        linearInfo.min_lod = 0.0f;
+        linearInfo.max_lod = 1000.0f;
+        s_gpu.linearSamplers[i] = SDL_CreateGPUSampler(s_gpu.device, &linearInfo);
+        if (s_gpu.linearSamplers[i] == nullptr)
+        {
+            Error(Renderer, "SDL_GPU: failed to create linear sampler[%u]: %s", i, SDL_GetError());
+            return false;
+        }
     }
 
     s_gpu.defaultTexHandle = RenderGPUDevice_CreateTexture2DRGBA8(8, 8, kMissingTextureRgba8);
@@ -1048,15 +1058,18 @@ void RenderGPUDevice_Shutdown()
     s_gpu.vertexRing.Release(s_gpu.device);
     s_gpu.indexRing.Release(s_gpu.device);
 
-    if (s_gpu.nearestSampler != nullptr)
+    for (uint32_t i = 0u; i < 4u; ++i)
     {
-        SDL_ReleaseGPUSampler(s_gpu.device, s_gpu.nearestSampler);
-        s_gpu.nearestSampler = nullptr;
-    }
-    if (s_gpu.linearSampler != nullptr)
-    {
-        SDL_ReleaseGPUSampler(s_gpu.device, s_gpu.linearSampler);
-        s_gpu.linearSampler = nullptr;
+        if (s_gpu.nearestSamplers[i] != nullptr)
+        {
+            SDL_ReleaseGPUSampler(s_gpu.device, s_gpu.nearestSamplers[i]);
+            s_gpu.nearestSamplers[i] = nullptr;
+        }
+        if (s_gpu.linearSamplers[i] != nullptr)
+        {
+            SDL_ReleaseGPUSampler(s_gpu.device, s_gpu.linearSamplers[i]);
+            s_gpu.linearSamplers[i] = nullptr;
+        }
     }
 
     if (s_gpu.window != nullptr)
@@ -1324,12 +1337,18 @@ bool RenderGPUDevice_SupportsBC3()
 
 SDL_GPUSampler *RenderGPUDevice_GetNearestSampler()
 {
-    return s_gpu.nearestSampler;
+    return s_gpu.nearestSamplers[0];
 }
 
 SDL_GPUSampler *RenderGPUDevice_GetLinearSampler()
 {
-    return s_gpu.linearSampler;
+    return s_gpu.linearSamplers[0];
+}
+
+SDL_GPUSampler *RenderGPUDevice_GetSampler(bool linear, bool repeatU, bool repeatV)
+{
+    const uint32_t idx = (repeatU ? 1u : 0u) | (repeatV ? 2u : 0u);
+    return linear ? s_gpu.linearSamplers[idx] : s_gpu.nearestSamplers[idx];
 }
 
 SDL_GPUTexture *RenderGPUDevice_GetDefaultTexture2D()

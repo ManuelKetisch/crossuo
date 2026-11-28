@@ -81,6 +81,7 @@ bool RenderGPUDevice_SupportsBC3();
 // Default textures & samplers
 SDL_GPUSampler *RenderGPUDevice_GetNearestSampler();
 SDL_GPUSampler *RenderGPUDevice_GetLinearSampler();
+SDL_GPUSampler *RenderGPUDevice_GetSampler(bool linear, bool repeatU, bool repeatV);
 SDL_GPUTexture *RenderGPUDevice_GetDefaultTexture2D();
 SDL_GPUTexture *RenderGPUDevice_GetWhiteTexture2D();
 SDL_GPUTexture *RenderGPUDevice_GetDummyTexture2DArray();

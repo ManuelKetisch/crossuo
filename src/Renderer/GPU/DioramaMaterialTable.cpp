@@ -315,9 +315,32 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
                         (isWindow && !isWall) ||
                         (!isWall && IsStaticDoorOrArchGraphic(g)) ||
                         hasExplicitDoorName;
-    const bool isFoliage = ((f & kDioramaTileFlag_Foliage) != 0ull) ||
-                           NameContainsICase(name, "tree") || NameContainsICase(name, "foliage") ||
-                           NameContainsICase(name, "leaves") || NameContainsICase(name, "bush");
+    const bool isImpassable = ((f & kDioramaTileFlag_Impassable) != 0ull);
+    const bool hasFoliageFlag = ((f & kDioramaTileFlag_Foliage) != 0ull);
+    const bool isTreeTerrain = NameContainsICase(name, "terrain");
+    const bool isTreeStump = NameContainsICase(name, "stump");
+    const bool isShipRigging =
+        NameContainsICase(name, "sail") || NameContainsICase(name, "mast") ||
+        NameContainsICase(name, "spar");
+    const bool isFlatFallenLeaves =
+        !hasFoliageFlag && desc.height == 0u &&
+        (NameContainsICase(name, "leaves") || NameContainsICase(name, "palm frond"));
+    const bool isGroundVine =
+        NameContainsICase(name, "vine") && !isImpassable && !hasFoliageFlag;
+    const bool isLowHerbClutter =
+        !isImpassable && !hasFoliageFlag && desc.height <= 3u &&
+        (NameContainsICase(name, "fern") || NameContainsICase(name, "flower") ||
+         NameContainsICase(name, "grass") || NameContainsICase(name, "mushroom") ||
+         NameContainsICase(name, "cattail") || NameContainsICase(name, "bulrush") ||
+         NameContainsICase(name, "rush") || NameContainsICase(name, "pampas") ||
+         NameContainsICase(name, "weed") || NameContainsICase(name, "plant"));
+    const bool isFoliage =
+        !isTreeTerrain && !isTreeStump && !isShipRigging && !isFlatFallenLeaves &&
+        !isGroundVine && !isRoof &&
+        (hasFoliageFlag || NameContainsICase(name, "tree") ||
+         NameContainsICase(name, "foliage") || NameContainsICase(name, "leaves") ||
+         NameContainsICase(name, "bush") || NameContainsICase(name, "sapling") ||
+         NameContainsICase(name, "hedge") || NameContainsICase(name, "palm"));
     const bool isBridgeOrStair = ((f & kDioramaTileFlag_Bridge) != 0ull) ||
                                  ((f & kDioramaTileFlag_StairBack) != 0ull) ||
                                  ((f & kDioramaTileFlag_StairRight) != 0ull);
@@ -408,6 +431,25 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
         return p;
     }
 
+    if (isTreeTerrain || isFlatFallenLeaves)
+    {
+        DioramaMaterialParams p =
+            MakeBaseParams(DioramaMaterialClass::Grass, 0.28f, 0.42f, 0.20f, 0.88f, 0.0f, 0.96f, 0.0f);
+        p.extrusionTemplate = DioramaExtrusionTemplate::FlatFloorDecal;
+        p.castsShadow = false;
+        return p;
+    }
+
+    if (isGroundVine || isLowHerbClutter)
+    {
+        DioramaMaterialParams p =
+            MakeBaseParams(DioramaMaterialClass::Foliage, 0.24f, 0.44f, 0.18f, 0.80f, 0.0f, 0.94f, 0.0f);
+        p.shadingClass = kDioramaShadingClass_Foliage;
+        p.extrusionTemplate = DioramaExtrusionTemplate::None;
+        p.castsShadow = false;
+        return p;
+    }
+
     if (isFoliage)
     {
         DioramaMaterialParams p =
@@ -415,6 +457,15 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
         p.shadingClass = kDioramaShadingClass_Foliage;
         p.isFoliage = true;
         p.castsShadow = true;
+        p.extrusionTemplate = DioramaExtrusionTemplate::OrientedPbrCard;
+        return p;
+    }
+
+    if (isTreeStump)
+    {
+        DioramaMaterialParams p =
+            MakeBaseParams(DioramaMaterialClass::Wood, 0.42f, 0.30f, 0.19f, 0.82f, 0.0f, 0.92f, 0.0f);
+        p.castsShadow = (desc.height > 2u);
         p.extrusionTemplate = DioramaExtrusionTemplate::OrientedPbrCard;
         return p;
     }

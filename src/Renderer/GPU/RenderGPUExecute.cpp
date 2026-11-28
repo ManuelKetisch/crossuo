@@ -440,6 +440,7 @@ struct GPUDrawBatch
     texture_handle_t tex2D = RENDER_TEXTUREHANDLE_INVALID;
     texture_handle_t texArray = RENDER_TEXTUREHANDLE_INVALID;
     bool useArray = false;
+    uint8_t wrapMode = 0; // bit 0 = repeat U, bit 1 = repeat V (standalone 2D only)
     uint8_t stencilRef = 0;
     SDL_GPUViewport viewport = {};
     bool scissorEnabled = false;
@@ -966,7 +967,8 @@ struct ReplayCursor
         const GenericVertex *verts,
         uint32_t vertCount,
         bool isQuad,
-        bool isIdentityModel = true)
+        bool isIdentityModel = true,
+        uint8_t wrapMode = 0u)
     {
         if (vertCount == 0u)
         {
@@ -1001,7 +1003,8 @@ struct ReplayCursor
             GPUDrawBatch &prev = s_exec.batches.back();
             const bool sameTex =
                 (prev.useArray == useArray) &&
-                (useArray ? (prev.texArray == texArray) : (prev.tex2D == tex2D));
+                (useArray ? (prev.texArray == texArray)
+                          : (prev.tex2D == tex2D && prev.wrapMode == wrapMode));
             if (sameTex && prev.pipelineKey == pKey && prev.stencilRef == stRef &&
                 prev.scissorEnabled == scissorEnabled &&
                 prev.vpVersion == vpVersion &&
@@ -1037,6 +1040,7 @@ struct ReplayCursor
         batch.tex2D = tex2D;
         batch.texArray = texArray;
         batch.useArray = useArray;
+        batch.wrapMode = useArray ? 0u : wrapMode;
         batch.stencilRef = stRef;
         batch.viewport = viewport;
         batch.scissorEnabled = scissorEnabled;
@@ -1102,7 +1106,8 @@ struct ReplayCursor
         const GenericVertex *stripVerts,
         int stripCount,
         bool isQuad,
-        bool isIdentityModel = true)
+        bool isIdentityModel = true,
+        uint8_t wrapMode = 0u)
     {
         if (stripCount < 3)
         {
@@ -1134,7 +1139,8 @@ struct ReplayCursor
             triBuf,
             uint32_t(triCount),
             isQuad,
-            isIdentityModel);
+            isIdentityModel,
+            wrapMode);
     }
 };
 
@@ -1177,6 +1183,7 @@ static void EmitQuad(ReplayCursor &cur, const DrawQuadCmd &cmd)
     const bool useArray = (cmd.layer >= 0.0f);
     texture_handle_t tex2D = RenderGPUDevice_GetWhiteTextureHandle();
     texture_handle_t texArr = RENDER_TEXTUREHANDLE_INVALID;
+    uint8_t wrapMode = 0u;
     if (useArray)
     {
         texArr = (cmd.texture != RENDER_TEXTUREHANDLE_INVALID &&
@@ -1187,9 +1194,22 @@ static void EmitQuad(ReplayCursor &cur, const DrawQuadCmd &cmd)
     else
     {
         tex2D = cmd.texture;
+        // Tiled GUI quads (CGUIGumppicTiled, CGUIResizepic, sliders) rely on
+        // UV wrapping outside [0, 1]; keep non-tiling axes clamped to prevent edge bleed.
+        constexpr float kRepeatEps = 1e-5f;
+        if (cmd.u > 1.0f + kRepeatEps || cmd.u < -kRepeatEps)
+        {
+            wrapMode |= 1u;
+        }
+        if (cmd.v0 + cmd.v > 1.0f + kRepeatEps || cmd.v0 < -kRepeatEps ||
+            cmd.v0 + cmd.v < -kRepeatEps)
+        {
+            wrapMode |= 2u;
+        }
     }
 
-    cur.AppendStripAsTriangles(tex2D, texArr, useArray, glm::mat4(1.0f), strip, 4, true);
+    cur.AppendStripAsTriangles(
+        tex2D, texArr, useArray, glm::mat4(1.0f), strip, 4, true, true, wrapMode);
 }
 
 static void EmitUntexturedQuad(ReplayCursor &cur, const DrawUntexturedQuadCmd &cmd)
@@ -2437,6 +2457,7 @@ static bool SubmitPendingFrame()
             bool hasLastTexResolve = false;
             bool lastResolveUseArray = false;
             texture_handle_t lastResolveHandle = RENDER_TEXTUREHANDLE_INVALID;
+            uint8_t lastResolveWrapMode = 0u;
             int boundStencilRef = -1;
 
             const SDL_Rect fullTargetScissor = { 0, 0, int(targetW), int(targetH) };
@@ -2507,7 +2528,8 @@ static bool SubmitPendingFrame()
                 const texture_handle_t batchTexHandle =
                     batch.useArray ? batch.texArray : batch.tex2D;
                 if (!hasLastTexResolve || lastResolveUseArray != batch.useArray ||
-                    lastResolveHandle != batchTexHandle)
+                    lastResolveHandle != batchTexHandle ||
+                    (!batch.useArray && lastResolveWrapMode != batch.wrapMode))
                 {
                     SDL_GPUTexture *tex0 = whiteTex2D;
                     SDL_GPUSampler *samp0 = nearestSampler;
@@ -2554,7 +2576,10 @@ static bool SubmitPendingFrame()
                             tInfo.type == SDL_GPU_TEXTURETYPE_2D && tInfo.texture != nullptr)
                         {
                             tex0 = tInfo.texture;
-                            samp0 = tInfo.linearFilter ? linearSampler : nearestSampler;
+                            samp0 = RenderGPUDevice_GetSampler(
+                                tInfo.linearFilter,
+                                (batch.wrapMode & 1u) != 0u,
+                                (batch.wrapMode & 2u) != 0u);
                         }
                         else
                         {
@@ -2566,6 +2591,7 @@ static bool SubmitPendingFrame()
                     hasLastTexResolve = true;
                     lastResolveUseArray = batch.useArray;
                     lastResolveHandle = batchTexHandle;
+                    lastResolveWrapMode = batch.useArray ? 0u : batch.wrapMode;
 
                     if (tex0 != boundTex0 || samp0 != boundSamp0 || tex1 != boundTex1 ||
                         samp1 != boundSamp1 || tex2 != boundTex2 || tex3 != boundTex3)

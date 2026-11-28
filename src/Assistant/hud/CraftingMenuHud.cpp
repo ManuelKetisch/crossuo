@@ -6,7 +6,9 @@
 #include <external/gfx/imgui/imgui.h>
 
 #include "HudTheme.h"
+#include "TextEngine/GameConsole.h"
 #include "asset_GatherResource_js.h"
+#include "asset_SmeltBackpack_js.h"
 #include "../AssistantWindow.h"
 #include "../script/scripthandle.h"
 
@@ -15,13 +17,14 @@ namespace hud {
 
 namespace {
 
-constexpr const char *ScriptPath = "builtin/GatherResource.js";
+constexpr const char *GatherScriptPath = "builtin/GatherResource.js";
+constexpr const char *SmeltScriptPath = "builtin/SmeltBackpack.js";
 
 void StartGathering(const char *entryPoint)
 {
     astr_t script(reinterpret_cast<const char *>(GatherResource_js), GatherResource_js_size);
     script += entryPoint;
-    ScriptManager_Get()->RunFile(ScriptPath, script);
+    ScriptManager_Get()->RunFile(GatherScriptPath, script);
 }
 
 } // namespace
@@ -48,7 +51,8 @@ void CraftingMenuHud_Draw(bool *open)
             ImGui::GetWindowDrawList(), ImGui::GetWindowPos(), ImGui::GetWindowSize(),
             ThemePalette::BurnishedBrass, true, true, true);
 
-        const bool running = ScriptManager_RunningFile(ScriptPath);
+        const bool smelting = ScriptManager_RunningFile(SmeltScriptPath);
+        const bool running = ScriptManager_RunningFile(GatherScriptPath) || smelting;
         ImGui::BeginDisabled(running || !AssistantWindow_IsAssistantInitialized());
         if (ImGui::Button("Mining", ImVec2(108.0f, 28.0f)))
         {
@@ -59,12 +63,22 @@ void CraftingMenuHud_Draw(bool *open)
         {
             StartGathering("\ngatherResource(\"lumberjacking\");\n");
         }
+        if (ImGui::Button("Smelt Ore", ImVec2(-FLT_MIN, 28.0f)))
+        {
+            ScriptManager_Get()->RunFile(SmeltScriptPath,
+                astr_t(reinterpret_cast<const char *>(SmeltBackpack_js), SmeltBackpack_js_size));
+        }
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(!running);
         if (ImGui::Button("Stop", ImVec2(-FLT_MIN, 0.0f)))
         {
-            ScriptManager_TerminateFile(ScriptPath);
+            ScriptManager_TerminateFile(GatherScriptPath);
+            if (smelting)
+            {
+                ScriptManager_TerminateFile(SmeltScriptPath);
+                SendConsoleText(L"[StopSmelting");
+            }
         }
         ImGui::EndDisabled();
     }

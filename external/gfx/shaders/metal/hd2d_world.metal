@@ -142,7 +142,17 @@ fragment float4 fs_hd2d_world(
     const float2 uvDx = dfdx(in.uv);
     const float2 uvDy = dfdy(in.uv);
 
+    int drawMode = int(u.uCircleTransAndMode.w + (u.uCircleTransAndMode.w >= 0.0f ? 0.5f : -0.5f));
+    int baseMode = drawMode;
+    float checkTrans = 0.0f;
+    if (drawMode >= 100)
+    {
+        checkTrans = 1.0f;
+        baseMode = drawMode - 100;
+    }
+
     bool useBoxFilter = false;
+    bool useBox2D = false;
     uint layerIdxSafe = 0u;
     float2 boxO0 = in.uv;
     float2 boxO1 = in.uv;
@@ -156,14 +166,37 @@ fragment float4 fs_hd2d_world(
         if (footprint > 1.5f)
         {
             useBoxFilter = true;
-            boxO0 = clamp(in.uv - 0.25f * uvDx - 0.25f * uvDy, float2(0.0f), float2(1.0f));
-            boxO1 = clamp(in.uv + 0.25f * uvDx - 0.25f * uvDy, float2(0.0f), float2(1.0f));
-            boxO2 = clamp(in.uv - 0.25f * uvDx + 0.25f * uvDy, float2(0.0f), float2(1.0f));
-            boxO3 = clamp(in.uv + 0.25f * uvDx + 0.25f * uvDy, float2(0.0f), float2(1.0f));
+            // Clamp per-axis tap step to <= 1.5 texels so steeply foreshortened cliffs never
+            // sample past the +4px uncompressed array gutter into unrelated/empty bucket texels.
+            float2 maxStep = float2(1.5f) / max(arrSize, float2(1.0f));
+            float2 stepX = clamp(0.25f * uvDx, -maxStep, maxStep);
+            float2 stepY = clamp(0.25f * uvDy, -maxStep, maxStep);
+            boxO0 = clamp(in.uv - stepX - stepY, float2(0.0f), float2(1.0f));
+            boxO1 = clamp(in.uv + stepX - stepY, float2(0.0f), float2(1.0f));
+            boxO2 = clamp(in.uv - stepX + stepY, float2(0.0f), float2(1.0f));
+            boxO3 = clamp(in.uv + stepX + stepY, float2(0.0f), float2(1.0f));
+        }
+    }
+    else if (in.layer < 0.0f && baseMode < 10 && uTex.get_num_mip_levels() <= 1u)
+    {
+        // Also prefilter standalone 2D HD textures (e.g. >512px or LRU fallback) when minified.
+        float2 texSize = float2(float(uTex.get_width()), float(uTex.get_height()));
+        float footprint = max(length(uvDx * texSize), length(uvDy * texSize));
+        if (footprint > 1.75f)
+        {
+            useBox2D = true;
+            float2 maxStep = float2(1.5f) / max(texSize, float2(1.0f));
+            float2 stepX = clamp(0.25f * uvDx, -maxStep, maxStep);
+            float2 stepY = clamp(0.25f * uvDy, -maxStep, maxStep);
+            boxO0 = clamp(in.uv - stepX - stepY, float2(0.0f), float2(1.0f));
+            boxO1 = clamp(in.uv + stepX - stepY, float2(0.0f), float2(1.0f));
+            boxO2 = clamp(in.uv - stepX + stepY, float2(0.0f), float2(1.0f));
+            boxO3 = clamp(in.uv + stepX + stepY, float2(0.0f), float2(1.0f));
         }
     }
 
     float4 textureColor;
+    float4 boxAlphas = float4(1.0f);
     if (useBoxFilter)
     {
         // 4-tap alpha-weighted box prefilter eliminates 4:1 minification shimmer on un-mipmapped
@@ -172,6 +205,20 @@ fragment float4 fs_hd2d_world(
         float4 t1 = uTexArray.sample(sTexArray, boxO1, layerIdxSafe);
         float4 t2 = uTexArray.sample(sTexArray, boxO2, layerIdxSafe);
         float4 t3 = uTexArray.sample(sTexArray, boxO3, layerIdxSafe);
+        boxAlphas = float4(t0.a, t1.a, t2.a, t3.a);
+        float aSum = t0.a + t1.a + t2.a + t3.a;
+        float3 avgRgb = (aSum > 1e-4f)
+            ? ((t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a) / aSum)
+            : ((t0.rgb + t1.rgb + t2.rgb + t3.rgb) * 0.25f);
+        textureColor = float4(avgRgb, aSum * 0.25f);
+    }
+    else if (useBox2D)
+    {
+        float4 t0 = uTex.sample(sTex, boxO0);
+        float4 t1 = uTex.sample(sTex, boxO1);
+        float4 t2 = uTex.sample(sTex, boxO2);
+        float4 t3 = uTex.sample(sTex, boxO3);
+        boxAlphas = float4(t0.a, t1.a, t2.a, t3.a);
         float aSum = t0.a + t1.a + t2.a + t3.a;
         float3 avgRgb = (aSum > 1e-4f)
             ? ((t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a) / aSum)
@@ -182,18 +229,17 @@ fragment float4 fs_hd2d_world(
     {
         textureColor = sample_world_tex(uTex, sTex, uTexArray, sTexArray, in.uv, in.layer);
     }
-    if (u.uAlphaTestEnabled != 0 && textureColor.a <= u.uAlphaRef)
+    // Crisp alpha cutout for linear/box-filtered HD textures when default alphaRef==0:
+    // eliminates 1-2px opaque bilinear edge bloat around leaves/ferns/roof eaves while
+    // keeping adjacent flat land diamond seams (alpha ~= 0.50 > 0.35) completely watertight.
+    const float effectiveAlphaRef =
+        (u.uAlphaTestEnabled != 0 && u.uAlphaRef <= 0.001f && baseMode < 10 &&
+         ((in.layer >= 0.0f && u.uSunDir.w > 0.5f) || useBox2D))
+            ? 0.35f
+            : u.uAlphaRef;
+    if (u.uAlphaTestEnabled != 0 && textureColor.a <= effectiveAlphaRef)
     {
         discard_fragment();
-    }
-
-    int drawMode = int(u.uCircleTransAndMode.w + (u.uCircleTransAndMode.w >= 0.0f ? 0.5f : -0.5f));
-    int baseMode = drawMode;
-    float checkTrans = 0.0f;
-    if (drawMode >= 100)
-    {
-        checkTrans = 1.0f;
-        baseMode = drawMode - 100;
     }
 
     float3 sunVec = u.uSunDir.xyz;
@@ -220,11 +266,11 @@ fragment float4 fs_hd2d_world(
             if (baseMode == 7)
             {
                 int index = clamp(int(textureColor.r * 31.875f), 0, 31);
-                fragColor = (float4(u.colors[index].rgb, textureColor.a) * in.color) * light;
+                fragColor = float4((u.colors[index].rgb * in.color.rgb) * light, textureColor.a * in.color.a);
             }
             else
             {
-                fragColor = (textureColor * in.color) * light;
+                fragColor = float4((textureColor.rgb * in.color.rgb) * light, textureColor.a * in.color.a);
             }
         }
         else if (baseMode == 1 ||
@@ -278,13 +324,17 @@ fragment float4 fs_hd2d_world(
     {
         uint layerIdx = uint(max(in.layer + 0.5f, 0.0f));
         float3 mapN;
+        const float boxASum = boxAlphas.x + boxAlphas.y + boxAlphas.z + boxAlphas.w;
         if (useBoxFilter && uNormalArray.get_num_mip_levels() <= 1u)
         {
             float3 n0 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO0, layerIdx), mat.uMaterialFlags.x);
             float3 n1 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO1, layerIdx), mat.uMaterialFlags.x);
             float3 n2 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO2, layerIdx), mat.uMaterialFlags.x);
             float3 n3 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO3, layerIdx), mat.uMaterialFlags.x);
-            mapN = normalize(n0 + n1 + n2 + n3 + float3(0.0f, 0.0f, 1e-5f));
+            float3 nAvg = (boxASum > 1e-4f)
+                ? (n0 * boxAlphas.x + n1 * boxAlphas.y + n2 * boxAlphas.z + n3 * boxAlphas.w)
+                : (n0 + n1 + n2 + n3);
+            mapN = normalize(nAvg + float3(0.0f, 0.0f, 1e-5f));
         }
         else
         {
@@ -295,11 +345,13 @@ fragment float4 fs_hd2d_world(
         float4 emisSample;
         if (useBoxFilter && uEmissiveArray.get_num_mip_levels() <= 1u)
         {
-            emisSample = 0.25f * (
-                uEmissiveArray.sample(sEmissiveArray, boxO0, layerIdx) +
-                uEmissiveArray.sample(sEmissiveArray, boxO1, layerIdx) +
-                uEmissiveArray.sample(sEmissiveArray, boxO2, layerIdx) +
-                uEmissiveArray.sample(sEmissiveArray, boxO3, layerIdx));
+            float4 e0 = uEmissiveArray.sample(sEmissiveArray, boxO0, layerIdx);
+            float4 e1 = uEmissiveArray.sample(sEmissiveArray, boxO1, layerIdx);
+            float4 e2 = uEmissiveArray.sample(sEmissiveArray, boxO2, layerIdx);
+            float4 e3 = uEmissiveArray.sample(sEmissiveArray, boxO3, layerIdx);
+            emisSample = (boxASum > 1e-4f)
+                ? ((e0 * boxAlphas.x + e1 * boxAlphas.y + e2 * boxAlphas.z + e3 * boxAlphas.w) / boxASum)
+                : (0.25f * (e0 + e1 + e2 + e3));
         }
         else
         {

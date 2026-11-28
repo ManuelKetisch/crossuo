@@ -2963,7 +2963,9 @@ void ItemTooltipHud_Draw()
             targetCardW,
             std::max(72.0f, viewport->WorkSize.y - kViewportEdgePad * 2.0f)));
 
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar |
+    // The inventory can take focus while this card is visible.
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_Tooltip |
+                                   ImGuiWindowFlags_NoTitleBar |
                                    ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoBackground |
                                    ImGuiWindowFlags_NoMove |
@@ -2973,7 +2975,7 @@ void ItemTooltipHud_Draw()
                                    ImGuiWindowFlags_NoNav |
                                    ImGuiWindowFlags_NoInputs;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kTooltipPadX, kTooltipPadY));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 5.0f);
 
@@ -3099,10 +3101,19 @@ void ItemTooltipHud_Draw()
         const float headerBannerBottomY = ImGui::GetCursorScreenPos().y + 5.0f;
 
         // Optional promoted UO status tag pills (Blessed, Insured, Exceptional, Cursed, etc.)
+        GridInventoryHoverInfo gridHoverInfo;
+        const bool hasGridHoverInfo =
+            GridInventoryHud_GetHoveredInfo(gridHoverInfo) &&
+            (gridHoverInfo.Serial == hoveredSerial);
+        const bool hasGridStackSummary =
+            hasGridHoverInfo &&
+            (gridHoverInfo.IsAggregated ||
+             (gridHoverInfo.NestDepth > 0u && !gridHoverInfo.ContainerPath.empty()));
         const bool hasNpcBody = (npcChar != nullptr);
         const bool hasBodyContent =
             !s_Cache.StatusPills.empty() || !s_Cache.BodyRows.empty() ||
-            !s_Cache.FlavorText.empty() || s_Cache.HasComparison || hasNpcBody;
+            !s_Cache.FlavorText.empty() || s_Cache.HasComparison || hasNpcBody ||
+            hasGridStackSummary;
 
         if (hasBodyContent)
         {
@@ -3357,6 +3368,89 @@ void ItemTooltipHud_Draw()
                         ImGui::Dummy(ImVec2(innerW, rH + 1.0f));
                     }
                 }
+            }
+        }
+
+        // Aggregated stack totals & sub-bag provenance when hovering a Grid Inventory slot.
+        if (hasGridStackSummary && dl != nullptr)
+        {
+            if (!s_Cache.StatusPills.empty() || !s_Cache.BodyRows.empty() ||
+                !s_Cache.FlavorText.empty() || s_Cache.HasComparison)
+            {
+                OrnateSeparator(ThemePalette::AgedBronzeDim, 4.0f);
+            }
+
+            if (gridHoverInfo.IsAggregated)
+            {
+                char totalValBuf[32] = {};
+                std::snprintf(
+                    totalValBuf,
+                    sizeof(totalValBuf),
+                    "%u",
+                    static_cast<unsigned>(gridHoverInfo.TotalCount));
+                const ImVec2 totPos = ImGui::GetCursorScreenPos();
+                const ImVec2 valSz = CalcTooltipScaledTextSize(totalValBuf, 0.96f);
+                DrawTooltipScaledText(
+                    dl, totPos, ThemePalette::StatValueGold, "Total Across Bags", 0.96f);
+                DrawTooltipScaledText(
+                    dl,
+                    ImVec2(totPos.x + innerW - valSz.x, totPos.y),
+                    ThemePalette::BrightGold,
+                    totalValBuf,
+                    0.96f);
+                ImGui::Dummy(ImVec2(innerW, valSz.y + 2.0f));
+
+                const size_t maxRows = std::min<size_t>(gridHoverInfo.StackSources.size(), 6u);
+                for (size_t s = 0; s < maxRows; ++s)
+                {
+                    const GridInventoryStackSource &src = gridHoverInfo.StackSources[s];
+                    const char *bagLbl = src.ContainerPath.empty()
+                                             ? "Current Bag"
+                                             : src.ContainerPath.c_str();
+                    char cntBuf[24] = {};
+                    std::snprintf(cntBuf, sizeof(cntBuf), "%u", static_cast<unsigned>(src.Count));
+                    const ImVec2 rPos = ImGui::GetCursorScreenPos();
+                    const ImVec2 cSz = CalcTooltipScaledTextSize(cntBuf, 0.90f);
+                    const float maxBagW = std::max(60.0f, innerW - cSz.x - 12.0f);
+                    const ImVec2 bSz = CalcTooltipScaledTextSize(bagLbl, 0.90f, maxBagW);
+                    const float rH = std::max(bSz.y, cSz.y);
+                    DrawTooltipScaledText(
+                        dl, ImVec2(rPos.x + 6.0f, rPos.y), ThemePalette::WarmAmberAccent, bagLbl, 0.90f, maxBagW);
+                    DrawTooltipScaledText(
+                        dl, ImVec2(rPos.x + innerW - cSz.x, rPos.y), ThemePalette::WarmParchment, cntBuf, 0.90f);
+                    ImGui::Dummy(ImVec2(innerW, rH + 1.0f));
+                }
+                if (gridHoverInfo.StackSources.size() > maxRows)
+                {
+                    char moreBuf[40] = {};
+                    std::snprintf(
+                        moreBuf,
+                        sizeof(moreBuf),
+                        "+%u more stack%s",
+                        static_cast<unsigned>(gridHoverInfo.StackSources.size() - maxRows),
+                        (gridHoverInfo.StackSources.size() - maxRows) == 1u ? "" : "s");
+                    const ImVec2 mPos = ImGui::GetCursorScreenPos();
+                    const ImVec2 mSz = CalcTooltipScaledTextSize(moreBuf, 0.88f);
+                    DrawTooltipScaledText(dl, ImVec2(mPos.x + 6.0f, mPos.y), ThemePalette::MutedAshText, moreBuf, 0.88f);
+                    ImGui::Dummy(ImVec2(innerW, mSz.y + 1.0f));
+                }
+            }
+            else if (gridHoverInfo.NestDepth > 0u && !gridHoverInfo.ContainerPath.empty())
+            {
+                const ImVec2 bPos = ImGui::GetCursorScreenPos();
+                const ImVec2 valSz = CalcTooltipScaledTextSize(gridHoverInfo.ContainerPath.c_str(), 0.92f);
+                const float maxKeyW = std::max(40.0f, innerW - valSz.x - 10.0f);
+                const ImVec2 keySz = CalcTooltipScaledTextSize("Bag", 0.92f, maxKeyW);
+                const float rH = std::max(keySz.y, valSz.y);
+                DrawTooltipScaledText(dl, bPos, ThemePalette::MutedAshText, "Bag", 0.92f, maxKeyW);
+                DrawTooltipScaledText(
+                    dl,
+                    ImVec2(bPos.x + innerW - std::min(valSz.x, innerW - 36.0f), bPos.y),
+                    ThemePalette::WarmAmberAccent,
+                    gridHoverInfo.ContainerPath.c_str(),
+                    0.92f,
+                    std::max(60.0f, innerW - 36.0f));
+                ImGui::Dummy(ImVec2(innerW, rH + 1.0f));
             }
         }
 

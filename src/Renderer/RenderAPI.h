@@ -356,8 +356,9 @@ inline uint64_t HDArray_ActiveHardVramCapBytes(HDArrayBudgetMode mode)
 }
 
 // Computes uncompressed upload rect inside a GL_LINEAR bucket layer, always
-// guaranteeing at least a +1 edge-clamped gutter when src < bucketSize so
-// bilinear filtering never bleeds stale texels on 4px-aligned sprites (e.g. 88x88).
+// guaranteeing at least a +4px edge-clamped gutter when src < bucketSize so
+// bilinear filtering and 4-tap 4x box prefiltering never bleed into stale/empty
+// bucket padding on 4px-aligned sprites (e.g. 176x176 land or 176x248 walls).
 inline void HDArray_CalcUncompressedGutterRect(
     uint32_t srcW,
     uint32_t srcH,
@@ -367,13 +368,15 @@ inline void HDArray_CalcUncompressedGutterRect(
 {
     uint32_t w = HDArray_AlignBlock4(srcW);
     uint32_t h = HDArray_AlignBlock4(srcH);
-    if (w <= srcW && srcW < bucketSize)
+    const uint32_t minGutterW = srcW + 4u;
+    const uint32_t minGutterH = srcH + 4u;
+    if (w < minGutterW && srcW < bucketSize)
     {
-        w = srcW + 1u;
+        w = minGutterW;
     }
-    if (h <= srcH && srcH < bucketSize)
+    if (h < minGutterH && srcH < bucketSize)
     {
-        h = srcH + 1u;
+        h = minGutterH;
     }
     if (w > bucketSize)
     {

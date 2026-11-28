@@ -227,7 +227,9 @@ static inline float sample_sun_shadow_pcss(
     const float sPhi = sincos(phi, cPhi);
 
     // Stage 1: 8-tap rotated Vogel-disk blocker search
-    const float searchRadiusTexels = max(pcfRadiusTexels * 5.0f, 8.0f);
+    // Keep search radius >= max penumbraTexels (11.5) so elevated canopy/roof shadows
+    // never show a hard outer cutoff ring where blocker search misses before PCF fades out.
+    const float searchRadiusTexels = max(pcfRadiusTexels * 6.0f, 12.0f);
     const float searchRadiusUv = invRes * searchRadiusTexels;
     float blockerSum = 0.0f;
     float maxBlockerDepth = 0.0f;
@@ -253,7 +255,7 @@ static inline float sample_sun_shadow_pcss(
     // Stage 2: Dynamic receiver-to-blocker distance -> physical penumbra filter radius
     const float avgBlockerDepth = blockerSum / float(blockerCount);
     const float blockerDist = max(cmpDepth - avgBlockerDepth, 0.0f);
-    const float penumbraTexels = clamp(0.85f + blockerDist * 260.0f, 0.85f, 11.5f);
+    const float penumbraTexels = clamp(0.95f + blockerDist * 260.0f, 0.95f, 11.5f);
 
     // Deep-umbra early-out: if all 8 wider search samples are solidly deeper occluders and
     // the PCF filter fits cleanly inside the blocker search disk, skip all 12 PCF fetches.

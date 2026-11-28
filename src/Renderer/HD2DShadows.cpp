@@ -40,6 +40,7 @@ constexpr int kMaxSurfaceZDelta = 12;
 // Tiledata flag bitmasks matching MulStaticTile2::Flags (RenderStaticObject.h)
 constexpr uint64_t kFlagTranslucent = 0x0000000000000008ULL;
 constexpr uint64_t kFlagWall        = 0x0000000000000010ULL;
+constexpr uint64_t kFlagImpassable  = 0x0000000000000040ULL;
 constexpr uint64_t kFlagWet         = 0x0000000000000080ULL;
 constexpr uint64_t kFlagInternal    = 0x0000000000010000ULL;
 constexpr uint64_t kFlagFoliage     = 0x0000000000020000ULL;
@@ -924,6 +925,13 @@ bool HD2DShadows_IsDungeonCoord(uint8_t mapIndex, int worldX, int worldY)
 bool HD2DShadows_ShouldCastStaticShadow(uint64_t tileFlags, uint8_t tileHeight)
 {
     if ((tileFlags & (kFlagWet | kFlagTranslucent | kFlagInternal | kFlagRoof | kFlag2NoShadow)) != 0ULL)
+    {
+        return false;
+    }
+    // Skip non-impassable low-height foliage overhang leaf strips (multi-tile tree canopies)
+    // in Tier A Pass 1b so wide trees don't stamp a row of 7 overlapping elliptical ground blobs.
+    if ((tileFlags & kFlagFoliage) != 0ULL && (tileFlags & kFlagImpassable) == 0ULL &&
+        tileHeight <= 4u)
     {
         return false;
     }

@@ -800,6 +800,244 @@ void TestClosedSyncedNestedBagsAndSilentSync()
     EXPECT_TRUE(nativeIcon.Scale == 1.0f && nativeIcon.DrawW == 16.0f && nativeIcon.DrawH == 16.0f);
 }
 
+void TestStackableAggregationAcrossBags()
+{
+    constexpr uint32_t kBackpack = 0x40006000u;
+    constexpr uint32_t kPouchA = 0x40006010u;
+    constexpr uint32_t kPouchB = 0x40006011u;
+
+    constexpr uint32_t kGoldMain = 0x40006100u;
+    constexpr uint32_t kGoldSub = 0x40006101u;
+    constexpr uint32_t kWhiteCoinsMain = 0x40006102u;
+    constexpr uint32_t kWhiteCoinsSub = 0x40006103u;
+    constexpr uint32_t kCyanCoins = 0x40006104u;
+    constexpr uint32_t kMandrakeSub = 0x40006105u;
+    constexpr uint32_t kMandrakeMain = 0x40006106u;
+    constexpr uint32_t kMandrakeSub2 = 0x40006107u;
+    constexpr uint32_t kGreaterPoisonA = 0x40006108u;
+    constexpr uint32_t kGreaterPoisonB = 0x40006109u;
+    constexpr uint32_t kLesserPoison = 0x4000610Au;
+    constexpr uint32_t kSinglePearlA = 0x4000610Bu;
+    constexpr uint32_t kSinglePearlB = 0x4000610Cu;
+    constexpr uint32_t kKeyA = 0x4000610Du;
+    constexpr uint32_t kKeyB = 0x4000610Eu;
+    constexpr uint32_t kQuestBandage = 0x4000610Fu;
+    constexpr uint32_t kRegularBandage = 0x40006110u;
+
+    MockWorld world;
+    world.AddItem(kBackpack, MakeBag(kPouchA, "Pouch A", true, 0x0E79u));
+    world.AddItem(kBackpack, MakeBag(kPouchB, "Pouch B", true, 0x0E79u));
+
+    // Gold coins split across Backpack (8028) and Pouch A (7481), OPL count-prefixed + singular/plural.
+    world.AddItem(kBackpack, MakeItem(kGoldMain, 0x0EEDu, "8028 Gold Coins", 8028u, kFlagGeneric));
+    world.AddItem(kPouchA, MakeItem(kGoldSub, 0x0EEDu, "7,481 Gold Coins", 7481u, kFlagGeneric));
+
+    // White-hued coins (20,000 + 559) vs Cyan-hued coins (205) — same hue merges, distinct hue stays separate.
+    GridInventoryRawItem whiteMain = MakeItem(kWhiteCoinsMain, 0x0EEDu, "20000 Silver Coins", 20000u, kFlagGeneric);
+    whiteMain.RawColor = 0x0481u;
+    GridInventoryRawItem whiteSub = MakeItem(kWhiteCoinsSub, 0x0EEDu, "559 silver coin", 559u, kFlagGeneric);
+    whiteSub.RawColor = 0x0481u;
+    GridInventoryRawItem cyan = MakeItem(kCyanCoins, 0x0EEDu, "205 Arcane Coins", 205u, kFlagGeneric);
+    cyan.RawColor = 0x04F2u;
+    world.AddItem(kBackpack, whiteMain);
+    world.AddItem(kPouchA, whiteSub);
+    world.AddItem(kBackpack, cyan);
+
+    // Reagents across 3 locations with plural, singular, and article-prefixed names.
+    world.AddItem(kPouchA, MakeItem(kMandrakeSub, 0x0F86u, "64 Mandrake Roots", 64u, kFlagGeneric));
+    world.AddItem(kBackpack, MakeItem(kMandrakeMain, 0x0F86u, "a Mandrake Root", 1u, kFlagGeneric));
+    world.AddItem(kPouchB, MakeItem(kMandrakeSub2, 0x0F86u, "Mandrake Root", 1u, kFlagGeneric));
+
+    // Same-graphic potions: Greater Poison merges across bags, Lesser Poison stays distinct!
+    world.AddItem(kPouchA, MakeItem(kGreaterPoisonA, 0x0F0Au, "6 Greater Poison Potions", 6u, kFlagGeneric));
+    world.AddItem(kBackpack, MakeItem(kGreaterPoisonB, 0x0F0Au, "Greater Poison Potion", 1u, kFlagGeneric));
+    world.AddItem(kBackpack, MakeItem(kLesserPoison, 0x0F0Au, "Lesser Poison Potion", 1u, kFlagGeneric));
+
+    // Two single-item stacks across bags -> Count == 2, MaxSingleStackCount == 1 (cannot split).
+    world.AddItem(kBackpack, MakeItem(kSinglePearlA, 0x0F7Au, "Black Pearl", 1u, kFlagGeneric));
+    world.AddItem(kPouchB, MakeItem(kSinglePearlB, 0x0F7Au, "a black pearl", 1u, kFlagGeneric));
+
+    // Non-stackable keys MUST NEVER merge!
+    world.AddItem(kBackpack, MakeItem(kKeyA, 0x100Fu, "Gold Key", 1u, 0ULL));
+    world.AddItem(kPouchA, MakeItem(kKeyB, 0x100Fu, "Gold Key", 1u, 0ULL));
+
+    // Quest-tagged stackable MUST NOT merge with regular stackable of same graphic & hue.
+    world.AddItem(kBackpack, MakeItem(kQuestBandage, 0x0E21u, "Clean Bandages", 5u, kFlagGeneric, "Quest Item"));
+    world.AddItem(kPouchA, MakeItem(kRegularBandage, 0x0E21u, "10 Clean Bandages", 10u, kFlagGeneric));
+
+    world.SyncChildCounts();
+
+    std::vector<GridInventoryEntry> entries;
+    GridInventoryCollectStats stats;
+    GridInventory_CollectEntries(kBackpack, true, MockChildProvider, &world, entries, &stats);
+    EXPECT_TRUE(entries.size() == 19u);
+
+    GridInventory_AggregateStackables(entries);
+
+    // 2 pouches + 1 gold + 1 white coins + 1 cyan coins + 1 mandrake + 1 greater poison +
+    // 1 lesser poison + 1 black pearl + 2 keys + 1 quest bandage + 1 regular bandage = 13 slots!
+    EXPECT_TRUE(entries.size() == 13u);
+
+    // Gold merged: 8028 + 7481 = 15509; primary Serial = largest stack (kGoldMain), MaxSingleStackCount = 8028.
+    const GridInventoryEntry *gold = FindEntry(entries, kGoldMain);
+    EXPECT_TRUE(gold != nullptr);
+    EXPECT_TRUE(FindEntry(entries, kGoldSub) == nullptr);
+    EXPECT_TRUE(gold->Count == 15509u);
+    EXPECT_TRUE(gold->MaxSingleStackCount == 8028u);
+    EXPECT_TRUE(gold->StackSources.size() == 2u);
+    EXPECT_TRUE(gold->DrawGraphic == 0x0EEFu);
+
+    // White coins merged: 20000 + 559 = 20559; Cyan coins untouched at 205.
+    const GridInventoryEntry *white = FindEntry(entries, kWhiteCoinsMain);
+    EXPECT_TRUE(white != nullptr && white->Count == 20559u && white->MaxSingleStackCount == 20000u);
+    EXPECT_TRUE(FindEntry(entries, kWhiteCoinsSub) == nullptr);
+    const GridInventoryEntry *cyanE = FindEntry(entries, kCyanCoins);
+    EXPECT_TRUE(cyanE != nullptr && cyanE->Count == 205u);
+
+    // Mandrake root merged across 3 bags: 64 + 1 + 1 = 66; primary = kMandrakeSub (64).
+    const GridInventoryEntry *mandrake = FindEntry(entries, kMandrakeSub);
+    EXPECT_TRUE(mandrake != nullptr && mandrake->Count == 66u && mandrake->MaxSingleStackCount == 64u);
+    EXPECT_TRUE(mandrake->StackSources.size() == 3u && mandrake->DoubleDraw);
+
+    // Potions: Greater Poison merged (7), Lesser Poison kept separate (1).
+    const GridInventoryEntry *gPoison = FindEntry(entries, kGreaterPoisonA);
+    const GridInventoryEntry *lPoison = FindEntry(entries, kLesserPoison);
+    EXPECT_TRUE(gPoison != nullptr && gPoison->Count == 7u && gPoison->StackSources.size() == 2u);
+    EXPECT_TRUE(lPoison != nullptr && lPoison->Count == 1u);
+
+    // Two single-count Black Pearls: Count == 2, DoubleDraw == true, MaxSingleStackCount == 1!
+    const GridInventoryEntry *pearl = FindEntry(entries, kSinglePearlA);
+    EXPECT_TRUE(pearl != nullptr && pearl->Count == 2u && pearl->MaxSingleStackCount == 1u && pearl->DoubleDraw);
+
+    // Non-stackables and containers remain separate.
+    EXPECT_TRUE(FindEntry(entries, kKeyA) != nullptr && FindEntry(entries, kKeyB) != nullptr);
+    EXPECT_TRUE(FindEntry(entries, kPouchA) != nullptr && FindEntry(entries, kPouchB) != nullptr);
+
+    // Quest vs Regular bandages remain separate.
+    EXPECT_TRUE(FindEntry(entries, kQuestBandage) != nullptr && FindEntry(entries, kRegularBandage) != nullptr);
+
+    // Misc category filter works cleanly (gold, coins, keys, regular bandages, pouches; excludes reagents/potions/quest).
+    std::vector<size_t> miscIdx;
+    GridInventory_FilterAndSort(entries, "", ItemCategory::Misc, GridSortMode::Name, miscIdx);
+    bool foundGoldInMisc = false;
+    bool foundReagentInMisc = false;
+    bool foundQuestInMisc = false;
+    for (size_t idx : miscIdx)
+    {
+        if (entries[idx].Serial == kGoldMain) foundGoldInMisc = true;
+        if (entries[idx].Category == ItemCategory::Reagents) foundReagentInMisc = true;
+        if (entries[idx].Category == ItemCategory::Quest) foundQuestInMisc = true;
+    }
+    EXPECT_TRUE(foundGoldInMisc && !foundReagentInMisc && !foundQuestInMisc);
+}
+
+void TestLongPressSplitAndDragParity()
+{
+    // 1) Long-press on gold stack (> 1) without Shift opens Split after delay (with 0px mouse movement).
+    GridSlotPressState st;
+    st.Serial = 0x40007001u;
+    st.IsStackable = true;
+    st.MaxSingleStackCount = 8028u;
+    st.StartTicks = 1000u;
+    st.StartMouseX = 200.0f;
+    st.StartMouseY = 300.0f;
+
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 1200u, 200.0f, 300.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::None);
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 1349u, 202.0f, 301.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::None);
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 1350u, 200.0f, 300.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::OpenSplit);
+    // Subsequent frames while button stays down MUST NOT re-trigger.
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 1500u, 200.0f, 300.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::None);
+    // Releasing mouse resets state cleanly.
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 1520u, 200.0f, 300.0f, false, false, 350u, 5.0f) ==
+                GridSlotPressAction::None);
+    EXPECT_TRUE(st.Serial == 0u && !st.Triggered);
+
+    // 2) Shift + long-press on gold picks up whole stack immediately (classic UO parity).
+    st = GridSlotPressState{ 0x40007001u, true, 8028u, 2000u, 200.0f, 300.0f, false };
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 2360u, 200.0f, 300.0f, true, true, 350u, 5.0f) ==
+                GridSlotPressAction::PickupWhole);
+
+    // 3) Dragging >= 5px without Shift on gold opens Split; with Shift picks up whole stack.
+    st = GridSlotPressState{ 0x40007001u, true, 8028u, 3000u, 200.0f, 300.0f, false };
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 3020u, 206.0f, 300.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::OpenSplit);
+
+    st = GridSlotPressState{ 0x40007001u, true, 8028u, 3100u, 200.0f, 300.0f, false };
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 3120u, 206.0f, 300.0f, true, true, 350u, 5.0f) ==
+                GridSlotPressAction::PickupWhole);
+
+    // 4) Non-stackable OR merged stack with MaxSingleStackCount == 1 ALWAYS picks up whole stack (never splits).
+    st = GridSlotPressState{ 0x40007002u, true, 1u, 4000u, 100.0f, 100.0f, false };
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 4400u, 100.0f, 100.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::PickupWhole);
+
+    st = GridSlotPressState{ 0x40007003u, false, 1u, 5000u, 100.0f, 100.0f, false };
+    EXPECT_TRUE(GridInventory_EvaluateSlotPress(st, 5400u, 100.0f, 100.0f, true, false, 350u, 5.0f) ==
+                GridSlotPressAction::PickupWhole);
+}
+
+void TestNameSortingAndSmartDropTargets()
+{
+    // 1) Name sorting ignores leading OPL count digits & articles ("100 Arrows", "3 Cure Potions", "a Bandage").
+    EXPECT_TRUE(GridInventory_NormalizeSortName("8,028 Gold Coins") == "gold coins");
+    EXPECT_TRUE(GridInventory_NormalizeSortName("a Black Pearl") == "black pearl");
+    EXPECT_TRUE(GridInventory_NormalizeSortName("an Arrow") == "arrow");
+    EXPECT_TRUE(GridInventory_NormalizeStackName("8028 Gold Coins") == GridInventory_NormalizeStackName("Gold Coin"));
+    EXPECT_TRUE(GridInventory_NormalizeStackName("80 Blood Moss") == "blood moss");
+    EXPECT_TRUE(GridInventory_NormalizeStackName("10 Torches") == "torch");
+    EXPECT_TRUE(GridInventory_NormalizeStackName("5 Berries") == "berry");
+
+    constexpr uint32_t kRoot = 0x40008000u;
+    MockWorld world;
+    world.AddItem(kRoot, MakeItem(0x40008001u, 0x0F3Fu, "100 Arrows", 100u, kFlagGeneric));
+    world.AddItem(kRoot, MakeItem(0x40008002u, 0x0F0Cu, "12 Greater Heal Potions", 12u, kFlagGeneric));
+    world.AddItem(kRoot, MakeItem(0x40008003u, 0x0EEDu, "8028 Gold Coins", 8028u, kFlagGeneric));
+    world.AddItem(kRoot, MakeItem(0x40008004u, 0x0F07u, "3 Cure Potions", 3u, kFlagGeneric));
+    world.AddItem(kRoot, MakeItem(0x40008005u, 0x0E21u, "a Bandage", 1u, kFlagGeneric));
+    world.SyncChildCounts();
+
+    std::vector<GridInventoryEntry> entries;
+    GridInventory_CollectEntries(kRoot, true, MockChildProvider, &world, entries);
+
+    std::vector<size_t> sorted;
+    GridInventory_FilterAndSort(entries, "", ItemCategory::All, GridSortMode::Name, sorted);
+    EXPECT_TRUE(sorted.size() == 5u);
+    EXPECT_TRUE(entries[sorted[0]].Serial == 0x40008001u); // Arrows
+    EXPECT_TRUE(entries[sorted[1]].Serial == 0x40008005u); // Bandage
+    EXPECT_TRUE(entries[sorted[2]].Serial == 0x40008004u); // Cure Potions
+    EXPECT_TRUE(entries[sorted[3]].Serial == 0x40008003u); // Gold Coins
+    EXPECT_TRUE(entries[sorted[4]].Serial == 0x40008002u); // Greater Heal Potions
+
+    // 2) Smart drop targeting: matching stack prefers stack with room below 60,000 cap; books accept drops.
+    GridInventoryEntry goldEntry;
+    goldEntry.Serial = 0x40009001u;
+    goldEntry.Graphic = 0x0EEDu;
+    goldEntry.Hue = 0u;
+    goldEntry.IsStackable = true;
+    goldEntry.StackSources = {
+        { 0x40009001u, kRoot, 60000u, 0u, "" },
+        { 0x40009002u, 0x40009010u, 5000u, 1u, "Pouch" }
+    };
+    CursorDragState cursorGold{ true, 0x40009099u, 0x0EEDu, 0u, 1000u };
+    EXPECT_TRUE(GridInventory_ResolveDropTarget(cursorGold, goldEntry, kRoot) == 0x40009002u);
+
+    // Different hue does NOT stack onto gold -> falls back to active container.
+    CursorDragState cursorWhiteCoins{ true, 0x4000909Au, 0x0EEDu, 0x0481u, 100u };
+    EXPECT_TRUE(GridInventory_ResolveDropTarget(cursorWhiteCoins, goldEntry, kRoot) == kRoot);
+
+    // Dropping onto a spellbook targets the spellbook directly.
+    GridInventoryEntry spellbook;
+    spellbook.Serial = 0x40009050u;
+    spellbook.Graphic = 0x0EFAu;
+    spellbook.IsContainer = false;
+    CursorDragState cursorScroll{ true, 0x4000909Bu, 0x1F2Du, 0u, 1u };
+    EXPECT_TRUE(GridInventory_ResolveDropTarget(cursorScroll, spellbook, kRoot) == 0x40009050u);
+}
+
 } // namespace
 
 int main()
@@ -811,6 +1049,9 @@ int main()
     TestFourEdgeAndCornerResizeGeometry();
     TestSmartIconFitAndOpaqueBounds();
     TestClosedSyncedNestedBagsAndSilentSync();
+    TestStackableAggregationAcrossBags();
+    TestLongPressSplitAndDragParity();
+    TestNameSortingAndSmartDropTargets();
 
     if (g_Failures > 0)
     {

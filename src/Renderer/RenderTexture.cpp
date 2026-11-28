@@ -7,6 +7,9 @@
 #include <xuocore/enumlist.h>
 #include "RenderTexture.h"
 #include "RenderAPI.h"
+#if defined(XUO_SDL_GPU)
+#include "GPU/RenderGPUDevice.h"
+#endif
 #include "../Utility/PerfMarker.h"
 #include "common/logging/logging.h"
 
@@ -276,14 +279,22 @@ void CRenderTexture::Draw(int x, int y, int width, int height, bool checktrans)
         TouchStandaloneSlot();
     }
 
-    const bool paddedUv = hdPlaced || (StandaloneU < 1.0f || StandaloneV < 1.0f);
+#if defined(XUO_SDL_GPU)
+    const bool isGpuBackend = Render_IsGPUBackend();
+#else
+    const bool isGpuBackend = false;
+#endif
+    // OpenGL standalone HD textures (RGBA8 / compressed) are configured with GL_CLAMP_TO_EDGE
+    // to prevent edge bleed on linear sprites, so tile them via sub-quads just like padded textures.
+    const bool tileSubQuads = hdPlaced || (StandaloneU < 1.0f || StandaloneV < 1.0f) ||
+                              (TrackedStandaloneVramBytes > 0 && !isGpuBackend);
     const texture_handle_t drawTex = hdPlaced ? ArrayTexture : Texture;
     const float maxU = hdPlaced ? ArtU : StandaloneU;
     const float maxV = hdPlaced ? ArtV : StandaloneV;
     const float drawLayer = hdPlaced ? float(ArrayLayer) : -1.0f;
 
     auto emitQuad = [&]() {
-        if (paddedUv && (width > int(Width) || height > int(Height)))
+        if (tileSubQuads && (width > int(Width) || height > int(Height)))
         {
             // Tiled draw on a padded array layer or compressed 2D fallback:
             // emit sub-quads capped to [0..maxU] x [0..maxV] so UVs never bleed into padding.

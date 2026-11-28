@@ -896,12 +896,14 @@ uint8_t CGameCharacter::GetGroupForAnimation(uint16_t graphic, bool isParent)
             }
         }
     }
-    bool isWalking = Walking();
+    // A server action can start immediately after the mobile stops moving.
+    bool isWalking = !AnimationFromServer && Walking();
     bool isRun = (Direction & 0x80) != 0;
     if (!m_Steps.empty())
     {
-        isWalking = true;
-        isRun = m_Steps.front().Run();
+        const auto &step = m_Steps.front();
+        isWalking = !AnimationFromServer || m_X != step.X || m_Y != step.Y;
+        isRun = step.Run();
     }
 
     switch (type)
@@ -1202,12 +1204,14 @@ uint8_t CGameCharacter::GetGroupForAnimation(uint16_t graphic, bool isParent)
         }
     }
 
-    bool isWalking = Walking();
+    // A server action can start immediately after the mobile stops moving.
+    bool isWalking = !AnimationFromServer && Walking();
     bool isRun = (Direction & 0x80) != 0;
     if (!m_Steps.empty())
     {
-        isWalking = true;
-        isRun = m_Steps.front().Run();
+        const auto &step = m_Steps.front();
+        isWalking = !AnimationFromServer || m_X != step.X || m_Y != step.Y;
+        isRun = step.Run();
     }
 
     if (groupIndex == AG_LOW)
@@ -1520,7 +1524,8 @@ void CGameCharacter::UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChan
 
             if (canChange)
             {
-                if (AnimationFromServer)
+                const bool moves = m_X != wd.X || m_Y != wd.Y;
+                if (AnimationFromServer && moves)
                 {
                     SetAnimation(AG_INVALID);
                 }
@@ -1531,7 +1536,7 @@ void CGameCharacter::UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChan
                 bool removeStep = (delay >= maxDelay);
                 bool directionChange = false;
 
-                if (m_X != wd.X || m_Y != wd.Y)
+                if (moves)
                 {
                     bool badStep = false;
 
@@ -1749,7 +1754,8 @@ void CGameCharacter::UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChan
             run = 1;
         }
 
-        if (AnimationFromServer)
+        const bool moves = m_X != wd.X || m_Y != wd.Y;
+        if (AnimationFromServer && moves)
         {
             SetAnimation(AG_INVALID);
         }
@@ -1798,7 +1804,7 @@ void CGameCharacter::UpdateAnimationInfo_ProcessSteps(uint8_t &dir, bool canChan
         bool directionChange = false;
         bool badStep = false;
 
-        if (m_X != wd.X || m_Y != wd.Y)
+        if (moves)
         {
             if (!m_StepValidated)
             {

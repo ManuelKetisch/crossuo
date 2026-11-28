@@ -431,77 +431,96 @@ struct MeshBuilder
             targetIndices);
     }
 
-    // Emits a realistic 3D tapered tree shadow proxy (slender grounded trunk + 8-sided
-    // double-cone rounded canopy crown in metric-3D space) for MOD-041 PCSS sun shadows.
-    void PushTaperedTreeShadowProxy(
+    // Emits a smooth 3D rounded tree/shrub shadow proxy (optional slender grounded trunk +
+    // 12-sided rounded oblate canopy dome in metric-3D space, with zero sharp cone apex)
+    // for MOD-041 PCSS sun shadows.
+    void PushRoundedTreeShadowProxy(
         float cx,
         float cyBottom,
-        float crownRadiusPx,
+        float crownRadiusX,
+        float crownRadiusY,
         float totalHeightPx,
         float worldZBase,
+        bool emitTrunk,
+        bool isLowShrub,
         const float albedoRgb[3],
         const DioramaMaterialParams &mat,
         uint32_t proxyFlags,
         std::vector<uint32_t> &targetIndices)
     {
-        // 1. Slender grounded trunk prism (crisp trunk contact shadow at base)
-        const float trunkH = totalHeightPx * 0.44f;
-        PushIsoBox(
-            cx,
-            cyBottom,
-            4.5f,
-            4.5f,
-            trunkH,
-            0.01f,
-            worldZBase,
-            worldZBase + trunkH * 0.25f,
-            albedoRgb,
-            mat,
-            proxyFlags,
-            targetIndices);
+        // 1. Slender grounded trunk prism ONLY for actual trunk tiles (never overhanging leaves)
+        if (emitTrunk && !isLowShrub)
+        {
+            const float trunkH = totalHeightPx * 0.44f;
+            PushIsoBox(
+                cx,
+                cyBottom,
+                4.0f,
+                4.0f,
+                trunkH,
+                0.01f,
+                worldZBase,
+                worldZBase + trunkH * 0.25f,
+                albedoRgb,
+                mat,
+                proxyFlags,
+                targetIndices);
+        }
 
-        // 2. 8-sided rounded double-cone canopy crown elevated above trunk so PCSS
-        //    blocker-distance scaling naturally softens the outer foliage penumbra.
-        const float hBot = totalHeightPx * 0.32f;
-        const float hMid = totalHeightPx * 0.62f;
-        const float hTop = totalHeightPx * 0.98f;
+        // 2. 12-sided rounded oblate canopy dome (lower/mid/upper rings + gently domed crown cap)
+        //    so elevated foliage casts an organic rounded PCSS shadow without diamond/cone spikes.
+        const float hBot = totalHeightPx * (isLowShrub ? 0.10f : 0.38f);
+        const float hMid = totalHeightPx * (isLowShrub ? 0.54f : 0.66f);
+        const float hUpp = totalHeightPx * (isLowShrub ? 0.84f : 0.88f);
+        const float hTop = totalHeightPx * (isLowShrub ? 0.98f : 0.96f);
         const float zBot = worldZBase + hBot * 0.25f;
         const float zMid = worldZBase + hMid * 0.25f;
+        const float zUpp = worldZBase + hUpp * 0.25f;
         const float zTop = worldZBase + hTop * 0.25f;
-        const float rBot = crownRadiusPx * 0.46f;
-        const float rMid = crownRadiusPx * 0.95f;
 
-        constexpr int kSides = 8;
+        const float rBotX = crownRadiusX * 0.62f;
+        const float rBotY = crownRadiusY * 0.62f;
+        const float rUppX = crownRadiusX * 0.68f;
+        const float rUppY = crownRadiusY * 0.68f;
+
+        constexpr int kSides = 12;
         constexpr float kTwoPi = 6.28318530718f;
         uint32_t botRing[kSides] = {};
         uint32_t midRing[kSides] = {};
+        uint32_t uppRing[kSides] = {};
         for (int s = 0; s < kSides; ++s)
         {
             const float ang = (float(s) / float(kSides)) * kTwoPi;
             const float ca = std::cos(ang);
             const float sa = std::sin(ang);
 
-            float nSide[3] = { ca * 0.38f, sa * 0.38f, 0.88f };
+            float nSide[3] = { ca * 0.36f, sa * 0.36f, 0.89f };
             Normalize3(nSide);
 
-            const float bx = cx + ca * rBot;
-            const float by = (cyBottom - hBot) + sa * rBot;
+            const float bx = cx + ca * rBotX;
+            const float by = (cyBottom - hBot) + sa * rBotY;
             botRing[s] = PushVertex(
                 bx, by, MetricDepthKey(by, zBot, 0.01f), nSide, 0.5f, 1.0f, albedoRgb, 1.0f,
                 mat, 0.92f, zBot, proxyFlags);
 
-            const float mx = cx + ca * rMid;
-            const float my = (cyBottom - hMid) + sa * rMid;
+            const float mx = cx + ca * crownRadiusX;
+            const float my = (cyBottom - hMid) + sa * crownRadiusY;
             midRing[s] = PushVertex(
                 mx, my, MetricDepthKey(my, zMid, 0.01f), nSide, 0.5f, 0.5f, albedoRgb, 1.0f,
                 mat, 1.0f, zMid, proxyFlags);
+
+            const float ux = cx + ca * rUppX;
+            const float uy = (cyBottom - hUpp) + sa * rUppY;
+            uppRing[s] = PushVertex(
+                ux, uy, MetricDepthKey(uy, zUpp, 0.01f), nSide, 0.5f, 0.2f, albedoRgb, 1.0f,
+                mat, 1.0f, zUpp, proxyFlags);
         }
 
         const float nUp[3] = { 0.0f, 0.0f, 1.0f };
-        const float apexY = cyBottom - hTop;
-        const uint32_t vApex = PushVertex(
-            cx, apexY, MetricDepthKey(apexY, zTop, 0.01f), nUp, 0.5f, 0.0f, albedoRgb, 1.0f,
-            mat, 1.0f, zTop, proxyFlags);
+        const float topCenterY = cyBottom - hTop;
+        const uint32_t vTopCenter = PushVertex(
+            cx, topCenterY, MetricDepthKey(topCenterY, zTop, 0.01f), nUp, 0.5f, 0.0f, albedoRgb,
+            1.0f, mat, 1.0f, zTop, proxyFlags);
         const float botCenterY = cyBottom - hBot;
         const uint32_t vBotCenter = PushVertex(
             cx, botCenterY, MetricDepthKey(botCenterY, zBot, 0.01f), nUp, 0.5f, 1.0f, albedoRgb,
@@ -510,13 +529,69 @@ struct MeshBuilder
         for (int s = 0; s < kSides; ++s)
         {
             const int sNext = (s + 1) % kSides;
-            // Lower tapered skirt (botRing -> midRing)
+            // Lower rounded belly (botRing -> midRing)
             PushTri(botRing[s], midRing[s], midRing[sNext], targetIndices);
             PushTri(botRing[s], midRing[sNext], botRing[sNext], targetIndices);
-            // Upper tapered dome (midRing -> apex)
-            PushTri(midRing[s], vApex, midRing[sNext], targetIndices);
+            // Upper rounded shoulder (midRing -> uppRing)
+            PushTri(midRing[s], uppRing[s], uppRing[sNext], targetIndices);
+            PushTri(midRing[s], uppRing[sNext], midRing[sNext], targetIndices);
+            // Softly domed top crown cap (uppRing -> topCenter)
+            PushTri(uppRing[s], vTopCenter, uppRing[sNext], targetIndices);
             // Bottom canopy cap (closes underside for grazing/overhead sun angles)
             PushTri(vBotCenter, botRing[sNext], botRing[s], targetIndices);
+        }
+    }
+
+    // Bridges two horizontally adjacent canopy domes along a multi-tile tree's screen-X span
+    // so the cast PCSS shadow forms one continuous organic crown with zero sawtooth notches.
+    void PushCanopySpanBridge(
+        float cxA,
+        float cyBotA,
+        float zBaseA,
+        float cxB,
+        float cyBotB,
+        float zBaseB,
+        float radiusY,
+        float totalHeightPx,
+        const float albedoRgb[3],
+        const DioramaMaterialParams &mat,
+        uint32_t proxyFlags,
+        std::vector<uint32_t> &targetIndices)
+    {
+        const float hBot = totalHeightPx * 0.40f;
+        const float hMid = totalHeightPx * 0.66f;
+        const float hTop = totalHeightPx * 0.92f;
+        const float zBotA = zBaseA + hBot * 0.25f;
+        const float zMidA = zBaseA + hMid * 0.25f;
+        const float zTopA = zBaseA + hTop * 0.25f;
+        const float zBotB = zBaseB + hBot * 0.25f;
+        const float zMidB = zBaseB + hMid * 0.25f;
+        const float zTopB = zBaseB + hTop * 0.25f;
+        const float rY = radiusY * 0.90f;
+        const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+
+        // 4-point diamond cross-section (top, front, bottom, back) extruded from A to B
+        auto emitCross = [&](float cx, float cyBot, float zBot, float zMid, float zTop, uint32_t out[4]) {
+            const float yTop = cyBot - hTop;
+            const float yFnt = (cyBot - hMid) + rY;
+            const float yBot = cyBot - hBot;
+            const float yBck = (cyBot - hMid) - rY;
+            out[0] = PushVertex(cx, yTop, MetricDepthKey(yTop, zTop, 0.01f), nUp, 0.5f, 0.0f, albedoRgb, 1.0f, mat, 1.0f, zTop, proxyFlags);
+            out[1] = PushVertex(cx, yFnt, MetricDepthKey(yFnt, zMid, 0.01f), nUp, 0.5f, 0.5f, albedoRgb, 1.0f, mat, 1.0f, zMid, proxyFlags);
+            out[2] = PushVertex(cx, yBot, MetricDepthKey(yBot, zBot, 0.01f), nUp, 0.5f, 1.0f, albedoRgb, 1.0f, mat, 0.92f, zBot, proxyFlags);
+            out[3] = PushVertex(cx, yBck, MetricDepthKey(yBck, zMid, 0.01f), nUp, 0.5f, 0.5f, albedoRgb, 1.0f, mat, 1.0f, zMid, proxyFlags);
+        };
+
+        uint32_t ringA[4] = {};
+        uint32_t ringB[4] = {};
+        emitCross(cxA, cyBotA, zBotA, zMidA, zTopA, ringA);
+        emitCross(cxB, cyBotB, zBotB, zMidB, zTopB, ringB);
+
+        for (int k = 0; k < 4; ++k)
+        {
+            const int kn = (k + 1) & 3;
+            PushTri(ringA[k], ringB[k], ringB[kn], targetIndices);
+            PushTri(ringA[k], ringB[kn], ringA[kn], targetIndices);
         }
     }
 
@@ -715,8 +790,22 @@ struct ChunkArchContext
         float surfZ;
     };
 
+    struct FoliageCell
+    {
+        bool hasFoliage;
+        bool hasTrunk;
+        bool hasTallTree;
+        bool hasLeavesFlag;
+        bool emitted;
+        int8_t baseZ;
+        uint8_t maxHeightUnits;
+        float albedoRgb[3];
+        DioramaMaterialParams mat;
+    };
+
     WallCell walls[kDioramaChunkTiles][kDioramaChunkTiles];
     RoofCell roofs[kDioramaChunkTiles][kDioramaChunkTiles];
+    FoliageCell foliage[kDioramaChunkTiles][kDioramaChunkTiles];
 
     void Clear()
     {
@@ -727,8 +816,74 @@ struct ChunkArchContext
                 walls[lx][ly].count = 0u;
                 roofs[lx][ly].hasRoof = false;
                 roofs[lx][ly].surfZ = 0.0f;
+                foliage[lx][ly].hasFoliage = false;
+                foliage[lx][ly].hasTrunk = false;
+                foliage[lx][ly].hasTallTree = false;
+                foliage[lx][ly].hasLeavesFlag = false;
+                foliage[lx][ly].emitted = false;
+                foliage[lx][ly].baseZ = 0;
+                foliage[lx][ly].maxHeightUnits = 0u;
+                foliage[lx][ly].albedoRgb[0] = 0.24f;
+                foliage[lx][ly].albedoRgb[1] = 0.44f;
+                foliage[lx][ly].albedoRgb[2] = 0.18f;
             }
         }
+    }
+
+    void AddFoliage(
+        int32_t lx,
+        int32_t ly,
+        const DioramaStaticInstance &inst,
+        const DioramaMaterialParams &mat)
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return;
+        }
+        FoliageCell &fc = foliage[lx][ly];
+        const bool isImpassable = ((inst.tileFlags & kDioramaTileFlag_Impassable) != 0ull);
+        const bool isLeavesFlag = ((inst.tileFlags & kDioramaTileFlag_Foliage) != 0ull);
+        if (!fc.hasFoliage)
+        {
+            fc.hasFoliage = true;
+            fc.baseZ = inst.z;
+            fc.maxHeightUnits = inst.height;
+            fc.mat = mat;
+            BlendAlbedoColor(mat, inst.hasBaseColor, inst.baseColorRgb, fc.albedoRgb);
+        }
+        else
+        {
+            if (inst.z < fc.baseZ)
+            {
+                fc.baseZ = inst.z;
+            }
+            if (inst.height > fc.maxHeightUnits)
+            {
+                fc.maxHeightUnits = inst.height;
+            }
+        }
+        if (isImpassable && inst.height >= 4u)
+        {
+            fc.hasTrunk = true;
+        }
+        if (inst.height >= 10u)
+        {
+            fc.hasTallTree = true;
+        }
+        if (isLeavesFlag)
+        {
+            fc.hasLeavesFlag = true;
+        }
+    }
+
+    bool HasFoliageNear(int32_t lx, int32_t ly, int8_t refZ) const
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return false;
+        }
+        const FoliageCell &fc = foliage[lx][ly];
+        return fc.hasFoliage && (std::abs(int(fc.baseZ) - int(refZ)) <= 6);
     }
 
     void AddWall(int32_t lx, int32_t ly, int8_t z)
@@ -1122,58 +1277,33 @@ static void EmitStaticArchitecture(
         case DioramaExtrusionTemplate::OrientedPbrCard:
         default:
         {
-            // Oriented PBR card facing the orthographic camera + compact proxy shadow volume.
-            // For foliage/trees, clear CastsShadow on the flat billboard card so sunShadowMap
-            // rasterizes ONLY the realistic 3D tapered trunk + octagonal canopy proxy below!
-            const float cardHalfW = mat.isFoliage ? 22.0f : 14.0f;
-            const float cardH = mat.isFoliage ? std::max(heightPx, 72.0f) : std::max(heightPx, 24.0f);
-            const float zCardTop = zBase + cardH * 0.25f;
-            const float nCard[3] = { 0.0f, 0.25f, 0.9682458f };
-            const float dTop = MetricDepthKey(cyBottom - cardH, zCardTop, 0.015f);
-            const float dBot = MetricDepthKey(cyBottom, zBase, 0.015f);
-            const float p0[3] = { cx - cardHalfW, cyBottom - cardH, dTop };
-            const float p1[3] = { cx + cardHalfW, cyBottom - cardH, dTop };
-            const float p2[3] = { cx + cardHalfW, cyBottom, dBot };
-            const float p3[3] = { cx - cardHalfW, cyBottom, dBot };
-            const uint32_t cardFlags =
-                mat.isFoliage ? (flags & ~kDioramaVertexFlag_CastsShadow) : flags;
-            builder.PushQuad(
-                p0, p1, p2, p3, nCard, albedoRgb, mat, 1.0f, 0.88f, zCardTop, zBase,
-                cardFlags, opaqueIndices);
+            // OrientedPbrCard covers foliage/trees and irregular small props (rocks, crates,
+            // statues, braziers). Do NOT write an opaque rectangular billboard into the G-Buffer
+            // (`opaqueIndices`) — doing so overwrites transparent grass/flower depth around the
+            // sprite silhouette and causes the 3D shadow proxy to self-shadow onto the flat card
+            // (stamping sharp jagged diamond/box artifacts over open grass and foliage!).
+            // Foliage shadow proxies are deduplicated and bridged per-tile after the main loop.
             ++builder.mesh->architecturalMeshCount;
 
-            if (mat.castsShadow)
+            if (mat.castsShadow && !mat.isFoliage)
             {
-                if (mat.isFoliage)
-                {
-                    builder.PushTaperedTreeShadowProxy(
-                        cx,
-                        cyBottom,
-                        cardHalfW,
-                        cardH,
-                        zBase,
-                        albedoRgb,
-                        mat,
-                        proxyFlags | kDioramaVertexFlag_CastsShadow,
-                        shadowProxyIndices);
-                }
-                else
-                {
-                    // Proxy shadow caster volume for props (compact tapered iso prism).
-                    builder.PushIsoBox(
-                        cx,
-                        cyBottom,
-                        cardHalfW * 0.50f,
-                        cardHalfW * 0.42f,
-                        cardH * 0.85f,
-                        0.01f,
-                        zBase,
-                        zBase + cardH * 0.2125f,
-                        albedoRgb,
-                        mat,
-                        proxyFlags | kDioramaVertexFlag_CastsShadow,
-                        shadowProxyIndices);
-                }
+                // Compact tapered shadow caster volume for solid props sized proportionally
+                // to the tile's actual height (never inflated to a giant 24px box for tiny clutter).
+                const float propH = std::max(heightPx, 8.0f);
+                const float halfW = std::min(11.0f, std::max(5.5f, propH * 0.22f));
+                builder.PushIsoBox(
+                    cx,
+                    cyBottom,
+                    halfW,
+                    halfW * 0.85f,
+                    propH * 0.85f,
+                    0.01f,
+                    zBase,
+                    zBase + propH * 0.2125f,
+                    albedoRgb,
+                    mat,
+                    proxyFlags | kDioramaVertexFlag_CastsShadow,
+                    shadowProxyIndices);
             }
             break;
         }
@@ -1482,6 +1612,11 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
             const float heightPx = std::max(4.0f, hUnits * 4.0f);
             archCtx.AddRoof(lx, ly, ComputeRoofSurfaceZ(inst.z, heightPx));
         }
+        if (mat.isFoliage && mat.castsShadow &&
+            mat.extrusionTemplate == DioramaExtrusionTemplate::OrientedPbrCard)
+        {
+            archCtx.AddFoliage(lx, ly, inst, mat);
+        }
 
         VisibleStaticEntry entry;
         entry.index = i;
@@ -1507,6 +1642,143 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
             worldTileY,
             opaqueIndices,
             shadowProxyIndices);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Deduplicated, Bridged Tree & Shrub Shadow Proxies (Zero Sawtooth)
+    // -----------------------------------------------------------------------
+    // Propagate tall-tree height across horizontally adjacent multi-tile tree strips
+    // along the screen-X diagonal (lx + 1, ly - 1) so outer leaf overhang tiles (h=2)
+    // inherit the parent tree's elevated canopy height instead of dropping to ground level.
+    for (int pass = 0; pass < kDioramaChunkTiles; ++pass)
+    {
+        for (int32_t lx = 0; lx < kDioramaChunkTiles; ++lx)
+        {
+            for (int32_t ly = 0; ly < kDioramaChunkTiles; ++ly)
+            {
+                ChunkArchContext::FoliageCell &fc = archCtx.foliage[lx][ly];
+                if (!fc.hasFoliage)
+                {
+                    continue;
+                }
+                const int32_t adj[2][2] = { { lx - 1, ly + 1 }, { lx + 1, ly - 1 } };
+                for (int a = 0; a < 2; ++a)
+                {
+                    const int32_t nx = adj[a][0];
+                    const int32_t ny = adj[a][1];
+                    if (archCtx.HasFoliageNear(nx, ny, fc.baseZ))
+                    {
+                        const ChunkArchContext::FoliageCell &nb = archCtx.foliage[nx][ny];
+                        if (nb.maxHeightUnits > fc.maxHeightUnits)
+                        {
+                            fc.maxHeightUnits = nb.maxHeightUnits;
+                        }
+                        if (nb.hasTallTree)
+                        {
+                            fc.hasTallTree = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int32_t lx = 0; lx < kDioramaChunkTiles; ++lx)
+    {
+        for (int32_t ly = 0; ly < kDioramaChunkTiles; ++ly)
+        {
+            const ChunkArchContext::FoliageCell &fc = archCtx.foliage[lx][ly];
+            if (!fc.hasFoliage)
+            {
+                continue;
+            }
+            const bool hasLeft = archCtx.HasFoliageNear(lx - 1, ly + 1, fc.baseZ);
+            const bool hasRight = archCtx.HasFoliageNear(lx + 1, ly - 1, fc.baseZ);
+            const bool isMultiTile = hasLeft || hasRight;
+            const bool isChunkEdge =
+                (lx == 0 || lx == kDioramaChunkTiles - 1 ||
+                 ly == 0 || ly == kDioramaChunkTiles - 1);
+            // Leaves-only tiles (fol=1, imp=0, h<=4) are elevated canopy overhang strips
+            // (possibly split across an 8x8 chunk boundary from their trunk).
+            const bool isOverhangLeavesOnly =
+                fc.hasLeavesFlag && !fc.hasTrunk && fc.maxHeightUnits <= 4u;
+            const bool isTallTree = fc.hasTallTree || isMultiTile || isOverhangLeavesOnly;
+            const bool isLowShrub = !isTallTree && (fc.maxHeightUnits <= 8u);
+
+            const float rawHeightPx =
+                (fc.maxHeightUnits > 0u) ? (float(fc.maxHeightUnits) * 4.0f) : 16.0f;
+            const float canopyH =
+                isLowShrub ? std::max(rawHeightPx, 16.0f) : std::max(rawHeightPx, 76.0f);
+
+            // Emit grounded trunk ONLY on actual trunk tiles (impassable trunk or isolated
+            // single-tile tall tree), never on overhanging outer canopy strips.
+            const bool emitTrunk =
+                !isLowShrub && (fc.hasTrunk || (!isMultiTile && !isOverhangLeavesOnly));
+
+            float rX = 21.0f;
+            float rY = 19.0f;
+            if (isLowShrub)
+            {
+                rX = 13.0f;
+                rY = 11.0f;
+            }
+            else if (isMultiTile || isOverhangLeavesOnly)
+            {
+                // Slightly widen horizontally so multi-tile tree canopies merge smoothly
+                // (even across 8x8 chunk borders) while tapering outer end caps organically.
+                const bool isEndCap = (hasLeft != hasRight) && !isChunkEdge;
+                rX = isChunkEdge ? 26.0f : (isEndCap ? 21.0f : 25.0f);
+                rY = isEndCap ? 17.5f : 21.0f;
+            }
+
+            const int32_t worldTileX = baseTileX + lx;
+            const int32_t worldTileY = baseTileY + ly;
+            const float cx = float(worldTileX - worldTileY) * 22.0f;
+            const float cyBottom =
+                float(worldTileX + worldTileY) * 22.0f - float(fc.baseZ) * 4.0f;
+            const uint32_t proxyFlags =
+                MaterialFlagsFromParams(fc.mat, false, true) | kDioramaVertexFlag_CastsShadow;
+
+            builder.PushRoundedTreeShadowProxy(
+                cx,
+                cyBottom,
+                rX,
+                rY,
+                canopyH,
+                float(fc.baseZ),
+                emitTrunk,
+                isLowShrub,
+                fc.albedoRgb,
+                fc.mat,
+                proxyFlags,
+                shadowProxyIndices);
+
+            // Bridge seamlessly to the adjacent right-hand canopy tile along screen-X (lx+1, ly-1)
+            // so wide multi-tile tree crowns cast one smooth, continuous, notch-free shadow.
+            if (!isLowShrub && hasRight)
+            {
+                const ChunkArchContext::FoliageCell &fcR = archCtx.foliage[lx + 1][ly - 1];
+                const int32_t rWorldX = baseTileX + (lx + 1);
+                const int32_t rWorldY = baseTileY + (ly - 1);
+                const float cxR = float(rWorldX - rWorldY) * 22.0f;
+                const float cyBotR =
+                    float(rWorldX + rWorldY) * 22.0f - float(fcR.baseZ) * 4.0f;
+                const float bridgeH = std::max(canopyH, float(fcR.maxHeightUnits) * 4.0f);
+                builder.PushCanopySpanBridge(
+                    cx,
+                    cyBottom,
+                    float(fc.baseZ),
+                    cxR,
+                    cyBotR,
+                    float(fcR.baseZ),
+                    rY,
+                    bridgeH,
+                    fc.albedoRgb,
+                    fc.mat,
+                    proxyFlags,
+                    shadowProxyIndices);
+            }
+        }
     }
 
     // Concatenate opaque indices followed by proxy shadow indices into one index buffer.
