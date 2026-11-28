@@ -114,6 +114,16 @@ void CGameWorld::ProcessAnimation()
             CGameCharacter *gc = obj->GameCharacterPtr();
             uint8_t dir = 0;
             gc->UpdateAnimationInfo_ProcessSteps(dir, true);
+
+            // Extended visual range can load a mobile before the shard accepts a name request.
+            const bool inNameRange = g_ConfigManager.ShowIncomingNames && gc != g_Player &&
+                gc->MapIndex == g_CurrentMap && GetDistance(g_Player, gc) <= MAX_VIEW_RANGE_OLD;
+            if (inNameRange && !gc->InNameDisplayRange)
+            {
+                g_Game.Click(gc->Serial);
+            }
+            gc->InNameDisplayRange = inNameRange;
+
             ProcessFootstepsSound(g_Ticks, gc);
             if (gc->LastAnimationChangeTime < g_Ticks && !gc->NoIterateAnimIndex())
             {
@@ -1256,13 +1266,10 @@ void CGameWorld::UpdateGameObject(
             character->Notoriety);*/
     }
 
-    if (created && g_ConfigManager.ShowIncomingNames && !obj->Clicked &&
-        (obj->GetName().length() == 0u))
+    if (created && g_ConfigManager.ShowIncomingNames && obj->IsCorpse() && !obj->Clicked &&
+        obj->GetName().empty())
     {
-        if (obj->NPC || obj->IsCorpse())
-        {
-            g_Game.Click(obj->Serial);
-        }
+        g_Game.Click(obj->Serial);
     }
 
     MoveToTop(obj);

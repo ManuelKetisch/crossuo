@@ -1036,7 +1036,7 @@ void CGumpOptions::InitToolTip()
         }
         case ID_GO_P9_SHOW_APPROACHING_NAMES:
         {
-            g_ToolTip.Set(L"Show names of approaching players and new corpses");
+            g_ToolTip.Set(L"Show names of nearby characters and new corpses");
             break;
         }
         case ID_GO_P9_USE_CIRCLE_OF_TRANSPARENCY:
@@ -2693,7 +2693,7 @@ void CGumpOptions::DrawPage9()
     CGUICheckbox *checkbox = (CGUICheckbox *)Add(
         new CGUICheckbox(ID_GO_P9_SHOW_APPROACHING_NAMES, 0x00D2, 0x00D3, 0x00D2, 64, 90));
     checkbox->Checked = g_OptionsConfig.ShowIncomingNames;
-    checkbox->SetTextParameters(0, L"Show Names of Approaching Players", g_OptionsTextColor);
+    checkbox->SetTextParameters(0, L"Show Names of Nearby Characters", g_OptionsTextColor);
 
     checkbox = (CGUICheckbox *)Add(
         new CGUICheckbox(ID_GO_P9_USE_CIRCLE_OF_TRANSPARENCY, 0x00D2, 0x00D3, 0x00D2, 64, 110));
@@ -3538,7 +3538,7 @@ void CGumpOptions::GUMP_CHECKBOX_EVENT_C
         case 9: //Miscellaneous
         {
             if (serial == ID_GO_P9_SHOW_APPROACHING_NAMES)
-            { //Show Names of Approaching Players
+            { //Show Names of Nearby Characters
                 g_OptionsConfig.ShowIncomingNames = state;
             }
             else if (serial == ID_GO_P9_USE_CIRCLE_OF_TRANSPARENCY)

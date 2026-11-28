@@ -145,6 +145,7 @@ public:
     uint8_t Direction = 0;
     uint8_t Notoriety = 0;
     bool CanChangeName = false;
+    bool InNameDisplayRange = false;
     uint8_t AnimationInterval = 0;
     uint16_t AnimationFrameCount = 0;
     uint16_t AnimationRepeatMode = 1;
