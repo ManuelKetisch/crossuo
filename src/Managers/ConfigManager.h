@@ -61,6 +61,7 @@ public:
     bool DrawHelmetsOnShroud = false;
     bool HighlightTargetByType = true;
     bool AutoDisplayWorldMap = false;
+    uint16_t AtlasLayers = 0xFFFF;
     bool DisableMacroInChat = false;
     bool AutoOpenDoors = true;
     bool AlwaysDisplayHumanoidsName = false;

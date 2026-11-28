@@ -432,11 +432,11 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
         lastChange = change;
     });
 
-    // 1. Hello requesting Cap_ClientDynamicMask (0x3FF) + 26 tiles -> Welcome grants 26 tiles.
+    // 1. Hello requesting Cap_ClientDynamicMask (0x7FF) + 26 tiles -> Welcome grants 26 tiles.
     EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDynamicMask, 26u));
     const uint8_t expectedHello[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x01u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x1Au
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u, 0xFFu, 0x1Au
     };
     EXPECT_TRUE(sentFrames.size() == 1u);
     EXPECT_TRUE(BytesEqual(sentFrames[0], expectedHello, sizeof(expectedHello)));
@@ -444,7 +444,7 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
     // Oversized server Welcome (40 tiles) clamps cleanly to MaxDynamicViewRange (28).
     const uint8_t welcomeOversized[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x28u
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u, 0xFFu, 0x28u
     };
     EXPECT_TRUE(proto.HandlePacket(welcomeOversized, sizeof(welcomeOversized)));
     EXPECT_TRUE(proto.IsNegotiated());
@@ -456,7 +456,7 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
     // 2. Mid-session revocation of Cap_DynamicViewRange clamps MaxViewRange back to 18 and notifies listeners.
     const uint8_t revokeDynamic[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x1Cu
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x06u, 0xFFu, 0x1Cu
     };
     EXPECT_TRUE(proto.HandlePacket(revokeDynamic, sizeof(revokeDynamic)));
     EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
@@ -475,7 +475,7 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
     EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDynamicMask, 26u));
     const uint8_t welcome26[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x1Au
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x07u, 0xFFu, 0x1Au
     };
     EXPECT_TRUE(proto.HandlePacket(welcome26, sizeof(welcome26)));
     EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
@@ -505,21 +505,23 @@ void TestSilentInventorySyncNegotiationAndWireFrames()
     // Constant bitmask and opcode parity with ModernUO (#456).
     EXPECT_TRUE(ModernProtocol::Cap_SilentInventorySync == (1ULL << 9));
     EXPECT_TRUE(ModernProtocol::Cap_SilentInventorySync == 0x0000000000000200ULL);
-    EXPECT_TRUE(ModernProtocol::Cap_ClientDefaultMask == 0x00000000000002FFULL);
-    EXPECT_TRUE(ModernProtocol::Cap_KnownMask == 0x00000000000003FFULL);
-    EXPECT_TRUE(ModernProtocol::Cap_ClientDynamicMask == 0x00000000000003FFULL);
+    EXPECT_TRUE(ModernProtocol::Cap_ClientDefaultMask == 0x00000000000006FFULL);
+    EXPECT_TRUE(ModernProtocol::Cap_KnownMask == 0x00000000000007FFULL);
+    EXPECT_TRUE(ModernProtocol::Cap_ClientDynamicMask == 0x00000000000007FFULL);
     EXPECT_TRUE(ModernProtocol::Op_InventorySync == 0x0Bu);
+    EXPECT_TRUE(ModernProtocol::Cap_Atlas == (1ULL << 10));
+    EXPECT_TRUE(ModernProtocol::Op_Atlas == 0x0Cu);
     EXPECT_TRUE(ModernProtocol::InventorySyncPayloadBytes == 4u);
 
     // Must NOT transmit before negotiation (100% vanilla-server safe).
     EXPECT_TRUE(!proto.SendInventorySyncRequest(0u));
     EXPECT_TRUE(sentFrames.empty());
 
-    // Hello with default mask advertises bit 9 (0x02FF) without bit 8.
+    // The default mask advertises inventory sync and the atlas without dynamic view range.
     EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDefaultMask, 18u));
     const uint8_t expectedHello[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x01u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x12u
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x06u, 0xFFu, 0x12u
     };
     EXPECT_TRUE(sentFrames.size() == 1u);
     EXPECT_TRUE(BytesEqual(sentFrames[0], expectedHello, sizeof(expectedHello)));

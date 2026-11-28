@@ -83,6 +83,7 @@ enum
     CMKC_NO_DRAW_ROOFS,
     CMKC_HIGHLIGHT_TARGET_BY_TYPE,
     CMKC_AUTO_DISPLAY_WORLD_MAP,
+    CMKC_ATLAS_LAYERS,
     CMKC_DISABLE_MACRO_IN_CHAT,
     CMKC_USE_TOOLTIPS,
     CMKC_TOOLTIPS_TEXT_COLOR,
@@ -227,6 +228,7 @@ static const ConfigEntry s_Keys[] = {
     { CMKC_NO_DRAW_ROOFS, "nodrawroofs" },
     { CMKC_HIGHLIGHT_TARGET_BY_TYPE, "highlighttargetbytype" },
     { CMKC_AUTO_DISPLAY_WORLD_MAP, "autodisplayworldmap" },
+    { CMKC_ATLAS_LAYERS, "atlaslayers" },
     { CMKC_DISABLE_MACRO_IN_CHAT, "disablemacroinchat" },
     { CMKC_USE_TOOLTIPS, "usetooltips" },
     { CMKC_TOOLTIPS_TEXT_COLOR, "tooltipstextcolor" },
@@ -495,6 +497,7 @@ void CConfigManager::DefaultPage2()
     m_NoDrawRoofs = false;
     HighlightTargetByType = true;
     AutoDisplayWorldMap = false;
+    AtlasLayers = 0xFFFF;
     DisableMacroInChat = false;
     CancelNewTargetSystemOnShiftEsc = false;
     DrawStatusForHumanoids = true;
@@ -1090,6 +1093,7 @@ bool CConfigManager::Load(const fs_path &path)
 
     TextFileParser file(path, "=", "#;", "");
 
+    AtlasLayers = 0xFFFF;
     bool zoomed = false;
     int windowX = -1;
     int windowY = -1;
@@ -1238,6 +1242,9 @@ bool CConfigManager::Load(const fs_path &path)
                     break;
                 case CMKC_AUTO_DISPLAY_WORLD_MAP:
                     AutoDisplayWorldMap = str_to_bool(strings[1]);
+                    break;
+                case CMKC_ATLAS_LAYERS:
+                    AtlasLayers = static_cast<uint16_t>(str_to_int(strings[1]));
                     break;
                 case CMKC_DISABLE_MACRO_IN_CHAT:
                     DisableMacroInChat = str_to_bool(strings[1]);
@@ -1697,6 +1704,7 @@ void CConfigManager::SaveSection(TextFileWriter &writer)
         writer.WriteBool("AutoOpenDoors", AutoOpenDoors);
         writer.WriteBool("HighlightTargetByType", HighlightTargetByType);
         writer.WriteBool("AutoDisplayWorldMap", AutoDisplayWorldMap);
+        writer.WriteInt("AtlasLayers", AtlasLayers);
         writer.WriteBool("DisableMacroInChat", DisableMacroInChat);
         writer.WriteBool("CancelNewTargetSystemOnShiftEsc", CancelNewTargetSystemOnShiftEsc);
         writer.WriteBool("DrawStatusForHumanoids", DrawStatusForHumanoids);

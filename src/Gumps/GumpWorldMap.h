@@ -4,6 +4,8 @@
 #pragma once
 
 #include "Gump.h"
+#include <cstddef>
+#include <cstdint>
 
 class CGumpWorldMap : public CGump
 {
@@ -44,6 +46,8 @@ private:
     static constexpr int ID_GWM_LINK_WITH_PLAYER = 4;
     static constexpr int ID_GWM_MAP_LIST = 10;
     static constexpr int ID_GWM_SCALE_LIST = 20;
+    static constexpr int ID_GWM_LAYERS = 30;
+    static constexpr int ID_GWM_LAYER_FIRST = 31;
 
     static constexpr int MIN_WORLD_MAP_HEIGHT = 300;
     static constexpr int MIN_WORLD_MAP_WIDTH = 400;
@@ -58,6 +62,12 @@ private:
     void GetCurrentCenter(int &x, int &y, int &mouseX, int &mouseY) const;
     void ScaleOffsets(int newScale, int mouseX, int mouseY);
     void LoadMap(int map) const;
+    int ScaleCoordinate(int coordinate) const;
+    bool MarkerInsideMap(int x, int y) const;
+    void DrawOverlay() const;
+    void SetLayersMenuVisible(bool visible);
+
+    class AtlasTexture;
 
     int GetCurrentMap() const;
 
@@ -71,6 +81,8 @@ private:
     CGUIText *m_NameText = nullptr;
     CGUIComboBox *m_ComboboxScale = nullptr;
     CGUIComboBox *m_ComboboxMap = nullptr;
+    CGUICheckbox *m_LayersToggle = nullptr;
+    CGUIDataBox *m_LayersMenu = nullptr;
 
 protected:
     virtual void CalculateGumpState() override;
@@ -81,9 +93,13 @@ public:
 
     void UpdateSize();
 
+    static void ReceiveMarkers(uint8_t op, const uint8_t *payload, size_t size);
+    static void ClearMarkers();
+
     virtual bool CanBeDisplayed() override { return Called; }
     virtual void GenerateFrame() override;
     virtual void PrepareContent() override;
+    virtual void InitToolTip() override;
 
     GUMP_BUTTON_EVENT_H override;
     GUMP_CHECKBOX_EVENT_H override;

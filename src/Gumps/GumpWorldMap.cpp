@@ -4,6 +4,9 @@
 #include "../GameWindow.h" // GetDisplaySize
 #include "GumpWorldMap.h"
 #include <algorithm>
+#include <array>
+#include <map>
+#include <tuple>
 #include <common/utils.h>
 #include <cstdint>
 #include <external/zlib_amalg.h> // crc32 (whole-file running checksum)
@@ -13,13 +16,191 @@
 #include "../CrossUO.h"
 #include "../PressedObject.h"
 #include "../Managers/ColorManager.h"
+#include "../Managers/ConfigManager.h"
 #include "../Managers/MapManager.h"
+#include "../Managers/GumpManager.h"
+#include "../Network/ModernProtocol.h"
+#include "../SelectedObject.h"
+#include "../ToolTip.h"
 #include "../Managers/MouseManager.h"
 #include "../GameObjects/GamePlayer.h"
 #include "../Renderer/RenderAPI.h"
 #include "xuocore/enumlist.h"
 
+namespace
+{
+constexpr int MapLeft = 8;
+constexpr int MapTop = 32;
+constexpr int MapInset = 16;
+constexpr int MarkerRadius = 5;
+constexpr int LayersMenuX = 160;
+constexpr int LayersMenuWidth = 152;
+constexpr int LayerRowHeight = 21;
+
+struct AtlasLayerStyle
+{
+    const char *Name;
+    float4 Color;
+};
+
+const AtlasLayerStyle Layers[] = {
+    { "Banks", { 1.00f, 0.81f, 0.27f, 1.0f } },
+    { "Weapons & armor", { 0.99f, 0.48f, 0.39f, 1.0f } },
+    { "Magic shops", { 0.81f, 0.59f, 1.00f, 1.0f } },
+    { "Healers", { 1.00f, 0.70f, 0.76f, 1.0f } },
+    { "Inns", { 0.46f, 0.74f, 1.00f, 1.0f } },
+    { "Stables", { 1.00f, 0.66f, 0.35f, 1.0f } },
+    { "Other shops", { 0.72f, 0.78f, 0.84f, 1.0f } },
+    { "Ore discoveries", { 0.40f, 0.92f, 1.00f, 1.0f } },
+    { "Wood discoveries", { 0.59f, 0.94f, 0.44f, 1.0f } },
+};
+constexpr size_t OreLayer = 7;
+constexpr size_t WoodLayer = 8;
+constexpr size_t LayerCount = sizeof(Layers) / sizeof(Layers[0]);
+
+struct MarkerPosition
+{
+    uint16_t X;
+    uint16_t Y;
+    uint8_t Layer;
+
+    bool operator<(const MarkerPosition &other) const
+    {
+        return std::tie(X, Y, Layer) < std::tie(other.X, other.Y, other.Layer);
+    }
+};
+
+std::array<std::map<MarkerPosition, wstr_t>, MAX_MAPS_COUNT> s_Markers;
+
+bool LayerVisible(size_t layer)
+{
+    return (g_ConfigManager.AtlasLayers & (1u << layer)) != 0;
+}
+
+void RedrawAtlas()
+{
+    if (auto *gump = g_GumpManager.GetGump(0, 0, GT_WORLD_MAP))
+    {
+        gump->WantRedraw = true;
+    }
+}
+
+void DrawMarkerRect(int x, int y, uint32_t width, uint32_t height, const float4 &color)
+{
+    RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ color });
+    RenderAdd_DrawUntexturedQuad(g_renderCmdList, DrawUntexturedQuadCmd{ x, y, width, height });
+}
+
+void DrawMarker(int x, int y, size_t layer)
+{
+    const auto &color = Layers[layer].Color;
+    if (layer == OreLayer)
+    {
+        for (int dy = -4; dy <= 4; ++dy)
+        {
+            const int radius = 4 - std::abs(dy);
+            DrawMarkerRect(x - radius, y + dy, radius * 2 + 1, 1, g_ColorBlack);
+        }
+        for (int dy = -2; dy <= 2; ++dy)
+        {
+            const int radius = 2 - std::abs(dy);
+            DrawMarkerRect(x - radius, y + dy, radius * 2 + 1, 1, color);
+        }
+    }
+    else if (layer == WoodLayer)
+    {
+        DrawMarkerRect(x - 4, y - 4, 9, 6, g_ColorBlack);
+        DrawMarkerRect(x - 2, y + 2, 5, 3, g_ColorBlack);
+        DrawMarkerRect(x - 3, y - 3, 7, 4, color);
+        DrawMarkerRect(x - 1, y + 1, 3, 3, color);
+    }
+    else
+    {
+        DrawMarkerRect(x - 4, y - 4, 9, 9, g_ColorBlack);
+        DrawMarkerRect(x - 3, y - 3, 7, 7, color);
+    }
+}
+}
+
 const int m_Scales[7] = { 1, 1, 1, 2, 4, 6, 10 };
+
+class CGumpWorldMap::AtlasTexture final : public CGUIWorldMapTexture
+{
+    const CGumpWorldMap &m_Atlas;
+
+public:
+    explicit AtlasTexture(const CGumpWorldMap &atlas)
+        : CGUIWorldMapTexture(MapLeft, MapTop)
+        , m_Atlas(atlas)
+    {
+    }
+
+    void Draw(bool checktrans) override
+    {
+        CGUIWorldMapTexture::Draw(checktrans);
+        m_Atlas.DrawOverlay();
+    }
+};
+
+void CGumpWorldMap::ReceiveMarkers(uint8_t op, const uint8_t *payload, size_t size)
+{
+    if (op != ModernProtocol::Op_Atlas || !ModernProtocol::HasCap(ModernProtocol::Cap_Atlas))
+    {
+        return;
+    }
+
+    // Validate each complete batch before applying it to the current character's map.
+    constexpr size_t FixedSize = 7;
+    struct ReceivedMarker
+    {
+        uint8_t Facet;
+        MarkerPosition Position;
+        wstr_t Label;
+    };
+    std::vector<ReceivedMarker> markers;
+    while (size >= FixedSize)
+    {
+        const uint8_t layer = payload[0];
+        const uint8_t facet = payload[1];
+        const uint16_t x = ModernProtocol::ReadU16BE(payload + 2);
+        const uint16_t y = ModernProtocol::ReadU16BE(payload + 4);
+        const size_t labelSize = payload[6];
+        if (layer >= LayerCount || facet >= s_Markers.size() || labelSize == 0 ||
+            labelSize > 63 || labelSize > size - FixedSize)
+        {
+            return;
+        }
+
+        const uint8_t *label = payload + FixedSize;
+        if (std::any_of(label, label + labelSize, [](uint8_t c) { return c < 32 || c > 126; }))
+        {
+            return;
+        }
+        markers.push_back({ facet, { x, y, layer }, wstr_t(label, label + labelSize) });
+        const size_t recordSize = FixedSize + labelSize;
+        size -= recordSize;
+        payload += recordSize;
+    }
+    if (size != 0)
+    {
+        return;
+    }
+
+    for (auto &marker : markers)
+    {
+        s_Markers[marker.Facet][marker.Position] = std::move(marker.Label);
+    }
+    RedrawAtlas();
+}
+
+void CGumpWorldMap::ClearMarkers()
+{
+    for (auto &facet : s_Markers)
+    {
+        facet.clear();
+    }
+    RedrawAtlas();
+}
 
 CGumpWorldMap::CGumpWorldMap(short x, short y)
     : CGump(GT_WORLD_MAP, 0, x, y)
@@ -32,7 +213,7 @@ CGumpWorldMap::CGumpWorldMap(short x, short y)
     Add(new CGUIPage(2));
 
     m_Minimizer = (CGUIButton *)Add(
-        new CGUIButton(ID_GWM_MINIMIZE, 0x082D, 0x082D, 0x082D, (Width / 2) - 10, 0));
+        new CGUIButton(ID_GWM_MINIMIZE, 0x082D, 0x082D, 0x082D, (Width / 2) + 20, 0));
     m_Background = (CGUIResizepic *)Add(new CGUIResizepic(0, 0x0A3C, 0, 23, Width, Height));
     m_Resizer = (CGUIResizeButton *)Add(
         new CGUIResizeButton(ID_GWM_RESIZE, 0x0837, 0x0838, 0x0838, Width - 8, Height + 13));
@@ -53,9 +234,9 @@ CGumpWorldMap::CGumpWorldMap(short x, short y)
         new CGUICheckbox(ID_GWM_LINK_WITH_PLAYER, 0x00D2, 0x00D3, 0x00D2, Text->GetX() - 26, 2));
     m_Checkbox->Checked = m_LinkWithPlayer;
 
-    m_Scissor = (CGUIScissor *)Add(new CGUIScissor(true, 0, 0, 8, 32, Width - 16, Height - 16));
+    m_Scissor = (CGUIScissor *)Add(new CGUIScissor(true, 0, 0, MapLeft, MapTop, Width - MapInset, Height - MapInset));
 
-    m_MapData = (CGUIWorldMapTexture *)Add(new CGUIWorldMapTexture(8, 31));
+    m_MapData = static_cast<CGUIWorldMapTexture *>(Add(new AtlasTexture(*this)));
     m_MapData->Serial = ID_GWM_MAP;
 
     // player name label over the map marker (drawn after the map texture, so
@@ -104,6 +285,24 @@ CGumpWorldMap::CGumpWorldMap(short x, short y)
     {
         m_ComboboxMap->Add(new CGUIComboboxText(0, 6, mapNames[i], 98, TS_CENTER, UOFONT_FIXED));
     }
+
+    m_LayersToggle = static_cast<CGUICheckbox *>(Add(
+        new CGUICheckbox(ID_GWM_LAYERS, 0x00D2, 0x00D3, 0x00D2, LayersMenuX + 5, 2)));
+    m_LayersToggle->SetTextParameters(3, astr_t("Layers"), 0x03B2, STP_RIGHT_CENTER);
+
+    m_LayersMenu = static_cast<CGUIDataBox *>(Add(new CGUIDataBox()));
+    const int menuHeight = LayerCount * LayerRowHeight + 16;
+    m_LayersMenu->Add(new CGUIResizepic(0, 0x0A3C, LayersMenuX, 24, LayersMenuWidth, menuHeight));
+    m_LayersMenu->Add(new CGUIHitBox(0, LayersMenuX, 24, LayersMenuWidth, menuHeight));
+    for (size_t layer = 0; layer < LayerCount; ++layer)
+    {
+        auto *checkbox = static_cast<CGUICheckbox *>(m_LayersMenu->Add(new CGUICheckbox(
+            ID_GWM_LAYER_FIRST + layer, 0x00D2, 0x00D3, 0x00D2,
+            LayersMenuX + 11, 32 + static_cast<int>(layer) * LayerRowHeight)));
+        checkbox->SetTextParameters(3, astr_t(Layers[layer].Name), 0x03B2, STP_RIGHT_CENTER);
+        checkbox->Checked = LayerVisible(layer);
+    }
+    SetLayersMenuVisible(false);
 }
 
 CGumpWorldMap::~CGumpWorldMap()
@@ -236,38 +435,22 @@ void CGumpWorldMap::ScaleOffsets(int newScale, int mouseX, int mouseY)
     FixOffsets(OffsetX, OffsetY, Width, Height);
 }
 
+int CGumpWorldMap::ScaleCoordinate(int coordinate) const
+{
+    if (m_Scale < 2)
+    {
+        return coordinate * (4 >> m_Scale);
+    }
+    return coordinate / m_Scales[m_Scale];
+}
+
 void CGumpWorldMap::GetScaledDimensions(int &width, int &height, int &playerX, int &playerY)
 {
-    int map = GetCurrentMap();
-
-    width = g_MapSize[map].Width;
-    height = g_MapSize[map].Height;
-
-    int scale = m_Scale;
-
-    if (scale == 0)
-    {
-        width *= 4;
-        height *= 4;
-        playerX *= 4;
-        playerY *= 4;
-    }
-    else if (scale == 1)
-    {
-        width *= 2;
-        height *= 2;
-        playerX *= 2;
-        playerY *= 2;
-    }
-    else if (scale > 2)
-    {
-        scale = m_Scales[scale];
-
-        width /= scale;
-        height /= scale;
-        playerX /= scale;
-        playerY /= scale;
-    }
+    const auto &size = g_MapSize[GetCurrentMap()];
+    width = ScaleCoordinate(size.Width);
+    height = ScaleCoordinate(size.Height);
+    playerX = ScaleCoordinate(playerX);
+    playerY = ScaleCoordinate(playerY);
 }
 
 void CGumpWorldMap::FixOffsets(int &offsetX, int &offsetY, int &width, int &height)
@@ -564,64 +747,99 @@ void CGumpWorldMap::LoadMap(int map) const
     }
 }
 
+bool CGumpWorldMap::MarkerInsideMap(int x, int y) const
+{
+    return x >= MapLeft + MarkerRadius && y >= MapTop + MarkerRadius &&
+           x < MapLeft + Width - MapInset - MarkerRadius &&
+           y < MapTop + Height - MapInset - MarkerRadius;
+}
+
+void CGumpWorldMap::DrawOverlay() const
+{
+    const int facet = GetCurrentMap();
+    const int left = MapLeft + m_MapData->OffsetX;
+    const int top = MapTop + m_MapData->OffsetY;
+    for (const auto &marker : s_Markers[facet])
+    {
+        const auto &position = marker.first;
+        const int x = left + ScaleCoordinate(position.X);
+        const int y = top + ScaleCoordinate(position.Y);
+        if (LayerVisible(position.Layer) && MarkerInsideMap(x, y))
+        {
+            DrawMarker(x, y, position.Layer);
+        }
+    }
+
+    if (g_Player != nullptr && facet == g_CurrentMap)
+    {
+        const int x = left + ScaleCoordinate(g_Player->GetX());
+        const int y = top + ScaleCoordinate(g_Player->GetY());
+        DrawMarkerRect(x - 5, y - 2, 11, 5, g_ColorBlack);
+        DrawMarkerRect(x - 2, y - 5, 5, 11, g_ColorBlack);
+        DrawMarkerRect(x - 3, y - 1, 7, 3, g_ColorWhite);
+        DrawMarkerRect(x - 1, y - 3, 3, 7, g_ColorWhite);
+    }
+    RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
+}
+
+void CGumpWorldMap::InitToolTip()
+{
+    if (g_SelectedObject.Object != m_MapData || m_MapMoving)
+    {
+        return;
+    }
+
+    const int mouseX = g_MouseManager.Position.X - m_X;
+    const int mouseY = g_MouseManager.Position.Y - m_Y;
+    const int left = MapLeft + m_MapData->OffsetX;
+    const int top = MapTop + m_MapData->OffsetY;
+    wstr_t label;
+    int nearest = MarkerRadius * MarkerRadius + 1;
+    for (const auto &marker : s_Markers[GetCurrentMap()])
+    {
+        const auto &position = marker.first;
+        const auto &name = marker.second;
+        const int x = left + ScaleCoordinate(position.X);
+        const int y = top + ScaleCoordinate(position.Y);
+        if (!LayerVisible(position.Layer) || !MarkerInsideMap(x, y))
+        {
+            continue;
+        }
+        const int dx = mouseX - x;
+        const int dy = mouseY - y;
+        const int distance = dx * dx + dy * dy;
+        if (distance < nearest)
+        {
+            nearest = distance;
+            label = name;
+        }
+        else if (distance == nearest && label.find(name) == wstr_t::npos && label.length() < 120)
+        {
+            label += L" / ";
+            label += name;
+        }
+    }
+    if (g_ToolTip.m_Object == m_MapData && g_ToolTip.Data != label)
+    {
+        g_ToolTip.Reset();
+    }
+    if (!label.empty())
+    {
+        g_ToolTip.Set(label, 220);
+    }
+}
+
 void CGumpWorldMap::GenerateFrame()
 {
-    CGump::GenerateFrame();
-
-    //Player drawing: keep the map centered while linked, and position the
-    // name label element (the element pass below draws it scissored)
-    const bool playerBlock =
-        (!Minimized && g_CurrentMap == GetCurrentMap() && g_Player != nullptr &&
-         m_MapData != nullptr && m_NameText != nullptr);
-    int mapX = 0;
-    int mapY = 0;
-
-    if (playerBlock)
+    m_NameText->Visible = g_Player != nullptr && GetCurrentMap() == g_CurrentMap;
+    if (m_NameText->Visible)
     {
-        int width = 0;
-        int height = 0;
-        int playerX = g_Player->GetX();
-        int playerY = g_Player->GetY();
-
-        GetScaledDimensions(width, height, playerX, playerY);
-
-        if (m_LinkWithPlayer)
-        {
-            // keep the map centered on the player while the link is active
-            // (the map texture is drawn at (8, 31) inside the gump)
-            int offsetX = (Width / 2) - 8 - playerX;
-            int offsetY = ((Height - 30) / 2) - 31 - playerY;
-            FixOffsets(offsetX, offsetY, Width, Height);
-            OffsetX = m_MapData->OffsetX = offsetX;
-            OffsetY = m_MapData->OffsetY = offsetY;
-        }
-
-        mapX = m_MapData->OffsetX + 8 + playerX;
-        mapY = m_MapData->OffsetY + 31 + playerY;
-
-        m_NameText->SetX(mapX - (m_NameText->m_Texture.Width / 2));
-        m_NameText->SetY(mapY - 24);
+        m_NameText->SetX(
+            MapLeft + m_MapData->OffsetX + ScaleCoordinate(g_Player->GetX()) -
+            m_NameText->m_Texture.Width / 2);
+        m_NameText->SetY(MapTop + m_MapData->OffsetY + ScaleCoordinate(g_Player->GetY()) - 24);
     }
-
     CGump::GenerateFrame();
-
-    if (playerBlock)
-    {
-        // player marker: round pip (two overlapping quads), black rim over a
-        // white core so it reads on any terrain; drawn after the element pass
-        // so it sits on top of the map texture (the map scissor is already
-        // active from the element pass)
-        RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorBlack });
-        RenderAdd_DrawUntexturedQuad(
-            g_renderCmdList, DrawUntexturedQuadCmd{ mapX - 4, mapY - 1, 12, 6 });
-        RenderAdd_DrawUntexturedQuad(
-            g_renderCmdList, DrawUntexturedQuadCmd{ mapX - 1, mapY - 4, 6, 12 });
-        RenderAdd_SetColor(g_renderCmdList, SetColorCmd{ g_ColorWhite });
-        RenderAdd_DrawUntexturedQuad(
-            g_renderCmdList, DrawUntexturedQuadCmd{ mapX - 2, mapY - 0, 8, 4 });
-        RenderAdd_DrawUntexturedQuad(
-            g_renderCmdList, DrawUntexturedQuadCmd{ mapX - 0, mapY - 2, 4, 8 });
-    }
 }
 
 void CGumpWorldMap::PrepareContent()
@@ -632,6 +850,12 @@ void CGumpWorldMap::PrepareContent()
     int map = GetCurrentMap();
 
     LoadMap(map);
+    if (m_MapData->Index != map)
+    {
+        m_MapData->Index = map;
+        m_MapData->MoveOnDrag = (m_LinkWithPlayer || g_CurrentMap == map);
+        WantRedraw = true;
+    }
 
     int mapWidth = 0;
     int mapHeight = 0;
@@ -654,14 +878,14 @@ void CGumpWorldMap::PrepareContent()
 
     if (m_LinkWithPlayer && g_CurrentMap == map && g_Player != nullptr)
     {
-        CurrentOffsetX = (Width / 2) - playerX;
+        CurrentOffsetX = (Width / 2) - MapLeft - playerX;
 
         if (CurrentOffsetX > 0)
         {
             CurrentOffsetX = 0;
         }
 
-        CurrentOffsetY = ((Height - 30) / 2) - playerY;
+        CurrentOffsetY = ((Height - 30) / 2) - MapTop - playerY;
 
         if (CurrentOffsetY > 0)
         {
@@ -713,6 +937,7 @@ void CGumpWorldMap::OnLeftMouseButtonDown()
 
     if (g_PressedObject.LeftObject == m_MapData)
     {
+        SetLayersMenuVisible(false);
         if (m_LinkWithPlayer && g_CurrentMap == GetCurrentMap())
         {
             // dragging the map breaks the link (and re-enables map panning)
@@ -749,8 +974,20 @@ void CGumpWorldMap::GUMP_BUTTON_EVENT_C
     if (serial == ID_GWM_MINIMIZE)
     {
         Minimized = true;
+        SetLayersMenuVisible(false);
         Page = 1;
         WantUpdateContent = true;
+    }
+}
+
+void CGumpWorldMap::SetLayersMenuVisible(bool visible)
+{
+    if (m_LayersMenu->Visible != visible)
+    {
+        m_LayersToggle->Checked = visible;
+        m_LayersMenu->Visible = visible;
+        m_LayersMenu->Enabled = visible;
+        WantRedraw = true;
     }
 }
 
@@ -758,8 +995,26 @@ void CGumpWorldMap::GUMP_CHECKBOX_EVENT_C
 {
     if (serial == ID_GWM_LINK_WITH_PLAYER)
     {
-        m_LinkWithPlayer = state;
-        m_MapData->MoveOnDrag = (m_LinkWithPlayer || g_CurrentMap == GetCurrentMap());
+        SetLinkWithPlayer(state);
+    }
+    else if (serial == ID_GWM_LAYERS)
+    {
+        SetLayersMenuVisible(state);
+    }
+    else if (serial >= ID_GWM_LAYER_FIRST &&
+             serial < ID_GWM_LAYER_FIRST + static_cast<int>(LayerCount))
+    {
+        const auto bit = static_cast<uint16_t>(1u << (serial - ID_GWM_LAYER_FIRST));
+        if (state)
+        {
+            g_ConfigManager.AtlasLayers |= bit;
+        }
+        else
+        {
+            g_ConfigManager.AtlasLayers &= ~bit;
+        }
+        WantRedraw = true;
+        g_Game.RequestDesktopSave();
     }
 }
 
@@ -903,7 +1158,7 @@ void CGumpWorldMap::UpdateSize()
     }
 
     FixOffsets(OffsetX, OffsetY, Width, Height);
-    m_Minimizer->SetX((Width / 2) - 10);
+    m_Minimizer->SetX((Width / 2) + 20);
     m_Background->Width = Width;
     m_Background->Height = Height;
     m_Resizer->SetX(Width - 8);
