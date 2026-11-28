@@ -93,45 +93,61 @@ void RegisterStandaloneHD(CRenderTexture *tex)
     {
         return;
     }
-    for (size_t i = 0; i < s_standaloneHDTextures.size(); ++i)
+    const int32_t idx = tex->StandaloneLruIndex;
+    if (idx >= 0 && size_t(idx) < s_standaloneHDTextures.size() &&
+        s_standaloneHDTextures[size_t(idx)].tex == tex)
     {
-        if (s_standaloneHDTextures[i].tex == tex)
-        {
-            s_standaloneHDTextures[i].lastUsedFrame = s_standaloneFrameId;
-            s_standaloneHDTextures[i].lastUsedTick = ++s_standaloneLruClock;
-            return;
-        }
+        s_standaloneHDTextures[size_t(idx)].lastUsedFrame = s_standaloneFrameId;
+        s_standaloneHDTextures[size_t(idx)].lastUsedTick = ++s_standaloneLruClock;
+        return;
     }
     StandaloneHDEntry entry;
     entry.tex = tex;
     entry.lastUsedFrame = s_standaloneFrameId;
     entry.lastUsedTick = ++s_standaloneLruClock;
+    tex->StandaloneLruIndex = int32_t(s_standaloneHDTextures.size());
     s_standaloneHDTextures.push_back(entry);
 }
 
 void UnregisterStandaloneHD(CRenderTexture *tex)
 {
-    for (size_t i = 0; i < s_standaloneHDTextures.size(); ++i)
+    if (tex == nullptr)
     {
-        if (s_standaloneHDTextures[i].tex == tex)
+        return;
+    }
+    const int32_t idx = tex->StandaloneLruIndex;
+    if (idx < 0 || size_t(idx) >= s_standaloneHDTextures.size() ||
+        s_standaloneHDTextures[size_t(idx)].tex != tex)
+    {
+        tex->StandaloneLruIndex = -1;
+        return;
+    }
+    const size_t uIdx = size_t(idx);
+    const size_t lastIdx = s_standaloneHDTextures.size() - 1u;
+    if (uIdx != lastIdx)
+    {
+        s_standaloneHDTextures[uIdx] = s_standaloneHDTextures[lastIdx];
+        if (s_standaloneHDTextures[uIdx].tex != nullptr)
         {
-            s_standaloneHDTextures[i] = s_standaloneHDTextures.back();
-            s_standaloneHDTextures.pop_back();
-            return;
+            s_standaloneHDTextures[uIdx].tex->StandaloneLruIndex = idx;
         }
     }
+    s_standaloneHDTextures.pop_back();
+    tex->StandaloneLruIndex = -1;
 }
 
 void TouchStandaloneHD(CRenderTexture *tex)
 {
-    for (size_t i = 0; i < s_standaloneHDTextures.size(); ++i)
+    if (tex == nullptr)
     {
-        if (s_standaloneHDTextures[i].tex == tex)
-        {
-            s_standaloneHDTextures[i].lastUsedFrame = s_standaloneFrameId;
-            s_standaloneHDTextures[i].lastUsedTick = ++s_standaloneLruClock;
-            return;
-        }
+        return;
+    }
+    const int32_t idx = tex->StandaloneLruIndex;
+    if (idx >= 0 && size_t(idx) < s_standaloneHDTextures.size() &&
+        s_standaloneHDTextures[size_t(idx)].tex == tex)
+    {
+        s_standaloneHDTextures[size_t(idx)].lastUsedFrame = s_standaloneFrameId;
+        s_standaloneHDTextures[size_t(idx)].lastUsedTick = ++s_standaloneLruClock;
     }
 }
 
@@ -612,7 +628,16 @@ uint64_t CRenderTexture::EvictStandaloneHDTextures(uint64_t bytesNeeded)
         CRenderTexture *victim = s_standaloneHDTextures[size_t(victimIdx)].tex;
         if (victim == nullptr)
         {
-            s_standaloneHDTextures[size_t(victimIdx)] = s_standaloneHDTextures.back();
+            const size_t uIdx = size_t(victimIdx);
+            const size_t lastIdx = s_standaloneHDTextures.size() - 1u;
+            if (uIdx != lastIdx)
+            {
+                s_standaloneHDTextures[uIdx] = s_standaloneHDTextures[lastIdx];
+                if (s_standaloneHDTextures[uIdx].tex != nullptr)
+                {
+                    s_standaloneHDTextures[uIdx].tex->StandaloneLruIndex = victimIdx;
+                }
+            }
             s_standaloneHDTextures.pop_back();
             continue;
         }

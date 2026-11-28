@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Renderer/GPU/DeferredPbrLighting.h"
+#include "Renderer/GPU/DioramaAoGiPass.h"
 #include "Renderer/GPU/FroxelVolumetricFog.h"
 #include "Renderer/GPU/ShadowMapPass.h"
 
@@ -474,6 +475,52 @@ void TestVramBudgetsAndHeadlessLifecycle()
         double(shadowBytes + froxel1440) / 1e6);
 }
 
+void TestGtaoPcssAndMetric3D()
+{
+    // Exact UO metric 3D reconstruction at Britain coordinates (worldDepthRef = 3130):
+    const float ref = 3130.0f;
+    // Ground at (1450, 1680, z=0) and 5 tiles south (1455, 1680, z=0) must both have H_px == 0.
+    const glm::vec3 groundA = DioramaAoGi_ToMetric3D(
+        glm::vec3((1450.0f - 1680.0f) * 22.0f, 3130.0f * 22.0f, 1.27f), ref);
+    const glm::vec3 groundB = DioramaAoGi_ToMetric3D(
+        glm::vec3((1455.0f - 1680.0f) * 22.0f, 3135.0f * 22.0f, 6.27f), ref);
+    EXPECT_NEAR(groundA.z, 0.0f, 0.05f);
+    EXPECT_NEAR(groundB.z, 0.0f, 0.05f);
+
+    // Cliff top at z=10 recovers exact +40 px elevation.
+    const glm::vec3 cliffTop = DioramaAoGi_ToMetric3D(
+        glm::vec3((1450.0f - 1680.0f) * 22.0f, 3130.0f * 22.0f - 40.0f, 1.37f), ref);
+    EXPECT_NEAR(cliffTop.z, 40.0f, 0.10f);
+    EXPECT_NEAR(cliffTop.y, groundA.y, 0.15f);
+
+    // PCSS penumbra radius grows monotonically with blocker distance and clamps cleanly.
+    const float pContact = DioramaAoGi_ComputePcssPenumbraTexels(0.50f, 0.499f, 260.0f, 0.85f, 11.5f);
+    const float pMid = DioramaAoGi_ComputePcssPenumbraTexels(0.50f, 0.485f, 260.0f, 0.85f, 11.5f);
+    const float pFar = DioramaAoGi_ComputePcssPenumbraTexels(0.50f, 0.300f, 260.0f, 0.85f, 11.5f);
+    EXPECT_TRUE(pContact >= 0.85f && pContact < pMid);
+    EXPECT_TRUE(pMid > 3.0f && pMid < pFar);
+    EXPECT_NEAR(pFar, 11.5f, 1e-5f);
+
+    // GTAO + SSGI strict 0 B inactive VRAM and headless Tier B lifecycle.
+    EXPECT_TRUE(DioramaAoGi_ComputeVramBytes(2560u, 1440u, false) == 0ull);
+    const uint64_t aogi1440 = DioramaAoGi_ComputeVramBytes(2560u, 1440u, true);
+    EXPECT_TRUE(aogi1440 > 0ull && aogi1440 <= 16ull * 1024ull * 1024ull);
+
+    SDL_GPUDevice *dummyDevice = reinterpret_cast<SDL_GPUDevice *>(uintptr_t(0x1u));
+    const uint8_t dummyMetallib[4] = { 'M', 'T', 'L', 'B' };
+    DioramaAoGiPass aoGi;
+    EXPECT_TRUE(aoGi.Init(dummyDevice, dummyMetallib, sizeof(dummyMetallib)));
+    EXPECT_TRUE(!aoGi.EnsureAllocated(dummyDevice, 2560u, 1440u, kDioramaRendererTierClassic));
+    EXPECT_TRUE(aoGi.GetAllocatedBytes() == 0ull);
+    EXPECT_TRUE(!aoGi.EnsureAllocated(dummyDevice, 2560u, 1440u, kDioramaRendererTierA_HD2D));
+    EXPECT_TRUE(aoGi.GetAllocatedBytes() == 0ull);
+    EXPECT_TRUE(aoGi.EnsureAllocated(dummyDevice, 2560u, 1440u, kDioramaRendererTierB_Diorama));
+    EXPECT_TRUE(aoGi.IsAllocated() && aoGi.GetAllocatedBytes() == aogi1440);
+    aoGi.ReleaseResources(dummyDevice);
+    EXPECT_TRUE(!aoGi.IsAllocated() && aoGi.GetAllocatedBytes() == 0ull);
+    aoGi.Shutdown(dummyDevice);
+}
+
 } // namespace
 
 int main()
@@ -485,6 +532,7 @@ int main()
     TestBilateralUpsampleWeights();
     TestGgxPbrAndSpecularRoughnessAA();
     TestVramBudgetsAndHeadlessLifecycle();
+    TestGtaoPcssAndMetric3D();
 
     if (g_Failures != 0)
     {

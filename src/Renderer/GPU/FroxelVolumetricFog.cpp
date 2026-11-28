@@ -27,6 +27,7 @@ struct FroxelInjectGpuUniforms
     float densityParams[4];   // x = baseDensity, y = heightDensity, z = heightBaseZ, w = heightFalloff
     float temporalAndMisc[4]; // x = temporalWeight, y = lightCount, z = timeSec, w = ambientInt
     float orthoZAndFlags[4];  // x = nearZ, y = farZ, z = sunShadowValid, w = dungeonMode
+    float metricAndReproj[4]; // x = worldDepthRef, y = deltaDepth01, z = camMotionU, w = camMotionV
 };
 
 // Byte-exact match to FroxelAccumulateUniforms in shaders/froxel_fog.metal.
@@ -182,11 +183,15 @@ FroxelVolumetricFog::FroxelVolumetricFog()
     , m_historyWriteIndex(0u)
     , m_allocatedBytes(0ull)
     , m_lastTemporalWeight(0.0f)
+    , m_prevCam()
+    , m_prevWorldDepthRef(0.0f)
+    , m_hasPrevCamera(false)
     , m_initialized(false)
     , m_allocated(false)
     , m_hasValidHistory(false)
     , m_fallbackDepthCleared(false)
     , m_uploadedLightCount(0u)
+    , m_uploadedLightsValid(false)
     , m_lightUploadDirty(true)
 {
     m_froxelHistory[0] = nullptr;
@@ -446,6 +451,8 @@ bool FroxelVolumetricFog::EnsureAllocated(
     m_allocatedBytes = FroxelVolumetricFog_ComputeVramBytes(viewportWidth, viewportHeight, true);
     m_allocated = true;
     m_hasValidHistory = false; // Mandatory history reset after allocation/resize (ADR-006 §3 #2)
+    m_hasPrevCamera = false;
+    m_prevWorldDepthRef = 0.0f;
     return true;
 }
 
@@ -483,6 +490,8 @@ void FroxelVolumetricFog::ReleaseResources(SDL_GPUDevice *device)
     m_historyWriteIndex = 0u;
     m_allocatedBytes = 0ull;
     m_lastTemporalWeight = 0.0f;
+    m_prevWorldDepthRef = 0.0f;
+    m_hasPrevCamera = false;
     m_allocated = false;
     m_hasValidHistory = false;
 }
@@ -536,7 +545,9 @@ void FroxelVolumetricFog::Shutdown(SDL_GPUDevice *device)
     m_lightTransferBuffer = nullptr;
     m_fallbackDepthTex = nullptr;
     m_stagedLights.clear();
+    m_uploadedLights.clear();
     m_uploadedLightCount = 0u;
+    m_uploadedLightsValid = false;
     m_lightUploadDirty = true;
     m_fallbackDepthCleared = false;
     m_initialized = false;
@@ -546,10 +557,27 @@ void FroxelVolumetricFog::StagePointLights(const DioramaPointLight *lights, uint
 {
     const uint32_t clamped =
         (lights != nullptr) ? std::min(count, kDioramaMaxPointLights) : 0u;
-    m_stagedLights.resize(clamped);
+    m_stagedLights.clear();
     if (clamped > 0u)
     {
-        std::memcpy(m_stagedLights.data(), lights, clamped * sizeof(DioramaPointLight));
+        m_stagedLights.reserve(clamped);
+        for (uint32_t i = 0u; i < clamped; ++i)
+        {
+            if (lights[i].radius > 1e-3f && lights[i].intensity > 1e-4f)
+            {
+                m_stagedLights.push_back(lights[i]);
+            }
+        }
+    }
+    if (m_uploadedLightsValid && !m_lightUploadDirty &&
+        m_stagedLights.size() == m_uploadedLights.size() &&
+        (m_stagedLights.empty() ||
+         std::memcmp(
+             m_stagedLights.data(),
+             m_uploadedLights.data(),
+             m_stagedLights.size() * sizeof(DioramaPointLight)) == 0))
+    {
+        return;
     }
     m_lightUploadDirty = true;
 }
@@ -598,7 +626,9 @@ bool FroxelVolumetricFog::UploadStagedPointLights(SDL_GPUDevice *device, SDL_GPU
     (void)uploadBytes;
 #endif
 
+    m_uploadedLights = m_stagedLights;
     m_uploadedLightCount = count;
+    m_uploadedLightsValid = true;
     m_lightUploadDirty = false;
     return true;
 }
@@ -611,7 +641,8 @@ bool FroxelVolumetricFog::Execute(
     const DioramaOrthoCameraState &cam,
     uint32_t historyResetFlags,
     const DioramaFroxelFogSettings &settings,
-    float timeSeconds)
+    float timeSeconds,
+    float worldDepthRef)
 {
     if (!m_initialized || !m_allocated || device == nullptr || cmdBuf == nullptr ||
         !gbuffer.IsAllocated())
@@ -678,8 +709,25 @@ bool FroxelVolumetricFog::Execute(
 
     const float nearZ = float(cam.nearZ);
     const float farZ = (cam.farZ != cam.nearZ) ? float(cam.farZ) : (nearZ + 2048.0f);
+    const float zSpan = farZ - nearZ;
     const float sliceThicknessPx =
-        std::fabs(farZ - nearZ) / float(std::max(m_dims.depth, 1u));
+        std::fabs(zSpan) / float(std::max(m_dims.depth, 1u));
+
+    // Exact orthographic 3D temporal reprojection offsets for static world volume:
+    //   - camVelUV = currUV - prevUV for any static world point (immune to mobile sprite velocity)
+    //   - deltaDepth01 = (currRef - prevRef) / (farZ - nearZ) compensates worldDepthRef tile steps
+    //     so prevW = currW - deltaDepth01 maps to the exact same physical metric-3D slice.
+    glm::vec2 camVelUV(0.0f, 0.0f);
+    float deltaDepth01 = 0.0f;
+    if (temporalWeight > 0.0f && m_hasPrevCamera)
+    {
+        camVelUV = DioramaMotion_ComputePointVelocityUV(
+            m_prevCam, cam, glm::vec3(0.0f), glm::vec3(0.0f), false);
+        if (std::fabs(zSpan) > 1e-4f)
+        {
+            deltaDepth01 = (worldDepthRef - m_prevWorldDepthRef) / zSpan;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Pass 1: froxel_inject_cs (8x8x4)
@@ -743,6 +791,10 @@ bool FroxelVolumetricFog::Execute(
         u.orthoZAndFlags[1] = farZ;
         u.orthoZAndFlags[2] = sunShadowValid ? 1.0f : 0.0f;
         u.orthoZAndFlags[3] = settings.dungeonMode ? 1.0f : 0.0f;
+        u.metricAndReproj[0] = worldDepthRef;
+        u.metricAndReproj[1] = deltaDepth01;
+        u.metricAndReproj[2] = camVelUV.x;
+        u.metricAndReproj[3] = camVelUV.y;
         SDL_PushGPUComputeUniformData(cmdBuf, 0u, &u, uint32_t(sizeof(u)));
 
         SDL_DispatchGPUCompute(
@@ -833,11 +885,13 @@ bool FroxelVolumetricFog::Execute(
     }
 #else
     (void)shadowPass;
-    (void)cam;
     (void)timeSeconds;
     (void)readIdx;
 #endif
 
+    m_prevCam = cam;
+    m_prevWorldDepthRef = worldDepthRef;
+    m_hasPrevCamera = true;
     m_historyWriteIndex = writeIdx ^ 1u;
     m_hasValidHistory = true;
     return true;

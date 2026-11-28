@@ -138,7 +138,11 @@ public:
     bool IsReady() const { return m_initialized; }
     bool IsAllocated() const { return m_allocated; }
     bool HasValidHistory() const { return m_hasValidHistory; }
-    void InvalidateHistory() { m_hasValidHistory = false; }
+    void InvalidateHistory()
+    {
+        m_hasValidHistory = false;
+        m_hasPrevCamera = false;
+    }
 
     uint64_t GetAllocatedBytes() const { return m_allocated ? m_allocatedBytes : 0ull; }
     const DioramaFroxelGridDims &GetGridDims() const { return m_dims; }
@@ -164,7 +168,8 @@ public:
         const DioramaOrthoCameraState &cam,
         uint32_t historyResetFlags,
         const DioramaFroxelFogSettings &settings,
-        float timeSeconds);
+        float timeSeconds,
+        float worldDepthRef = 0.0f);
 
 private:
     SDL_GPUComputePipeline *m_injectPipeline;
@@ -186,12 +191,17 @@ private:
     uint32_t m_historyWriteIndex;
     uint64_t m_allocatedBytes;
     float m_lastTemporalWeight;
+    DioramaOrthoCameraState m_prevCam;
+    float m_prevWorldDepthRef;
+    bool m_hasPrevCamera;
     bool m_initialized;
     bool m_allocated;
     bool m_hasValidHistory;
     bool m_fallbackDepthCleared;
 
     std::vector<DioramaPointLight> m_stagedLights;
+    std::vector<DioramaPointLight> m_uploadedLights;
     uint32_t m_uploadedLightCount;
+    bool m_uploadedLightsValid;
     bool m_lightUploadDirty;
 };

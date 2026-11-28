@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <unordered_set>
 #include <vector>
 #include <SDL3/SDL_gpu.h>
 
@@ -124,8 +125,11 @@ private:
     bool m_lastNoDrawRoof;
 
     std::vector<DioramaChunkKey> m_visibleKeys;
+    std::vector<DioramaChunkKey> m_prevVisibleKeys;
     std::vector<DioramaChunkKey> m_pendingUploadKeys;
+    std::unordered_set<DioramaChunkKey, DioramaChunkKeyHash> m_pendingUploadSet;
     std::vector<DioramaGpuChunkDrawRef> m_activeDrawChunks;
+    bool m_activeDrawListDirty;
     uint32_t m_lastFrameDrawCalls;
     uint32_t m_lastFrameTriangles;
 };

@@ -87,8 +87,10 @@ static bool IsStaticLavaOrFireGraphic(uint16_t g)
 
 static bool IsStaticDoorOrArchGraphic(uint16_t g)
 {
-    return (g >= 0x0675u && g <= 0x06F6u) || (g >= 0x0824u && g <= 0x0875u) ||
-           (g >= 0x0057u && g <= 0x0065u) || (g >= 0x00C6u && g <= 0x00CDu);
+    // Authentic UO wooden/metal/barred doors and gates only.
+    // NOTE: 0x0057..0x0065 are solid castle stone walls/parapets and 0x00C6..0x00CD are
+    // solid rough stone walls/posts — never classify them as hollow doorway arch frames!
+    return (g >= 0x0675u && g <= 0x06F6u) || (g >= 0x0824u && g <= 0x0875u);
 }
 
 static bool IsStaticColumnGraphic(uint16_t g, const char *nameHint)
@@ -264,7 +266,7 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
             NameContainsICase(name, "brick"))
         {
             DioramaMaterialParams p =
-                MakeBaseParams(DioramaMaterialClass::Stone, 0.46f, 0.45f, 0.44f, 0.82f, 0.0f, 0.95f, 0.05f);
+                MakeBaseParams(DioramaMaterialClass::Stone, 0.46f, 0.45f, 0.44f, 0.82f, 0.0f, 0.98f, 0.05f);
             p.extrusionTemplate = DioramaExtrusionTemplate::TerrainQuad;
             return p;
         }
@@ -301,28 +303,36 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
     const bool isWet = ((f & kDioramaTileFlag_Wet) != 0ull) || IsStaticWaterGraphic(g) ||
                        NameContainsICase(name, "water");
     const bool isRoof = ((f & kDioramaTileFlag_Roof) != 0ull) || NameContainsICase(name, "roof") ||
-                        NameContainsICase(name, "shingle") || NameContainsICase(name, "thatch");
-    const bool isDoor = ((f & kDioramaTileFlag_Door) != 0ull) ||
-                        ((f & kDioramaTileFlag_Window) != 0ull) ||
-                        IsStaticDoorOrArchGraphic(g) || NameContainsICase(name, "door") ||
-                        NameContainsICase(name, "gate") || NameContainsICase(name, "arch") ||
-                        NameContainsICase(name, "window");
+                        NameContainsICase(name, "shingle") || NameContainsICase(name, "thatch") ||
+                        NameContainsICase(name, "gable");
+    const bool isWindow = ((f & kDioramaTileFlag_Window) != 0ull) ||
+                          NameContainsICase(name, "window");
     const bool isWall = ((f & kDioramaTileFlag_Wall) != 0ull) || NameContainsICase(name, "wall");
+    const bool hasExplicitDoorName =
+        NameContainsICase(name, "door") || NameContainsICase(name, "gate") ||
+        NameContainsICase(name, "arch");
+    const bool isDoor = ((f & kDioramaTileFlag_Door) != 0ull) ||
+                        (isWindow && !isWall) ||
+                        (!isWall && IsStaticDoorOrArchGraphic(g)) ||
+                        hasExplicitDoorName;
     const bool isFoliage = ((f & kDioramaTileFlag_Foliage) != 0ull) ||
                            NameContainsICase(name, "tree") || NameContainsICase(name, "foliage") ||
                            NameContainsICase(name, "leaves") || NameContainsICase(name, "bush");
     const bool isBridgeOrStair = ((f & kDioramaTileFlag_Bridge) != 0ull) ||
                                  ((f & kDioramaTileFlag_StairBack) != 0ull) ||
                                  ((f & kDioramaTileFlag_StairRight) != 0ull);
-    const bool isEmissiveFire = ((f & kDioramaTileFlag_LightSource) != 0ull) ||
-                                ((f & kDioramaTileFlag_Damaging) != 0ull) ||
-                                IsStaticLavaOrFireGraphic(g) || NameContainsICase(name, "lava") ||
-                                NameContainsICase(name, "fire") || NameContainsICase(name, "flame") ||
-                                NameContainsICase(name, "brazier") ||
-                                NameContainsICase(name, "torch") ||
-                                NameContainsICase(name, "lantern") ||
-                                NameContainsICase(name, "candle") ||
-                                NameContainsICase(name, "forge");
+    // Architectural windows and windowed walls carry UO's TileFlag::LightSource so the classic
+    // client emits window light shafts, NOT because the masonry itself is glowing lava/fire.
+    const bool isEmissiveFire =
+        (((f & kDioramaTileFlag_LightSource) != 0ull) && !isWall && !isDoor && !isRoof && !isWindow) ||
+        ((f & kDioramaTileFlag_Damaging) != 0ull) ||
+        IsStaticLavaOrFireGraphic(g) || NameContainsICase(name, "lava") ||
+        NameContainsICase(name, "fire") || NameContainsICase(name, "flame") ||
+        NameContainsICase(name, "brazier") ||
+        NameContainsICase(name, "torch") ||
+        NameContainsICase(name, "lantern") ||
+        NameContainsICase(name, "candle") ||
+        NameContainsICase(name, "forge");
 
     if (isEmissiveFire)
     {
@@ -496,7 +506,7 @@ DioramaMaterialParams DioramaMaterialTable_Classify(const DioramaTileDescriptor 
     // Generic fallback static / multi component
     DioramaMaterialParams p =
         MakeBaseParams(DioramaMaterialClass::Stone, 0.50f, 0.48f, 0.45f, 0.80f, 0.0f, 0.95f, 0.0f);
-    p.castsShadow = (desc.height > 3u);
+    p.castsShadow = (desc.height > 2u);
     if (isFlatFloor)
     {
         p.extrusionTemplate = DioramaExtrusionTemplate::FlatFloorDecal;

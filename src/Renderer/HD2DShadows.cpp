@@ -275,7 +275,7 @@ static bool EnsureShadowGpuResourcesReady()
         "{\n"
         "    if (uPassMode == 0)\n"
         "    {\n"
-        "        // Stencil-masked directional shadow silhouette (uniform density inside mask)\n"
+        "        // Soft-feathered directional shadow silhouette (stencil-once prevents double-darkening)\n"
         "        float ex = vLocal.x;\n"
         "        float ey = (vLocal.y - 0.5) * 2.0;\n"
         "        float d2 = ex * ex + ey * ey;\n"
@@ -283,7 +283,13 @@ static bool EnsureShadowGpuResourcesReady()
         "        {\n"
         "            discard;\n"
         "        }\n"
-        "        float alpha = sanitize01(vParams.a);\n"
+        "        float radialSoft = 1.0 - smoothstep(0.30, 1.0, d2);\n"
+        "        float tipFade = 1.0 - smoothstep(0.55, 1.0, vLocal.y) * 0.45;\n"
+        "        float alpha = sanitize01(vParams.a * radialSoft * tipFade);\n"
+        "        if (alpha <= 0.002)\n"
+        "        {\n"
+        "            discard;\n"
+        "        }\n"
         "        xuo_fragColor = vec4(vParams.rgb, alpha);\n"
         "    }\n"
         "    else\n"
@@ -983,17 +989,21 @@ HD2DSunAndRimState HD2DShadows_ComputeSunAndRim(const HD2DShadowContext &ctx)
     out.isNight = isNight;
 
     // 1. Directional sun/moon vector + projected shadow direction & length
+    // Sun arcs across the Northern sky (sunDir.y < 0) from East/NE (morning) to West/NW
+    // (afternoon/dusk) so both Tier B 3D PCSS shadows and Pass 1b mobile shadows project
+    // diagonally forward (+Y South-West / South-East) across visible courtyards, roads & grass
+    // instead of hiding behind building roofs.
     float sunElevationFactor = 0.5f;
     if (isDungeon)
     {
-        out.sunDir[0] = -0.45f;
-        out.sunDir[1] = -0.45f;
+        out.sunDir[0] = -0.48f;
+        out.sunDir[1] = -0.42f;
         out.sunDir[2] = 0.77f;
         Normalize3(out.sunDir);
-        out.shadowDir[0] = 0.75f;
-        out.shadowDir[1] = -0.42f;
+        out.shadowDir[0] = 0.76f;
+        out.shadowDir[1] = 0.44f;
         Normalize2(out.shadowDir);
-        out.shadowLengthScale = 0.36f;
+        out.shadowLengthScale = 0.40f;
         sunElevationFactor = 0.80f;
     }
     else if (isNight)
@@ -1002,13 +1012,13 @@ HD2DSunAndRimState HD2DShadows_ComputeSunAndRim(const HD2DShadowContext &ctx)
         const float nightT = ClampF(nightHours / 10.0f, 0.0f, 1.0f);
         const float azAngle = LerpF(0.45f, 2.65f, nightT);
         out.sunDir[0] = cosf(azAngle) * 0.72f;
-        out.sunDir[1] = -0.45f;
-        out.sunDir[2] = 0.52f;
+        out.sunDir[1] = -0.42f;
+        out.sunDir[2] = 0.54f;
         Normalize3(out.sunDir);
         out.shadowDir[0] = -out.sunDir[0];
-        out.shadowDir[1] = -0.38f;
+        out.shadowDir[1] = ClampF(-out.sunDir[1] * 0.78f, 0.28f, 0.48f);
         Normalize2(out.shadowDir);
-        out.shadowLengthScale = 0.65f;
+        out.shadowLengthScale = 0.66f;
         sunElevationFactor = 0.45f;
     }
     else
@@ -1016,17 +1026,17 @@ HD2DSunAndRimState HD2DShadows_ComputeSunAndRim(const HD2DShadowContext &ctx)
         const float dayT = ClampF((timeHours - 5.5f) / 14.0f, 0.0f, 1.0f);
         const float azAngle = LerpF(0.25f, 2.85f, dayT);
         const float sinAz = ClampF(sinf(azAngle), 0.0f, 1.0f);
-        out.sunDir[0] = cosf(azAngle) * 0.85f;
-        out.sunDir[1] = -0.35f - 0.35f * sinAz;
-        out.sunDir[2] = 0.34f + 0.34f * sinAz;
+        out.sunDir[0] = cosf(azAngle) * 0.86f;
+        out.sunDir[1] = -0.38f - 0.16f * sinAz;
+        out.sunDir[2] = 0.42f + 0.26f * sinAz;
         Normalize3(out.sunDir);
 
         out.shadowDir[0] = -out.sunDir[0];
-        out.shadowDir[1] = ClampF(out.sunDir[1] * 0.65f, -0.58f, -0.22f);
+        out.shadowDir[1] = ClampF(-out.sunDir[1] * 0.75f, 0.26f, 0.52f);
         Normalize2(out.shadowDir);
 
-        // Longer dramatic golden-hour shadows at dawn/dusk; tighter shadows at high noon.
-        out.shadowLengthScale = LerpF(0.92f, 0.48f, sinAz);
+        // Dramatic golden-hour shadows at dawn/dusk; balanced crisp shadows around midday.
+        out.shadowLengthScale = LerpF(0.88f, 0.54f, sinAz);
         sunElevationFactor = sinAz;
     }
 
@@ -1036,24 +1046,24 @@ HD2DSunAndRimState HD2DShadows_ComputeSunAndRim(const HD2DShadowContext &ctx)
         out.shadowTint[0] = 0.02f;
         out.shadowTint[1] = 0.03f;
         out.shadowTint[2] = 0.06f;
-        out.shadowOpacity = isDungeon ? 0.30f : (isNight ? 0.34f : 0.48f);
+        out.shadowOpacity = isDungeon ? 0.30f : (isNight ? 0.34f : 0.44f);
 
         out.contactAoTint[0] = 0.01f;
         out.contactAoTint[1] = 0.01f;
         out.contactAoTint[2] = 0.02f;
-        out.contactAoOpacity = isDungeon ? 0.60f : 0.52f;
+        out.contactAoOpacity = isDungeon ? 0.64f : 0.58f;
     }
     else
     {
         out.shadowTint[0] = 0.05f;
         out.shadowTint[1] = 0.06f;
         out.shadowTint[2] = 0.11f;
-        out.shadowOpacity = isDungeon ? 0.24f : (isNight ? 0.28f : 0.40f);
+        out.shadowOpacity = isDungeon ? 0.24f : (isNight ? 0.28f : 0.36f);
 
         out.contactAoTint[0] = 0.02f;
         out.contactAoTint[1] = 0.02f;
         out.contactAoTint[2] = 0.03f;
-        out.contactAoOpacity = isDungeon ? 0.52f : 0.44f;
+        out.contactAoOpacity = isDungeon ? 0.56f : 0.50f;
     }
 
     // 3. Ambient-temperature silhouette rim lighting (Octopath Traveler II diorama separation)
@@ -1204,6 +1214,17 @@ HD2DShadowBatchCounts HD2DShadows_BuildBatches(
             continue;
         }
 
+        // In Tier B Diorama mode, real 2048x2048 metric-3D PCSS shadow maps + GTAO handle
+        // all static buildings, walls, roofs, props, and trees — NEVER stamp fake 2D Pass 1b
+        // elliptical blobs on static architecture or trees! Keep ONLY grounded mobiles
+        // (Elijah, NPCs, creatures) and subtle contact AO under dynamic ground items.
+        if (ctx.tierBActive &&
+            (c.kind == HD2DShadowCasterKind_Static || c.kind == HD2DShadowCasterKind_TreeFoliage))
+        {
+            ++counts.skippedFlags;
+            continue;
+        }
+
         if (staticFilter != nullptr && c.kind != HD2DShadowCasterKind_Mobile)
         {
             if (!staticFilter(c.spriteId, c.kind))
@@ -1255,9 +1276,8 @@ HD2DShadowBatchCounts HD2DShadows_BuildBatches(
         const float baseX = (c.worldX - c.worldY) * 22.0f - float(ctx.windowDrawOffsetX);
         const float fracDX = c.worldX - float(tileX);
         const float fracDY = c.worldY - float(tileY);
-        // Keep footBiasY tight (0..2 px) so shadow bases & Contact AO stay anchored inside
-        // the 44x44 isometric tile diamond without 45-degree South-edge clipping.
-        const float footBiasY = (c.kind == HD2DShadowCasterKind_Mobile) ? 2.0f : 0.0f;
+        // Anchor mobile contact AO & shadow base squarely under character boots/robe hem.
+        const float footBiasY = (c.kind == HD2DShadowCasterKind_Mobile) ? 4.0f : 0.0f;
         const float baseY = surfCenterY + (fracDX + fracDY) * 22.0f + footBiasY;
 
         if (doCull &&
@@ -1269,71 +1289,88 @@ HD2DShadowBatchCounts HD2DShadows_BuildBatches(
         const float baseDepth = HD2DPassHost_ComputePass1bDepth(
             tileX, tileY, ctx.worldDepthRef, surf->maxPass1aPriorityZ);
 
-        // Helper: if a South-reaching vertex crosses outside the 44x44 tile diamond onto a
-        // same-level South/SE/SW Pass 1a neighbor (|refZ - neighborZ| <= 12), match that
-        // neighbor's Pass 1b depth so feet/trunks never clip along the 45-degree diamond seam.
-        auto resolveSouthOverlayDepth = [&](float px, float py) -> float {
+        // Resolves exact Pass 1b depth for any point landing on a same-level neighbor floor
+        // tile (|refZ - neighborZ| <= 12), capped to +2.02 diagonals so forward-diagonal
+        // shadows glide smoothly over South/SE/SW tile seams while still staying strictly
+        // behind overhanging +20 Z balconies (+4.20 diagonals at the same screen pixel).
+        auto resolveSameLevelGroundDepth = [&](float px, float py) -> float {
             const float dxC = px - tileCenterX;
             const float dyC = py - surfCenterY;
-            if (dyC <= 0.0f || (fabsf(dxC) + dyC) <= 20.0f)
+            const float dTileX = (dxC + dyC) / 44.0f;
+            const float dTileY = (dyC - dxC) / 44.0f;
+            const int16_t nx = int16_t(int(tileX) + int(floorf(dTileX + 0.5f)));
+            const int16_t ny = int16_t(int(tileY) + int(floorf(dTileY + 0.5f)));
+            if (nx + ny <= tileX + tileY)
             {
                 return baseDepth;
-            }
-            int16_t nx = tileX;
-            int16_t ny = tileY;
-            if (dyC > 20.0f && fabsf(dxC) < 12.0f)
-            {
-                nx = int16_t(tileX + 1);
-                ny = int16_t(tileY + 1);
-            }
-            else if (dxC >= 0.0f)
-            {
-                nx = int16_t(tileX + 1);
-            }
-            else
-            {
-                ny = int16_t(tileY + 1);
             }
             const HD2DPass1aSurface *nSurf = surfaceLookup(nx, ny, refZ);
             if (nSurf != nullptr && abs(refZInt - int(nSurf->surfaceZ)) <= kMaxSurfaceZDelta)
             {
                 const float nDepth = HD2DPassHost_ComputePass1bDepth(
                     nx, ny, ctx.worldDepthRef, nSurf->maxPass1aPriorityZ);
-                return (nDepth > baseDepth) ? nDepth : baseDepth;
+                const float maxAllowed = baseDepth + 2.02f;
+                const float clampedDepth = (nDepth < maxAllowed) ? nDepth : maxAllowed;
+                return (clampedDepth > baseDepth) ? clampedDepth : baseDepth;
             }
             return baseDepth;
         };
 
         ++counts.acceptedCasters;
 
-        // 1. Batched directional shadow quad
-        if (emitDir && counts.directionalVertices + 6u <= maxDirVerts)
+        // 1. Batched soft-feathered directional shadow quad
+        //    In Tier B, emit directional Pass 1b shadows ONLY for mobiles (items get Contact AO only).
+        const bool wantDirForCaster =
+            emitDir && (!ctx.tierBActive || c.kind == HD2DShadowCasterKind_Mobile);
+        if (wantDirForCaster && counts.directionalVertices + 6u <= maxDirVerts)
         {
-            float baseHalfW = 14.0f;
-            float tipScale = 0.82f;
+            float baseHalfW = 12.0f;
+            float tipScale = 0.65f;
+            float lenMul = 0.80f;
+            float minLen = 12.0f;
+            float maxLen = 74.0f;
+            float dirOpacityMul = 0.86f;
             if (c.kind == HD2DShadowCasterKind_Mobile)
             {
-                baseHalfW = ClampF(c.halfWidth * 0.56f, 8.0f, 18.0f);
-                tipScale = 0.80f;
+                baseHalfW = ClampF(c.halfWidth * 0.64f, 10.0f, 15.5f);
+                tipScale = 0.55f;
+                lenMul = 0.92f;
+                minLen = 22.0f;
+                maxLen = 58.0f;
+                dirOpacityMul = 0.94f;
             }
             else if (c.kind == HD2DShadowCasterKind_TreeFoliage)
             {
-                baseHalfW = ClampF(c.halfWidth * 0.64f, 13.0f, 30.0f);
-                tipScale = 1.15f;
+                // Graceful tapered foliage shadow in Tier A (never giant bloated oval balloons).
+                baseHalfW = ClampF(c.halfWidth * 0.34f, 9.0f, 18.0f);
+                tipScale = 0.62f;
+                lenMul = 0.62f;
+                minLen = 14.0f;
+                maxLen = 62.0f;
+                dirOpacityMul = 0.72f;
             }
             else if (c.kind == HD2DShadowCasterKind_Item)
             {
-                baseHalfW = ClampF(c.halfWidth * 0.48f, 7.0f, 14.0f);
-                tipScale = 0.84f;
+                baseHalfW = ClampF(c.halfWidth * 0.44f, 6.5f, 12.5f);
+                tipScale = 0.72f;
+                lenMul = 0.75f;
+                minLen = 10.0f;
+                maxLen = 42.0f;
+                dirOpacityMul = 0.80f;
             }
             else
             {
-                baseHalfW = ClampF(c.halfWidth * 0.54f, 9.0f, 22.0f);
-                tipScale = 0.88f;
+                baseHalfW = ClampF(c.halfWidth * 0.44f, 8.0f, 17.5f);
+                tipScale = 0.68f;
+                lenMul = 0.80f;
+                minLen = 12.0f;
+                maxLen = 74.0f;
+                dirOpacityMul = 0.86f;
             }
 
             const float tipHalfW = baseHalfW * tipScale;
-            const float rawLen = ClampF(c.height * sunState.shadowLengthScale, 12.0f, 110.0f);
+            const float rawLen =
+                ClampF(c.height * sunState.shadowLengthScale * lenMul, minLen, maxLen);
 
             // Ray-clamp shadow length against matching Pass 1a floor surfaces (|refZ - surfZ| <= 12)
             // so shadows cast from elevated balconies NEVER spill over ledges onto lower ground.
@@ -1378,39 +1415,47 @@ HD2DShadowBatchCounts HD2DShadows_BuildBatches(
                 const float tipX = baseX + dxScr;
                 const float tipY = baseY + dyScr;
 
-                // Keep Northward shadow quad depth at baseDepth so fragments pass GL_LEQUAL
-                // cleanly across piecewise-constant Pass 1a floors on (tileX, tileY) and
-                // Northward same-level tiles without sawtooth clipping, while still failing
-                // against overhanging +20 Z balconies (z >= baseDepth + 0.20).
-                // For any base corner slightly crossing a same-level South diamond seam,
-                // lift that base corner cleanly to the same-level South Pass 1b depth.
                 const float blX = baseX - perpX * baseHalfW;
                 const float blY = baseY - perpY * baseHalfW;
                 const float brX = baseX + perpX * baseHalfW;
                 const float brY = baseY + perpY * baseHalfW;
-                const float blDepth = resolveSouthOverlayDepth(blX, blY);
-                const float brDepth = resolveSouthOverlayDepth(brX, brY);
+                const float tlX = tipX - perpX * tipHalfW;
+                const float tlY = tipY - perpY * tipHalfW;
+                const float trX = tipX + perpX * tipHalfW;
+                const float trY = tipY + perpY * tipHalfW;
+
+                float quadDepth = baseDepth;
+                const float dSamples[5] = {
+                    resolveSameLevelGroundDepth(blX, blY),
+                    resolveSameLevelGroundDepth(brX, brY),
+                    resolveSameLevelGroundDepth(baseX + dxScr * 0.5f, baseY + dyScr * 0.5f),
+                    resolveSameLevelGroundDepth(tlX, tlY),
+                    resolveSameLevelGroundDepth(trX, trY),
+                };
+                for (int ds = 0; ds < 5; ++ds)
+                {
+                    if (dSamples[ds] > quadDepth)
+                    {
+                        quadDepth = dSamples[ds];
+                    }
+                }
 
                 const float sr = sunState.shadowTint[0];
                 const float sg = sunState.shadowTint[1];
                 const float sb = sunState.shadowTint[2];
-                const float sa = sunState.shadowOpacity;
+                const float sa = ClampF(sunState.shadowOpacity * dirOpacityMul, 0.0f, 0.72f);
 
                 const HD2DShadowVertex vBL = {
-                    { blX, blY, blDepth }, { -1.0f, 0.0f }, { sr, sg, sb, sa }
+                    { blX, blY, quadDepth }, { -1.0f, 0.0f }, { sr, sg, sb, sa }
                 };
                 const HD2DShadowVertex vBR = {
-                    { brX, brY, brDepth }, { 1.0f, 0.0f }, { sr, sg, sb, sa }
+                    { brX, brY, quadDepth }, { 1.0f, 0.0f }, { sr, sg, sb, sa }
                 };
                 const HD2DShadowVertex vTL = {
-                    { tipX - perpX * tipHalfW, tipY - perpY * tipHalfW, baseDepth },
-                    { -1.0f, 1.0f },
-                    { sr, sg, sb, sa }
+                    { tlX, tlY, quadDepth }, { -1.0f, 1.0f }, { sr, sg, sb, sa }
                 };
                 const HD2DShadowVertex vTR = {
-                    { tipX + perpX * tipHalfW, tipY + perpY * tipHalfW, baseDepth },
-                    { 1.0f, 1.0f },
-                    { sr, sg, sb, sa }
+                    { trX, trY, quadDepth }, { 1.0f, 1.0f }, { sr, sg, sb, sa }
                 };
 
                 const size_t idx = counts.directionalVertices;
@@ -1428,41 +1473,53 @@ HD2DShadowBatchCounts HD2DShadows_BuildBatches(
         if (emitAo && counts.contactAoVertices + 6u <= maxAoVerts)
         {
             float rx = 14.0f;
-            float kindOpacityMul = 0.88f;
+            float kindOpacityMul = 0.82f;
             if (c.kind == HD2DShadowCasterKind_Mobile)
             {
-                rx = ClampF(c.halfWidth * 0.55f, 9.0f, 15.0f);
-                kindOpacityMul = 1.00f;
+                // Unmistakable, grounded soft contact ellipse right under Elijah & NPCs' feet.
+                rx = ClampF(c.halfWidth * 0.95f, 14.0f, 21.0f);
+                kindOpacityMul = 1.24f;
             }
             else if (c.kind == HD2DShadowCasterKind_Item)
             {
-                rx = ClampF(c.halfWidth * 0.45f, 7.0f, 12.0f);
-                kindOpacityMul = 0.72f;
+                rx = ClampF(c.halfWidth * 0.50f, 7.5f, 13.0f);
+                kindOpacityMul = 0.74f;
             }
             else
             {
-                rx = ClampF(c.halfWidth * 0.52f, 10.0f, 17.0f);
-                kindOpacityMul = 0.88f;
+                rx = ClampF(c.halfWidth * 0.46f, 9.5f, 16.0f);
+                kindOpacityMul = 0.82f;
             }
-            const float ry = rx * 0.50f;
+            const float ry = rx * 0.48f;
             const float ar = sunState.contactAoTint[0];
             const float ag = sunState.contactAoTint[1];
             const float ab = sunState.contactAoTint[2];
-            const float aa = ClampF(sunState.contactAoOpacity * kindOpacityMul, 0.0f, 0.75f);
+            const float aa = ClampF(sunState.contactAoOpacity * kindOpacityMul, 0.0f, 0.76f);
 
-            const float aoDepthBL = resolveSouthOverlayDepth(baseX - rx, baseY + ry);
-            const float aoDepthBR = resolveSouthOverlayDepth(baseX + rx, baseY + ry);
+            float aoDepth = baseDepth;
+            const float aoSamples[3] = {
+                resolveSameLevelGroundDepth(baseX - rx, baseY + ry),
+                resolveSameLevelGroundDepth(baseX + rx, baseY + ry),
+                resolveSameLevelGroundDepth(baseX, baseY + ry),
+            };
+            for (int as = 0; as < 3; ++as)
+            {
+                if (aoSamples[as] > aoDepth)
+                {
+                    aoDepth = aoSamples[as];
+                }
+            }
 
-            const HD2DShadowVertex aTL = { { baseX - rx, baseY - ry, baseDepth },
+            const HD2DShadowVertex aTL = { { baseX - rx, baseY - ry, aoDepth },
                                            { -1.0f, -1.0f },
                                            { ar, ag, ab, aa } };
-            const HD2DShadowVertex aTR = { { baseX + rx, baseY - ry, baseDepth },
+            const HD2DShadowVertex aTR = { { baseX + rx, baseY - ry, aoDepth },
                                            { 1.0f, -1.0f },
                                            { ar, ag, ab, aa } };
-            const HD2DShadowVertex aBL = { { baseX - rx, baseY + ry, aoDepthBL },
+            const HD2DShadowVertex aBL = { { baseX - rx, baseY + ry, aoDepth },
                                            { -1.0f, 1.0f },
                                            { ar, ag, ab, aa } };
-            const HD2DShadowVertex aBR = { { baseX + rx, baseY + ry, aoDepthBR },
+            const HD2DShadowVertex aBR = { { baseX + rx, baseY + ry, aoDepth },
                                            { 1.0f, 1.0f },
                                            { ar, ag, ab, aa } };
 

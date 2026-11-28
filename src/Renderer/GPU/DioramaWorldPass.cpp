@@ -3,6 +3,7 @@
 #include "DioramaWorldPass.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <glm/gtc/type_ptr.hpp>
 #include <utility>
@@ -22,6 +23,8 @@ struct DioramaChunkGpuBuffers
     SDL_GPUBuffer *ib = nullptr;
     uint32_t vbBytes = 0u;
     uint32_t ibBytes = 0u;
+    uint32_t vbCapacity = 0u;
+    uint32_t ibCapacity = 0u;
     uint32_t vertexCount = 0u;
     uint32_t opaqueIndexCount = 0u;
     uint32_t shadowProxyIndexOffset = 0u;
@@ -62,6 +65,7 @@ DioramaWorldPass::DioramaWorldPass()
     , m_lastMapIndex(-1)
     , m_lastMaxDrawZ(127)
     , m_lastNoDrawRoof(false)
+    , m_activeDrawListDirty(true)
     , m_lastFrameDrawCalls(0u)
     , m_lastFrameTriangles(0u)
 {
@@ -96,6 +100,7 @@ void DioramaWorldPass::ReleaseChunkGpuBuffers(DioramaCachedChunk &chunk)
     // Clear active draw refs whenever any underlying GPU buffer is released so
     // GetActiveDrawChunks() can never expose a dangling SDL_GPUBuffer* handle.
     m_activeDrawChunks.clear();
+    m_activeDrawListDirty = true;
 
     DioramaChunkGpuBuffers *gpu = static_cast<DioramaChunkGpuBuffers *>(chunk.gpuUserHandle);
     if (gpu == nullptr)
@@ -306,8 +311,11 @@ void DioramaWorldPass::ReleaseAllResources(SDL_GPUDevice *device)
     }
     m_cache.ReleaseAll();
     m_visibleKeys.clear();
+    m_prevVisibleKeys.clear();
     m_pendingUploadKeys.clear();
+    m_pendingUploadSet.clear();
     m_activeDrawChunks.clear();
+    m_activeDrawListDirty = true;
     m_lastMapIndex = -1;
     m_lastMaxDrawZ = 127;
     m_lastNoDrawRoof = false;
@@ -359,16 +367,20 @@ void DioramaWorldPass::BeginVisibleChunkSet(uint8_t mapIndex, int32_t maxDrawZ, 
     {
         m_cache.InvalidateMap(static_cast<uint8_t>(m_lastMapIndex));
         m_pendingUploadKeys.clear();
+        m_pendingUploadSet.clear();
+        m_activeDrawChunks.clear();
+        m_activeDrawListDirty = true;
     }
     if (maxDrawZ != m_lastMaxDrawZ || noDrawRoof != m_lastNoDrawRoof)
     {
         m_cache.MarkDirtyForCutaway(maxDrawZ, noDrawRoof);
+        m_activeDrawListDirty = true;
     }
     m_lastMapIndex = int32_t(mapIndex);
     m_lastMaxDrawZ = maxDrawZ;
     m_lastNoDrawRoof = noDrawRoof;
+    m_prevVisibleKeys.swap(m_visibleKeys);
     m_visibleKeys.clear();
-    m_activeDrawChunks.clear();
 }
 
 bool DioramaWorldPass::NeedsChunkBuild(const DioramaChunkKey &key, uint32_t contentSignature)
@@ -388,7 +400,10 @@ bool DioramaWorldPass::NeedsChunkBuild(const DioramaChunkKey &key, uint32_t cont
     m_visibleKeys.push_back(key);
     if (!entry->gpuUploaded && !entry->mesh.vertices.empty() && !entry->mesh.indices.empty())
     {
-        m_pendingUploadKeys.push_back(key);
+        if (m_pendingUploadSet.insert(key).second)
+        {
+            m_pendingUploadKeys.push_back(key);
+        }
     }
     return false;
 }
@@ -404,35 +419,19 @@ void DioramaWorldPass::SubmitChunk(const DioramaChunkInput &input)
         m_visibleKeys.push_back(input.key);
         if (!entry->mesh.vertices.empty() && !entry->mesh.indices.empty())
         {
-            m_pendingUploadKeys.push_back(input.key);
+            if (m_pendingUploadSet.insert(input.key).second)
+            {
+                m_pendingUploadKeys.push_back(input.key);
+            }
         }
     }
 }
 
 void DioramaWorldPass::EndVisibleChunkSet()
 {
-    // Deduplicate pending upload keys so each dirty chunk uploads once per frame.
-    if (m_pendingUploadKeys.size() > 1u)
+    if (!m_activeDrawListDirty && m_visibleKeys != m_prevVisibleKeys)
     {
-        std::vector<DioramaChunkKey> uniqueKeys;
-        uniqueKeys.reserve(m_pendingUploadKeys.size());
-        for (size_t i = 0u; i < m_pendingUploadKeys.size(); ++i)
-        {
-            bool dup = false;
-            for (size_t j = 0u; j < uniqueKeys.size(); ++j)
-            {
-                if (uniqueKeys[j] == m_pendingUploadKeys[i])
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup)
-            {
-                uniqueKeys.push_back(m_pendingUploadKeys[i]);
-            }
-        }
-        m_pendingUploadKeys.swap(uniqueKeys);
+        m_activeDrawListDirty = true;
     }
 }
 
@@ -440,7 +439,9 @@ void DioramaWorldPass::InvalidateMap(uint8_t mapIndex)
 {
     m_cache.InvalidateMap(mapIndex);
     m_pendingUploadKeys.clear();
+    m_pendingUploadSet.clear();
     m_activeDrawChunks.clear();
+    m_activeDrawListDirty = true;
 }
 
 void DioramaWorldPass::InvalidateAllChunks()
@@ -540,6 +541,7 @@ uint32_t DioramaWorldPass::UploadDirtyChunks(SDL_GPUDevice *device, SDL_GPUCopyP
     }
 
     m_pendingUploadKeys.clear();
+    m_pendingUploadSet.clear();
     if (items.empty() || totalStagingBytes == 0u)
     {
         return 0u;
@@ -578,6 +580,45 @@ uint32_t DioramaWorldPass::UploadDirtyChunks(SDL_GPUDevice *device, SDL_GPUCopyP
         DioramaCachedChunk *entry = m_cache.FindAndTouch(item.key, m_frameIndex);
         if (entry == nullptr)
         {
+            continue;
+        }
+
+        DioramaChunkGpuBuffers *existingGpu =
+            static_cast<DioramaChunkGpuBuffers *>(entry->gpuUserHandle);
+        if (existingGpu != nullptr && existingGpu->vb != nullptr && existingGpu->ib != nullptr &&
+            existingGpu->vbCapacity >= item.vbBytes && existingGpu->ibCapacity >= item.ibBytes)
+        {
+            SDL_GPUTransferBufferLocation vbSrc = {};
+            vbSrc.transfer_buffer = m_transferBuffer;
+            vbSrc.offset = item.vbOffset;
+            SDL_GPUBufferRegion vbDst = {};
+            vbDst.buffer = existingGpu->vb;
+            vbDst.offset = 0u;
+            vbDst.size = item.vbBytes;
+            SDL_UploadToGPUBuffer(copyPass, &vbSrc, &vbDst, true);
+
+            SDL_GPUTransferBufferLocation ibSrc = {};
+            ibSrc.transfer_buffer = m_transferBuffer;
+            ibSrc.offset = item.ibOffset;
+            SDL_GPUBufferRegion ibDst = {};
+            ibDst.buffer = existingGpu->ib;
+            ibDst.offset = 0u;
+            ibDst.size = item.ibBytes;
+            SDL_UploadToGPUBuffer(copyPass, &ibSrc, &ibDst, true);
+
+            existingGpu->vbBytes = item.vbBytes;
+            existingGpu->ibBytes = item.ibBytes;
+            existingGpu->vertexCount = static_cast<uint32_t>(entry->mesh.vertices.size());
+            existingGpu->opaqueIndexCount = entry->mesh.opaqueIndexCount;
+            existingGpu->shadowProxyIndexOffset = entry->mesh.shadowProxyIndexOffset;
+            existingGpu->shadowProxyIndexCount = entry->mesh.shadowProxyIndexCount;
+
+            m_cache.SetChunkGpuState(
+                item.key,
+                existingGpu,
+                uint64_t(existingGpu->vbCapacity) + uint64_t(existingGpu->ibCapacity),
+                true);
+            ++uploadedCount;
             continue;
         }
 
@@ -635,6 +676,8 @@ uint32_t DioramaWorldPass::UploadDirtyChunks(SDL_GPUDevice *device, SDL_GPUCopyP
         gpu->ib = ib;
         gpu->vbBytes = item.vbBytes;
         gpu->ibBytes = item.ibBytes;
+        gpu->vbCapacity = item.vbBytes;
+        gpu->ibCapacity = item.ibBytes;
         gpu->vertexCount = static_cast<uint32_t>(entry->mesh.vertices.size());
         gpu->opaqueIndexCount = entry->mesh.opaqueIndexCount;
         gpu->shadowProxyIndexOffset = entry->mesh.shadowProxyIndexOffset;
@@ -645,6 +688,10 @@ uint32_t DioramaWorldPass::UploadDirtyChunks(SDL_GPUDevice *device, SDL_GPUCopyP
         ++uploadedCount;
     }
 
+    if (uploadedCount > 0u)
+    {
+        m_activeDrawListDirty = true;
+    }
     return uploadedCount;
 #else
     uint32_t uploadedCount = 0u;
@@ -659,6 +706,10 @@ uint32_t DioramaWorldPass::UploadDirtyChunks(SDL_GPUDevice *device, SDL_GPUCopyP
         m_cache.SetChunkGpuState(
             item.key, nullptr, uint64_t(item.vbBytes) + uint64_t(item.ibBytes), true);
         ++uploadedCount;
+    }
+    if (uploadedCount > 0u)
+    {
+        m_activeDrawListDirty = true;
     }
     return uploadedCount;
 #endif
@@ -700,11 +751,15 @@ void DioramaWorldPass::RebuildActiveDrawList()
         ref.aabbMax[2] = entry->mesh.aabbMax[2];
         m_activeDrawChunks.push_back(ref);
     }
+    m_activeDrawListDirty = false;
 }
 
 void DioramaWorldPass::RefreshActiveDrawList()
 {
-    RebuildActiveDrawList();
+    if (m_activeDrawListDirty)
+    {
+        RebuildActiveDrawList();
+    }
 }
 
 bool DioramaWorldPass::Execute(
@@ -717,7 +772,6 @@ bool DioramaWorldPass::Execute(
 {
     m_lastFrameDrawCalls = 0u;
     m_lastFrameTriangles = 0u;
-    m_activeDrawChunks.clear();
 
     if (!m_initialized || device == nullptr || cmdBuf == nullptr || !gbuffer.IsAllocated())
     {
@@ -750,7 +804,10 @@ bool DioramaWorldPass::Execute(
         }
     }
 
-    RebuildActiveDrawList();
+    if (m_activeDrawListDirty)
+    {
+        RebuildActiveDrawList();
+    }
 
     SDL_GPUColorTargetInfo colorTargets[kDioramaGBufferGeometryMrtCount] = {};
     const uint32_t colorCount = gbuffer.FillGeometryColorTargets(colorTargets, true);
@@ -799,9 +856,48 @@ bool DioramaWorldPass::Execute(
         fu.timeAndTuning[3] = 0.0f;
         SDL_PushGPUFragmentUniformData(cmdBuf, 0u, &fu, uint32_t(sizeof(fu)));
 
+        // Compute world-pixel orthographic camera frustum bounds matching
+        // DioramaMotion_BuildOrthoViewProj(cam) so off-screen shadow-margin chunks
+        // stay in m_activeDrawChunks for ShadowMapPass without burning G-Buffer draws.
+        const float vpW = (cam.viewportWidth > 0) ? float(cam.viewportWidth) : 1.0f;
+        const float vpH = (cam.viewportHeight > 0) ? float(cam.viewportHeight) : 1.0f;
+        const float leftBase = float(cam.viewportX);
+        const float topBase = float(cam.viewportY);
+        const float rightBase = leftBase + vpW;
+        const float bottomBase = topBase + vpH;
+        const float scale = (std::fabs(cam.sceneScale) > 1e-4f) ? cam.sceneScale : 1.0f;
+        const float scaledRight = rightBase * scale;
+        const float scaledLeft = leftBase * scale - (scaledRight - rightBase);
+        const float scaledBottom = bottomBase * scale;
+        const float scaledTop = topBase * scale - (scaledBottom - bottomBase);
+        const bool validScaled = (std::fabs(scaledRight - scaledLeft) >= 1e-3f &&
+                                  std::fabs(scaledBottom - scaledTop) >= 1e-3f);
+        const float cullPad = 64.0f;
+        const float viewMinX =
+            (validScaled ? std::min(scaledLeft, scaledRight) : leftBase) + cam.worldOriginPxX -
+            cullPad;
+        const float viewMaxX =
+            (validScaled ? std::max(scaledLeft, scaledRight) : rightBase) + cam.worldOriginPxX +
+            cullPad;
+        const float viewMinY =
+            (validScaled ? std::min(scaledTop, scaledBottom) : topBase) + cam.worldOriginPxY -
+            cullPad;
+        const float viewMaxY =
+            (validScaled ? std::max(scaledTop, scaledBottom) : bottomBase) + cam.worldOriginPxY +
+            cullPad;
+
         for (size_t i = 0u; i < m_activeDrawChunks.size(); ++i)
         {
             const DioramaGpuChunkDrawRef &chunk = m_activeDrawChunks[i];
+            if (chunk.aabbMax[0] >= chunk.aabbMin[0] && chunk.aabbMax[1] >= chunk.aabbMin[1])
+            {
+                if (chunk.aabbMax[0] < viewMinX || chunk.aabbMin[0] > viewMaxX ||
+                    chunk.aabbMax[1] < viewMinY || chunk.aabbMin[1] > viewMaxY)
+                {
+                    continue;
+                }
+            }
+
             SDL_GPUBufferBinding vbBind = {};
             vbBind.buffer = chunk.vertexBuffer;
             vbBind.offset = 0u;

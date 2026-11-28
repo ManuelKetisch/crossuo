@@ -30,6 +30,7 @@ struct DeferredPbrGpuUniforms
     float torchShadowInfo[kDioramaMaxShadowTorches][4];
     float torchFrontTile[kDioramaMaxShadowTorches][4];
     float torchBackTile[kDioramaMaxShadowTorches][4];
+    uint32_t torchLightMask[4]; // 128-bit bitmask of shadow-casting point-light indices
 };
 
 static inline float ClampFloat(float v, float lo, float hi)
@@ -167,7 +168,7 @@ float DeferredPbr_ComputePointLightAttenuation(float distancePx, float radiusPx)
     const float ratio = d / radiusPx;
     const float ratio2 = ratio * ratio;
     const float window = std::max(1.0f - ratio2 * ratio2, 0.0f);
-    return (window * window) / (d * d * 0.0004f + 1.0f);
+    return (window * window) / (d * d * 0.000085f + 1.0f);
 }
 
 DeferredPbrLighting::DeferredPbrLighting()
@@ -186,6 +187,7 @@ DeferredPbrLighting::DeferredPbrLighting()
     , m_fallbacksCleared(false)
     , m_uploadedLightCount(0u)
     , m_lightUploadDirty(true)
+    , m_everUploadedLights(false)
 {
 }
 
@@ -251,7 +253,7 @@ bool DeferredPbrLighting::Init(
     fsInfo.entrypoint = "fs_deferred_pbr";
     fsInfo.format = SDL_GPU_SHADERFORMAT_METALLIB;
     fsInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-    fsInfo.num_samplers = 8u;
+    fsInfo.num_samplers = 9u;
     fsInfo.num_storage_textures = 0u;
     fsInfo.num_storage_buffers = 1u;
     fsInfo.num_uniform_buffers = 1u;
@@ -431,6 +433,7 @@ void DeferredPbrLighting::Shutdown(SDL_GPUDevice *device)
     m_stagedLights.clear();
     m_uploadedLightCount = 0u;
     m_lightUploadDirty = true;
+    m_everUploadedLights = false;
     m_fallbacksCleared = false;
     m_initialized = false;
 }
@@ -439,6 +442,14 @@ void DeferredPbrLighting::StagePointLights(const DioramaPointLight *lights, uint
 {
     const uint32_t clamped =
         (lights != nullptr) ? std::min(count, kDioramaMaxPointLights) : 0u;
+    if (m_everUploadedLights && !m_lightUploadDirty && m_stagedLights.size() == clamped)
+    {
+        if (clamped == 0u ||
+            std::memcmp(m_stagedLights.data(), lights, clamped * sizeof(DioramaPointLight)) == 0)
+        {
+            return;
+        }
+    }
     m_stagedLights.resize(clamped);
     if (clamped > 0u)
     {
@@ -493,6 +504,7 @@ bool DeferredPbrLighting::UploadStagedPointLights(SDL_GPUDevice *device, SDL_GPU
 
     m_uploadedLightCount = count;
     m_lightUploadDirty = false;
+    m_everUploadedLights = true;
     return true;
 }
 
@@ -506,7 +518,10 @@ bool DeferredPbrLighting::Execute(
     const DioramaDeferredLightingParams &params,
     SDL_GPUTexture *outputColorTex,
     uint32_t outputWidth,
-    uint32_t outputHeight)
+    uint32_t outputHeight,
+    SDL_GPUTexture *sceneAlbedoOverride,
+    const DioramaAoGiPass *aoGiPass,
+    float worldDepthRef)
 {
     if (!m_initialized || device == nullptr || cmdBuf == nullptr || !gbuffer.IsAllocated() ||
         outputColorTex == nullptr || outputWidth == 0u || outputHeight == 0u)
@@ -520,7 +535,8 @@ bool DeferredPbrLighting::Execute(
         return false;
     }
 
-    SDL_GPUTexture *gAlbedo = gbuffer.GetAlbedo();
+    const bool useSceneAlbedo = (sceneAlbedoOverride != nullptr);
+    SDL_GPUTexture *gAlbedo = useSceneAlbedo ? sceneAlbedoOverride : gbuffer.GetAlbedo();
     SDL_GPUTexture *gNormal = gbuffer.GetWorldNormal();
     SDL_GPUTexture *gOrm = gbuffer.GetOrm();
     SDL_GPUTexture *gEmissive = gbuffer.GetEmissive();
@@ -577,11 +593,15 @@ bool DeferredPbrLighting::Execute(
     const bool hasFog =
         params.enableFroxelFog && froxelFog != nullptr && froxelFog->IsAllocated() &&
         froxelFog->GetHalfResFogTexture() != nullptr;
+    const bool hasAoGi =
+        aoGiPass != nullptr && aoGiPass->IsAllocated() && aoGiPass->GetOutputTexture() != nullptr;
 
     SDL_GPUTexture *sunShadowTex = hasSunShadow ? shadowPass->GetSunShadowMap() : m_fallbackDepthTex;
     SDL_GPUTexture *torchAtlasTex =
         hasTorchShadow ? shadowPass->GetTorchShadowAtlas() : m_fallbackDepthTex;
     SDL_GPUTexture *fogTex = hasFog ? froxelFog->GetHalfResFogTexture() : m_fallbackFogTex;
+    // m_fallbackFogTex is cleared to (0, 0, 0, 1) which is exact neutral (GI=0, AO=1)!
+    SDL_GPUTexture *aoGiTex = hasAoGi ? aoGiPass->GetOutputTexture() : m_fallbackFogTex;
 
     SDL_GPUColorTargetInfo colorTarget = {};
     colorTarget.texture = outputColorTex;
@@ -607,7 +627,7 @@ bool DeferredPbrLighting::Execute(
 
     SDL_BindGPUGraphicsPipeline(pass, m_pipeline);
 
-    SDL_GPUTextureSamplerBinding samplers[8] = {};
+    SDL_GPUTextureSamplerBinding samplers[9] = {};
     samplers[0].texture = gAlbedo;
     samplers[0].sampler = m_nearestSampler;
     samplers[1].texture = gNormal;
@@ -624,7 +644,9 @@ bool DeferredPbrLighting::Execute(
     samplers[6].sampler = m_nearestSampler;
     samplers[7].texture = fogTex;
     samplers[7].sampler = m_linearSampler;
-    SDL_BindGPUFragmentSamplers(pass, 0u, samplers, 8u);
+    samplers[8].texture = aoGiTex;
+    samplers[8].sampler = m_linearSampler;
+    SDL_BindGPUFragmentSamplers(pass, 0u, samplers, 9u);
 
     SDL_BindGPUFragmentStorageBuffers(pass, 0u, &m_lightStorageBuffer, 1u);
 
@@ -675,10 +697,16 @@ bool DeferredPbrLighting::Execute(
         const DioramaTorchShadowSlot *slots = shadowPass->GetActiveTorchShadowSlots();
         for (uint32_t s = 0u; s < torchCount; ++s)
         {
-            u.torchShadowInfo[s][0] = float(slots[s].sourceLightIndex);
+            const int32_t srcIdx = slots[s].sourceLightIndex;
+            u.torchShadowInfo[s][0] = float(srcIdx);
             u.torchShadowInfo[s][1] = slots[s].radius;
             u.torchShadowInfo[s][2] = 0.0f;
             u.torchShadowInfo[s][3] = 1.0f;
+
+            if (srcIdx >= 0 && uint32_t(srcIdx) < kDioramaMaxPointLights)
+            {
+                u.torchLightMask[uint32_t(srcIdx) >> 5u] |= (1u << (uint32_t(srcIdx) & 31u));
+            }
 
             u.torchFrontTile[s][0] = slots[s].frontTile.uvMinX;
             u.torchFrontTile[s][1] = slots[s].frontTile.uvMinY;
@@ -692,6 +720,11 @@ bool DeferredPbrLighting::Execute(
         }
     }
     u.featureFlags[3] = float(torchCount);
+    // Reserved .z channels of uTorchShadowInfo[0..2] carry extended Tier B lighting controls:
+    //   [0][2] = sceneAlbedoOverride flag, [1][2] = worldDepthRef (metric 3D PCSS), [2][2] = GTAO+SSGI active.
+    u.torchShadowInfo[0][2] = useSceneAlbedo ? 1.0f : 0.0f;
+    u.torchShadowInfo[1][2] = worldDepthRef;
+    u.torchShadowInfo[2][2] = hasAoGi ? 1.0f : 0.0f;
 
     SDL_PushGPUFragmentUniformData(cmdBuf, 0u, &u, uint32_t(sizeof(u)));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
@@ -702,6 +735,9 @@ bool DeferredPbrLighting::Execute(
     (void)froxelFog;
     (void)cam;
     (void)params;
+    (void)sceneAlbedoOverride;
+    (void)aoGiPass;
+    (void)worldDepthRef;
     return true;
 #endif
 }

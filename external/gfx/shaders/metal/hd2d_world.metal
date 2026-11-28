@@ -71,7 +71,7 @@ struct WorldMaterialUniforms
 {
     float4 uDomLightDir;   // xyz = dominant local point-light dir, w = weight [0..1]
     float4 uDomLightColor; // rgb = dominant light color, a = specular relief intensity
-    float4 uMaterialFlags; // x = normalIsDxt5nm (1=BC3 DXT5nm, 0=ASTC/RGBA8 RGB), y = emissiveScale, z = active, w = reserved
+    float4 uMaterialFlags; // x = normalIsDxt5nm (1=BC3 DXT5nm, 0=ASTC/RGBA8 RGB), y = emissiveScale, z = active, w = tierBActive
 };
 
 static inline float3 decode_world_normal(float4 raw, float isDxt5nm)
@@ -137,7 +137,51 @@ fragment float4 fs_hd2d_world(
     texture2d_array<float> uEmissiveArray [[texture(3)]],
     sampler sEmissiveArray [[sampler(3)]])
 {
-    float4 textureColor = sample_world_tex(uTex, sTex, uTexArray, sTexArray, in.uv, in.layer);
+    // Evaluate screen-space UV derivatives strictly in uniform control flow (MSL 3.0 §6.9.1)
+    // before any alpha-test discard or branching; reused for 4x box prefilter, normal X-flip, & rim.
+    const float2 uvDx = dfdx(in.uv);
+    const float2 uvDy = dfdy(in.uv);
+
+    bool useBoxFilter = false;
+    uint layerIdxSafe = 0u;
+    float2 boxO0 = in.uv;
+    float2 boxO1 = in.uv;
+    float2 boxO2 = in.uv;
+    float2 boxO3 = in.uv;
+    if (in.layer >= 0.0f && u.uSunDir.w > 0.5f && uTexArray.get_num_mip_levels() <= 1u)
+    {
+        layerIdxSafe = uint(max(in.layer + 0.5f, 0.0f));
+        float2 arrSize = float2(float(uTexArray.get_width()), float(uTexArray.get_height()));
+        float footprint = max(length(uvDx * arrSize), length(uvDy * arrSize));
+        if (footprint > 1.5f)
+        {
+            useBoxFilter = true;
+            boxO0 = clamp(in.uv - 0.25f * uvDx - 0.25f * uvDy, float2(0.0f), float2(1.0f));
+            boxO1 = clamp(in.uv + 0.25f * uvDx - 0.25f * uvDy, float2(0.0f), float2(1.0f));
+            boxO2 = clamp(in.uv - 0.25f * uvDx + 0.25f * uvDy, float2(0.0f), float2(1.0f));
+            boxO3 = clamp(in.uv + 0.25f * uvDx + 0.25f * uvDy, float2(0.0f), float2(1.0f));
+        }
+    }
+
+    float4 textureColor;
+    if (useBoxFilter)
+    {
+        // 4-tap alpha-weighted box prefilter eliminates 4:1 minification shimmer on un-mipmapped
+        // 4x HD textures under SmoothCamera panning without dark transparent-edge halos.
+        float4 t0 = uTexArray.sample(sTexArray, boxO0, layerIdxSafe);
+        float4 t1 = uTexArray.sample(sTexArray, boxO1, layerIdxSafe);
+        float4 t2 = uTexArray.sample(sTexArray, boxO2, layerIdxSafe);
+        float4 t3 = uTexArray.sample(sTexArray, boxO3, layerIdxSafe);
+        float aSum = t0.a + t1.a + t2.a + t3.a;
+        float3 avgRgb = (aSum > 1e-4f)
+            ? ((t0.rgb * t0.a + t1.rgb * t1.a + t2.rgb * t2.a + t3.rgb * t3.a) / aSum)
+            : ((t0.rgb + t1.rgb + t2.rgb + t3.rgb) * 0.25f);
+        textureColor = float4(avgRgb, aSum * 0.25f);
+    }
+    else
+    {
+        textureColor = sample_world_tex(uTex, sTex, uTexArray, sTexArray, in.uv, in.layer);
+    }
     if (u.uAlphaTestEnabled != 0 && textureColor.a <= u.uAlphaRef)
     {
         discard_fragment();
@@ -162,7 +206,16 @@ fragment float4 fs_hd2d_world(
         if (baseMode == 6 || baseMode == 7)
         {
             float3 nrm = normalize(in.normal);
-            float light = max(dot(nrm, lightDir) + 0.5f, 0.0f);
+            // Normalize flat-ground (0,0,1) response to UO's classic baseline (1/3 + 0.5 = 0.833333)
+            // so stretched SDM_LAND tiles (texmaps.mul) match adjacent flat DrawLandArt tiles seamlessly
+            // across all dynamic time-of-day sun elevations while preserving slope shading.
+            const float kClassicFlatZ = 0.33333334f;
+            float rawLandLight = dot(nrm, lightDir) + (0.5f + kClassicFlatZ - lightDir.z);
+            // Keep steep stretched cliff embankments sculpted and readable (never crushed to 0.0 black)
+            // while matching flat ground (0.8333) seamlessly with adjacent DrawLandArt tiles.
+            float light = (mat.uMaterialFlags.w > 0.5f)
+                ? clamp(mix(0.83333334f, rawLandLight, 0.50f), 0.48f, 1.12f)
+                : clamp(rawLandLight, 0.36f, 1.22f);
 
             if (baseMode == 7)
             {
@@ -214,6 +267,9 @@ fragment float4 fs_hd2d_world(
         fragColor = textureColor * in.color;
     }
 
+    const bool tierBActive = (mat.uMaterialFlags.w > 0.5f);
+    float3 emisTerm = float3(0.0f);
+
     // MOD-033 _n / _e material array shading: active only when paired HD material arrays are bound
     // (uSunDir.w > 0.5) and sampling a 2D array layer. Stock 1x sprites bypass at zero cost, and
     // flat neutral normals (0,0,1) + neutral emissive (0,0,0,1) normalize cleanly to factor 1.0
@@ -221,70 +277,134 @@ fragment float4 fs_hd2d_world(
     if (mat.uMaterialFlags.z > 0.5f && u.uSunDir.w > 0.5f && in.layer >= 0.0f && textureColor.a > 0.05f && baseMode < 10)
     {
         uint layerIdx = uint(max(in.layer + 0.5f, 0.0f));
-        float4 normSample = uNormalArray.sample(sNormalArray, in.uv, layerIdx);
-        float4 emisSample = uEmissiveArray.sample(sEmissiveArray, in.uv, layerIdx);
-        float3 mapN = decode_world_normal(normSample, mat.uMaterialFlags.x);
-        float uvDxN = dfdx(in.uv.x);
-        float flipXN = (abs(uvDxN) > 1e-6f) ? sign(uvDxN) : 1.0f;
+        float3 mapN;
+        if (useBoxFilter && uNormalArray.get_num_mip_levels() <= 1u)
+        {
+            float3 n0 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO0, layerIdx), mat.uMaterialFlags.x);
+            float3 n1 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO1, layerIdx), mat.uMaterialFlags.x);
+            float3 n2 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO2, layerIdx), mat.uMaterialFlags.x);
+            float3 n3 = decode_world_normal(uNormalArray.sample(sNormalArray, boxO3, layerIdx), mat.uMaterialFlags.x);
+            mapN = normalize(n0 + n1 + n2 + n3 + float3(0.0f, 0.0f, 1e-5f));
+        }
+        else
+        {
+            float4 normSample = uNormalArray.sample(sNormalArray, in.uv, layerIdx);
+            mapN = decode_world_normal(normSample, mat.uMaterialFlags.x);
+        }
+
+        float4 emisSample;
+        if (useBoxFilter && uEmissiveArray.get_num_mip_levels() <= 1u)
+        {
+            emisSample = 0.25f * (
+                uEmissiveArray.sample(sEmissiveArray, boxO0, layerIdx) +
+                uEmissiveArray.sample(sEmissiveArray, boxO1, layerIdx) +
+                uEmissiveArray.sample(sEmissiveArray, boxO2, layerIdx) +
+                uEmissiveArray.sample(sEmissiveArray, boxO3, layerIdx));
+        }
+        else
+        {
+            emisSample = uEmissiveArray.sample(sEmissiveArray, in.uv, layerIdx);
+        }
+
+        float flipXN = (abs(uvDx.x) > 1e-6f) ? sign(uvDx.x) : 1.0f;
         mapN.x *= flipXN;
 
         float3 sunL = normalize(float3(lightDir.x, lightDir.y, max(lightDir.z, 0.35f)));
         float sunNdotL = max(dot(mapN, sunL), 0.0f);
         float sunRatio = clamp(sunNdotL / max(sunL.z, 0.25f), 0.35f, 1.55f);
 
-        float domW = (mat.uMaterialFlags.z > 0.5f) ? clamp(mat.uDomLightDir.w, 0.0f, 0.90f) : 0.0f;
+        // In Tier B, DeferredPbrLighting evaluates per-pixel 3D point lights; gate global dominant
+        // light off here so walking past lampposts never shifts _n lighting screen-wide.
+        float domW = tierBActive ? 0.0f : clamp(mat.uDomLightDir.w, 0.0f, 0.90f);
         float3 domL = sunL;
-        float diffuseFactor = sunRatio;
+        float rawDiffuse = sunRatio;
         if (domW > 0.001f)
         {
             domL = normalize(float3(mat.uDomLightDir.x, mat.uDomLightDir.y, max(mat.uDomLightDir.z, 0.35f)));
             float domNdotL = max(dot(mapN, domL), 0.0f);
             float domRatio = clamp(domNdotL / max(domL.z, 0.25f), 0.35f, 1.75f);
-            diffuseFactor = mix(sunRatio, domRatio, clamp(domW, 0.0f, 0.85f));
+            rawDiffuse = mix(sunRatio, domRatio, clamp(domW, 0.0f, 0.85f));
         }
+
+        // Preserve strong, unmistakable 4x _n tangent-space normal relief (bricks, shingles,
+        // wood planks, cobbles) in both Tier A and Tier B, since DeferredPbrLighting only reads
+        // coarse 3D proxy normals from DioramaGBuffer. Cap non-emissive output strictly below
+        // Tier B's 1.12 emissive threshold so sunlit plaster walls never false-bloom.
+        float diffuseFactor = tierBActive
+            ? clamp(mix(1.0f, rawDiffuse, 0.65f), 0.62f, 1.24f)
+            : clamp(mix(1.0f, rawDiffuse, 0.80f), 0.50f, 1.32f);
 
         float roughness = clamp(emisSample.a, 0.08f, 1.0f);
         float smoothness = 1.0f - roughness;
+        float baseLuma = dot(fragColor.rgb, float3(0.2126f, 0.7152f, 0.0722f));
         float3 specTerm = float3(0.0f);
-        if (smoothness > 0.001f)
+        if (smoothness > 0.001f && baseLuma > 0.02f)
         {
+            // Weight and subtly tint specular by surface albedo luminance so dark wrought-iron
+            // lampposts keep a restrained dark satin sheen instead of glowing cyan/white, while
+            // glossy marble, brass, gold, armor, water, and varnished wood show crisp PBR glints.
+            float albedoSpecMask =
+                smoothstep(0.04f, 0.34f, baseLuma) * (0.26f + 0.74f * clamp(baseLuma, 0.0f, 1.0f));
+            float3 albedoTint = mix(
+                float3(1.0f),
+                clamp(fragColor.rgb / max(baseLuma, 0.14f), float3(0.55f), float3(1.35f)),
+                0.38f);
             float3 specL = (domW > 0.05f) ? normalize(mix(sunL, domL, domW)) : sunL;
             float3 halfV = normalize(specL + float3(0.0f, 0.0f, 1.0f));
             float ndoth = max(dot(mapN, halfV), 0.0f);
-            float specPow = mix(8.0f, 96.0f, smoothness * smoothness);
-            float specGain = smoothness * smoothness * 0.65f * max(mat.uDomLightColor.a, 0.5f);
-            float3 specCol = mix(float3(1.0f, 0.96f, 0.90f), mat.uDomLightColor.rgb, clamp(domW, 0.0f, 0.85f));
+            float s2 = smoothness * smoothness;
+            float specPow = mix(12.0f, 112.0f, s2);
+            float glossSheen = 1.0f + smoothstep(0.52f, 0.88f, smoothness) * 0.55f;
+            float specBaseGain = tierBActive ? 0.52f : 0.68f;
+            float specGain = s2 * specBaseGain * glossSheen *
+                             clamp(mat.uDomLightColor.a, 0.60f, 1.15f) * albedoSpecMask;
+            float3 specCol = mix(
+                float3(1.0f, 0.95f, 0.86f), mat.uDomLightColor.rgb, clamp(domW, 0.0f, 0.75f)) *
+                albedoTint;
             specTerm = specCol * (pow(ndoth, specPow) * specGain);
         }
 
         float emisScale = (mat.uMaterialFlags.y > 0.01f) ? mat.uMaterialFlags.y : 2.25f;
-        float3 emisClean = max(emisSample.rgb - float3(0.015f), float3(0.0f)) / 0.985f;
-        float3 emisTerm = sanitize_hdr(emisClean * emisScale, 16.0f);
-        fragColor.rgb = sanitize_hdr(fragColor.rgb * diffuseFactor + specTerm + emisTerm, 16.0f);
+        float3 emisClean = max(emisSample.rgb - float3(0.02f), float3(0.0f)) / 0.98f;
+        emisTerm = sanitize_hdr(emisClean * emisScale, 12.0f);
+
+        // Keep non-emissive shaded albedo strictly below Tier B's 1.12 HDR emissive threshold.
+        float nonEmisCap = tierBActive ? 1.06f : 1.08f;
+        fragColor.rgb = sanitize_hdr(min(fragColor.rgb * diffuseFactor + specTerm, float3(nonEmisCap)), nonEmisCap);
     }
 
     // MOD-010 Ambient/Directional Sprite Rim-Lighting (Pass 1c upright sprites)
-    if (u.uRimLight.a > 0.001f && (baseMode == 0 || baseMode == 1 || baseMode == 2) && textureColor.a > 0.5f)
+    // Restrict silhouette-alpha rim detection to standalone upright sprites (characters/mobiles,
+    // in.layer < 0) so tiled roof shingle rows and masonry wall segments in uTexArray never get
+    // bright ghosted rim outlines stamped across internal tile-canvas alpha seams.
+    if (u.uRimLight.a > 0.001f && in.layer < 0.0f && (baseMode == 0 || baseMode == 1 || baseMode == 2) && textureColor.a > 0.5f)
     {
-        float2 texSize = (in.layer >= 0.0f)
-            ? float2(float(uTexArray.get_width()), float(uTexArray.get_height()))
-            : float2(float(uTex.get_width()), float(uTex.get_height()));
+        float2 texSize = float2(float(uTex.get_width()), float(uTex.get_height()));
         float2 texel = 1.0f / max(texSize, float2(1.0f));
-        float uvDx = dfdx(in.uv.x);
-        float flipX = (abs(uvDx) > 1e-6f) ? sign(uvDx) : 1.0f;
+        float flipX = (abs(uvDx.x) > 1e-6f) ? sign(uvDx.x) : 1.0f;
         float2 sun2d = float2(u.uSunDir.x * flipX, -u.uSunDir.z);
         float sLen = length(sun2d);
         float2 rimStep = ((sLen > 0.001f) ? (sun2d / sLen) : float2(-0.7071f, -0.7071f)) * texel;
         float2 uv1 = in.uv + rimStep;
         float2 uv2 = in.uv + float2(0.0f, -texel.y);
         float a1 = (uv1.x >= 0.0f && uv1.x <= 1.0f && uv1.y >= 0.0f && uv1.y <= 1.0f)
-            ? sample_world_tex(uTex, sTex, uTexArray, sTexArray, uv1, in.layer).a : 0.0f;
+            ? uTex.sample(sTex, uv1).a : 0.0f;
         float a2 = (uv2.x >= 0.0f && uv2.x <= 1.0f && uv2.y >= 0.0f && uv2.y <= 1.0f)
-            ? sample_world_tex(uTex, sTex, uTexArray, sTexArray, uv2, in.layer).a : 0.0f;
+            ? uTex.sample(sTex, uv2).a : 0.0f;
         float edge = clamp((1.0f - a1) * 0.70f + (1.0f - a2) * 0.30f, 0.0f, 1.0f);
         float rimLum = dot(fragColor.rgb, float3(0.299f, 0.587f, 0.114f));
-        float rimFactor = edge * u.uRimLight.a * (0.55f + 0.45f * clamp(rimLum, 0.0f, 1.0f));
+        float rimScale = tierBActive ? 0.70f : 1.0f;
+        float rimFactor = edge * u.uRimLight.a * rimScale * (0.55f + 0.45f * clamp(rimLum, 0.0f, 1.0f));
         fragColor.rgb += u.uRimLight.rgb * rimFactor;
+        if (tierBActive)
+        {
+            fragColor.rgb = min(fragColor.rgb, float3(1.08f));
+        }
+    }
+
+    if (max(emisTerm.r, max(emisTerm.g, emisTerm.b)) > 0.0f)
+    {
+        fragColor.rgb = sanitize_hdr(fragColor.rgb + emisTerm, 16.0f);
     }
 
     if (checkTrans > 0.0f)
@@ -398,7 +518,7 @@ fragment float4 fs_hd2d_shadow(
 {
     if (u.uPassMode == 0)
     {
-        // Stencil-masked directional shadow silhouette (uniform density inside mask)
+        // Stencil-masked directional shadow silhouette with smooth radial & tip feathering
         float ex = in.localUV.x;
         float ey = (in.localUV.y - 0.5f) * 2.0f;
         float d2 = ex * ex + ey * ey;
@@ -406,7 +526,13 @@ fragment float4 fs_hd2d_shadow(
         {
             discard_fragment();
         }
-        float alpha = sanitize_range(in.params.a, 0.0f, 1.0f);
+        float radialSoft = 1.0f - smoothstep(0.30f, 1.0f, d2);
+        float tipFade = 1.0f - smoothstep(0.55f, 1.0f, in.localUV.y) * 0.45f;
+        float alpha = sanitize_range(in.params.a * radialSoft * tipFade, 0.0f, 1.0f);
+        if (alpha <= 0.002f)
+        {
+            discard_fragment();
+        }
         return float4(sanitize_hdr(in.params.rgb, 1.0f), alpha);
     }
     else
@@ -510,17 +636,18 @@ fragment float4 fs_hd2d_water(
     }
 
     // Pass 1: Continuous world-space multi-octave wave field & analytic normal
-    float p1 = wp.x * 3.10f + wp.y * 2.35f - t * 1.65f;
-    float p2 = wp.x * -2.20f + wp.y * 4.15f + t * 1.25f;
-    float p3 = wp.x * 6.40f - wp.y * 5.30f - t * 2.40f;
+    // Frequencies are mutually incommensurate and decoupled from integer 1-tile periods.
+    float p1 = wp.x * 0.85f + wp.y * 0.62f - t * 1.15f;
+    float p2 = wp.x * -1.37f + wp.y * 1.93f + t * 0.92f;
+    float p3 = wp.x * 3.41f - wp.y * 2.87f - t * 1.68f;
     float w1 = sin(p1);
     float w2 = sin(p2);
     float w3 = sin(p3);
-    float waveH = w1 * 0.50f + w2 * 0.32f + w3 * 0.18f;
-    float dHdx = cos(p1) * (3.10f * 0.50f) + cos(p2) * (-2.20f * 0.32f) + cos(p3) * (6.40f * 0.18f);
-    float dHdy = cos(p1) * (2.35f * 0.50f) + cos(p2) * (4.15f * 0.32f) + cos(p3) * (-5.30f * 0.18f);
+    float waveH = w1 * 0.52f + w2 * 0.30f + w3 * 0.18f;
+    float dHdx = cos(p1) * (0.85f * 0.52f) + cos(p2) * (-1.37f * 0.30f) + cos(p3) * (3.41f * 0.18f);
+    float dHdy = cos(p1) * (0.62f * 0.52f) + cos(p2) * (1.93f * 0.30f) + cos(p3) * (-2.87f * 0.18f);
     float waveScale = max(in.params.w, 0.25f);
-    float3 N = normalize(float3(-dHdx * 0.14f * waveScale, -dHdy * 0.14f * waveScale, 1.0f));
+    float3 N = normalize(float3(-dHdx * 0.18f * waveScale, -dHdy * 0.18f * waveScale, 1.0f));
     float3 V = normalize(float3(0.0f, 0.58f, 0.81f));
     float ndotv = clamp(dot(N, V), 0.0f, 1.0f);
     float oneMinus = 1.0f - ndotv;
@@ -528,8 +655,8 @@ fragment float4 fs_hd2d_water(
     float fresnel = clamp(u.uFresnelParams.x + u.uFresnelParams.y * fresnelPow, 0.0f, 1.0f);
 
     // Subtle animated underwater caustic web
-    float causticA = sin(wp.x * 5.2f + wp.y * 4.8f + t * 1.8f) * sin(wp.x * 4.1f - wp.y * 5.6f - t * 1.4f);
-    float caustic = pow(clamp(causticA * 0.5f + 0.5f, 0.0f, 1.0f), 3.0f) * 0.22f;
+    float causticA = sin(wp.x * 1.73f + wp.y * 1.49f + t * 1.10f) * sin(wp.x * 1.31f - wp.y * 1.87f - t * 0.95f);
+    float caustic = pow(clamp(causticA * 0.5f + 0.5f, 0.0f, 1.0f), 4.0f) * 0.08f;
 
     // Shoreline proximity & lapping foam/ripple rings (N=v==0, E=u==1, S=v==1, W=u==0)
     float dN = (in.shoreEdges.x > 0.5f) ? in.localUV.y : 1.0f;
@@ -537,22 +664,22 @@ fragment float4 fs_hd2d_water(
     float dS = (in.shoreEdges.z > 0.5f) ? (1.0f - in.localUV.y) : 1.0f;
     float dW = (in.shoreEdges.w > 0.5f) ? in.localUV.x : 1.0f;
     float edgeDist = min(min(dN, dE), min(dS, dW));
-    float edgeProx = clamp(1.0f - edgeDist * 2.2f, 0.0f, 1.0f);
-    float shoreProx = clamp(max(edgeProx, in.params.x * 0.72f), 0.0f, 1.0f);
-    float rippleWave = sin(edgeDist * 22.0f - t * 3.1f + waveH * 1.8f) * 0.5f + 0.5f;
-    float shoreBand = smoothstep(0.32f, 0.92f, shoreProx);
-    float rippleRings = smoothstep(0.10f, 0.85f, shoreProx) * pow(max(rippleWave, 0.0f), 2.4f) * 0.65f;
-    float foamMask = clamp((shoreBand * (0.55f + 0.45f * rippleWave) + rippleRings) * u.uFoamColor.a, 0.0f, 0.85f);
+    float edgeProx = clamp(1.0f - edgeDist * 3.8f, 0.0f, 1.0f);
+    float shoreProx = clamp(max(edgeProx, in.params.x * 0.52f), 0.0f, 1.0f);
+    float rippleWave = sin(edgeDist * 18.0f - t * 2.4f + waveH * 1.4f) * 0.5f + 0.5f;
+    float shoreBand = smoothstep(0.48f, 0.96f, shoreProx);
+    float rippleRings = smoothstep(0.24f, 0.88f, shoreProx) * pow(max(rippleWave, 0.0f), 3.2f) * 0.38f;
+    float foamMask = clamp((shoreBand * (0.45f + 0.55f * rippleWave) + rippleRings) * u.uFoamColor.a, 0.0f, 0.55f);
 
-    // Sun / moon directional Fresnel specular glints (HDR peaks > 1.15 for Karis bloom)
+    // Pinpoint sun / moon specular glints (crisp sparkles without washing out the ocean)
     float3 L = normalize(float3(u.uSunDir.x, u.uSunDir.y, max(u.uSunDir.z, 0.25f)));
     float3 H = normalize(L + V);
     float ndoth = clamp(dot(N, H), 0.0f, 1.0f);
-    float specTight = pow(ndoth, 36.0f);
-    float specBroad = pow(ndoth, 8.0f) * 0.24f;
-    float crestSparkle = smoothstep(0.28f, 0.92f, waveH * 0.5f + 0.5f);
-    float sunGlint = (specTight * (0.65f + 1.35f * crestSparkle) + specBroad)
-                   * (0.35f + 0.65f * fresnel) * u.uSunGlintColor.a;
+    float specTight = pow(ndoth, 96.0f);
+    float specBroad = pow(ndoth, 24.0f) * 0.04f;
+    float crestSparkle = smoothstep(0.55f, 0.96f, waveH * 0.5f + 0.5f);
+    float sunGlint = (specTight * (0.40f + 1.10f * crestSparkle) + specBroad)
+                   * (0.25f + 0.75f * fresnel) * u.uSunGlintColor.a;
     float3 addRgb = u.uSunGlintColor.rgb * sunGlint;
 
     // Nearby HDR point-light lantern/torch/spell reflections & specular glints
@@ -576,9 +703,9 @@ fragment float4 fs_hd2d_water(
         float streakLen = (alongDown > -0.6f)
             ? exp(-max(alongDown, 0.0f) / max(1.2f, rad * 0.75f))
             : exp(alongDown * 2.2f);
-        float shimmer = 0.55f + 0.45f * sin(wp.y * 11.0f + wp.x * 7.0f - t * 3.8f + float(i));
-        float reflStrength = (streakWidth * streakLen * (0.65f + 0.55f * fresnel) * shimmer
-                            + radialFalloff * 0.35f * (0.5f + 0.5f * crestSparkle)) * lp.w * lc.a;
+        float shimmer = 0.55f + 0.45f * sin(wp.y * 6.5f + wp.x * 4.2f - t * 3.2f + float(i));
+        float reflStrength = (streakWidth * streakLen * (0.55f + 0.45f * fresnel) * shimmer
+                            + radialFalloff * 0.25f * (0.5f + 0.5f * crestSparkle)) * lp.w * lc.a;
         lightRefl += lc.rgb * reflStrength;
     }
     addRgb += lightRefl;
@@ -587,11 +714,11 @@ fragment float4 fs_hd2d_water(
     addRgb = sanitize_hdr(addRgb, hdrCap);
 
     // Base water shimmer + caustic tint + shoreline foam (premultiplied alpha)
-    float waveShade = 0.65f + 0.35f * waveH;
-    float3 baseCol = u.uWaveTint.rgb * (waveShade + caustic) + float3(0.06f, 0.14f, 0.18f) * fresnel;
-    float baseAlpha = clamp(u.uWaveTint.a * (0.55f + 0.45f * fresnel + caustic * 0.6f), 0.0f, 0.42f);
-    float outAlpha = sanitize_range(clamp(baseAlpha + foamMask * 0.48f, 0.0f, 0.68f), 0.0f, 0.68f);
-    float3 premulTint = baseCol * baseAlpha + u.uFoamColor.rgb * (foamMask * 0.48f);
+    float waveShade = 0.78f + 0.22f * waveH;
+    float3 baseCol = u.uWaveTint.rgb * (waveShade + caustic) + float3(0.03f, 0.07f, 0.10f) * fresnel;
+    float baseAlpha = clamp(u.uWaveTint.a * (0.55f + 0.45f * fresnel + caustic * 0.4f), 0.0f, 0.22f);
+    float outAlpha = sanitize_range(clamp(baseAlpha + foamMask * 0.30f, 0.0f, 0.48f), 0.0f, 0.48f);
+    float3 premulTint = baseCol * baseAlpha + u.uFoamColor.rgb * (foamMask * 0.30f);
     float3 outRgb = sanitize_hdr(premulTint + addRgb, hdrCap);
     return float4(outRgb, outAlpha);
 }
@@ -862,33 +989,94 @@ fragment float4 fs_hd2d_particle(ParticleVSOut in [[stage_in]])
     }
     else if (kind < 4.5f)
     {
-        // 4: Ember (additive HDR, sRGB-encoded for Scene FBO)
-        float r = length(in.localUV);
-        if (r >= 1.0f)
-        {
-            discard_fragment();
-        }
-        float halo = exp(-r * r * 4.5f) * smoothstep(1.0f, 0.15f, r);
-        float hot = smoothstep(0.38f, 0.0f, r);
-        float env = smoothstep(0.0f, 0.15f, age) * (1.0f - age * age);
-        float energy = (halo * 0.60f + hot * 0.75f) * env * baseA;
-        float3 linHDR = sanitize_hdr(rgb * energy + float3(hot * 0.22f * env * baseA), 3.2f);
+        // 4: Ember - velocity-stretched incandescent spark w/ blackbody cooling ramp
+        float tailProg = clamp((in.localUV.y + 1.0f) * 0.5f, 0.0f, 1.0f);
+        float taper = mix(0.28f, 1.0f, tailProg);
+        float dx = in.localUV.x / taper;
+        float dy = (in.localUV.y - 0.18f) * ((in.localUV.y > 0.18f) ? 1.30f : 0.85f);
+        float r2 = dx * dx + dy * dy;
+        if (r2 >= 1.0f) { discard_fragment(); }
+        float core = exp(-r2 * 14.0f);
+        float trail = exp(-r2 * 4.0f) * smoothstep(1.0f, 0.08f, sqrt(r2));
+        float coolT = clamp(age * 0.92f + (1.0f - tailProg) * 0.24f, 0.0f, 1.0f);
+        float3 cHot = float3(1.00f, 0.96f, 0.82f);
+        float3 cAmber = float3(1.00f, 0.50f, 0.10f);
+        float3 cCrimson = float3(0.76f, 0.10f, 0.02f);
+        float3 bb = (coolT < 0.36f) ? mix(cHot, cAmber, coolT / 0.36f)
+                                    : mix(cAmber, cCrimson, (coolT - 0.36f) / 0.64f);
+        float env = smoothstep(0.0f, 0.07f, age) * pow(max(1.0f - age, 0.0f), 1.30f);
+        float energy = (trail * 0.68f + core * 0.96f) * env * baseA;
+        float gain = max(max(rgb.r, max(rgb.g, rgb.b)), 1.0f);
+        float3 linHDR = sanitize_hdr(mix(bb * gain, cHot * (gain * 1.4f), core * (1.0f - 0.55f * age)) * energy, 3.2f);
         float3 encoded = pow(max(linHDR, float3(0.0f)), float3(1.0f / 2.2f));
         return float4(sanitize_hdr(encoded, 65504.0f), 1.0f);
     }
-    else
+    else if (kind < 5.5f)
     {
         // 5: SpellSpark (additive HDR, sRGB-encoded for Scene FBO)
         float r = length(float2(in.localUV.x * 1.15f, in.localUV.y));
-        if (r >= 1.0f)
-        {
-            discard_fragment();
-        }
+        if (r >= 1.0f) { discard_fragment(); }
         float core = exp(-r * r * 5.2f) * smoothstep(1.0f, 0.1f, r);
         float glint = smoothstep(0.32f, 0.0f, r);
         float env = (1.0f - age) * (1.0f - 0.35f * age);
         float energy = (core * 0.65f + glint * 0.80f) * env * baseA;
         float3 linHDR = sanitize_hdr(rgb * energy + float3(glint * 0.25f * env * baseA), 3.2f);
+        float3 encoded = pow(max(linHDR, float3(0.0f)), float3(1.0f / 2.2f));
+        return float4(sanitize_hdr(encoded, 65504.0f), 1.0f);
+    }
+    else if (kind < 6.5f)
+    {
+        // 6: HeatSmoke - silky curling warm smoke/heat wisp (alpha batch)
+        float r = length(in.localUV);
+        if (r >= 1.0f) { discard_fragment(); }
+        float lobe1 = sin(in.localUV.x * 3.1f + in.localUV.y * 2.3f) *
+                      cos(in.localUV.y * 2.6f - in.localUV.x * 1.9f + age * 2.2f);
+        float lobe2 = sin(in.localUV.x * 5.0f - in.localUV.y * 4.2f);
+        float wisp = clamp(0.62f + 0.25f * lobe1 + 0.13f * lobe2, 0.15f, 1.0f);
+        float radial = pow(max(0.0f, 1.0f - r * r), 2.15f);
+        float env = smoothstep(0.0f, 0.24f, age) * smoothstep(1.0f, 0.50f, age);
+        alpha = radial * wisp * env * baseA;
+    }
+    else if (kind < 7.5f)
+    {
+        // 7: LanternMoth - crisp nocturnal lantern moth w/ fluttering dual wing silhouette
+        float r2 = dot(in.localUV, in.localUV);
+        if (r2 >= 1.15f) { discard_fragment(); }
+        float env = smoothstep(0.0f, 0.16f, age) * smoothstep(1.0f, 0.78f, age);
+        float body = smoothstep(1.0f, 0.15f, length(float2(in.localUV.x * 4.4f, in.localUV.y * 1.95f)));
+        float2 wp = float2((abs(in.localUV.x) - 0.34f) / 0.46f, (in.localUV.y + 0.06f) * 1.55f);
+        float wings = smoothstep(1.0f, 0.18f, length(wp)) * 0.88f;
+        float glint = exp(-r2 * 8.5f) * 0.26f;
+        float shape = clamp(max(body, wings) + glint, 0.0f, 1.0f);
+        float3 mothCol = mix(rgb, float3(1.18f, 1.04f, 0.80f) * 1.35f, body * 0.60f);
+        float3 linHDR = sanitize_hdr(mothCol * shape * env * baseA, 2.8f);
+        float3 encoded = pow(max(linHDR, float3(0.0f)), float3(1.0f / 2.2f));
+        return float4(sanitize_hdr(encoded, 65504.0f), 1.0f);
+    }
+    else if (kind < 8.5f)
+    {
+        // 8: CandleShimmer - serene tiny warm micro-mote right at candle wick
+        float r2 = dot(in.localUV, in.localUV);
+        if (r2 >= 1.0f) { discard_fragment(); }
+        float core = exp(-r2 * 11.0f);
+        float halo = exp(-r2 * 4.5f) * smoothstep(1.0f, 0.15f, sqrt(r2)) * 0.42f;
+        float env = smoothstep(0.0f, 0.20f, age) * smoothstep(1.0f, 0.65f, age);
+        float3 linHDR = sanitize_hdr(rgb * (core * 0.85f + halo) * env * baseA, 2.4f);
+        float3 encoded = pow(max(linHDR, float3(0.0f)), float3(1.0f / 2.2f));
+        return float4(sanitize_hdr(encoded, 65504.0f), 1.0f);
+    }
+    else
+    {
+        // 9: ArcaneMote - crisp 4-point diamond/star spectral moongate/field mote
+        float r2 = dot(in.localUV, in.localUV);
+        if (r2 >= 1.0f) { discard_fragment(); }
+        float starD = pow(abs(in.localUV.x), 0.72f) + pow(abs(in.localUV.y), 0.72f);
+        float star = exp(-starD * 3.8f);
+        float core = exp(-r2 * 14.0f);
+        float halo = exp(-r2 * 4.5f) * smoothstep(1.0f, 0.15f, sqrt(r2)) * 0.35f;
+        float env = smoothstep(0.0f, 0.14f, age) * (1.0f - age * age);
+        float energy = clamp(star * 0.78f + core * 0.85f + halo, 0.0f, 1.0f) * env * baseA;
+        float3 linHDR = sanitize_hdr(mix(rgb, rgb * 1.45f + float3(0.30f), core * 0.65f) * energy, 3.2f);
         float3 encoded = pow(max(linHDR, float3(0.0f)), float3(1.0f / 2.2f));
         return float4(sanitize_hdr(encoded, 65504.0f), 1.0f);
     }

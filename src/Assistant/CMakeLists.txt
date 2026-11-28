@@ -44,6 +44,7 @@ set(XUOASSIST_SRCS
   "ui/tabdisplay.cpp"
   "ui/tabtools.cpp"
   "core/itemcounters.cpp"
+  "core/playerinventory.cpp"
   "core/damagemeter.cpp"
   "core/bandageheal.cpp"
   "core/potionhands.cpp"

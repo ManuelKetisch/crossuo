@@ -5,6 +5,8 @@
 #if defined(XUO_ASSISTANT)
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 
 #include "Network/ModernProtocol.h"
@@ -395,14 +397,27 @@ void InstanceHud_Draw()
                                       ImGuiWindowFlags_NoNav;
 
     const InstanceStatusPacket &cur = s_InstanceState.Current;
-    const float panelWidth = 236.0f;
+    const float panelWidth = 256.0f;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImU32 stateAccent = ThemePalette::FiligreeGold;
+    if (cur.State == kInstanceStateCompleted)
+    {
+        stateAccent = ThemePalette::EmeraldAccent;
+    }
+    else if (cur.State == kInstanceStateFailed || cur.State == kInstanceStateEvacuating)
+    {
+        stateAccent = ThemePalette::CrimsonAccent;
+    }
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
     if (ImGui::Begin("Instance##ModernInstanceHud", nullptr, winFlags))
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winSize = ImGui::GetWindowSize();
+        DrawOrnateWindowChrome(dl, winPos, winSize, stateAccent, true, true, true);
 
-        // Header row: Dungeon ID + Tier / Difficulty badge
+        // Ornate Header Banner: Dungeon ID + Tier / Difficulty pill badge
         char titleBuf[48] = {};
         std::snprintf(
             titleBuf,
@@ -416,33 +431,41 @@ void InstanceHud_Draw()
         std::snprintf(
             tierBuf,
             sizeof(tierBuf),
-            "T%u (%u.%02ux)",
+            "T%u  %u.%02ux",
             static_cast<unsigned>(cur.ScalingTier),
             whole,
             frac);
 
         const float lineH = ImGui::GetTextLineHeight();
+        const float bannerH = 28.0f;
         const ImVec2 headerMin = ImGui::GetCursorScreenPos();
         if (dl != nullptr)
         {
-            const float tierW = ImGui::CalcTextSize(tierBuf).x;
-            dl->AddText(headerMin, ThemePalette::ParchmentText, titleBuf);
-            dl->AddText(
-                ImVec2(headerMin.x + std::max(80.0f, panelWidth - tierW), headerMin.y),
-                ThemePalette::TarnishedGold,
-                tierBuf);
+            const ImVec2 bannerMax(headerMin.x + panelWidth, headerMin.y + bannerH);
+            DrawOrnateHeaderBanner(dl, headerMin, bannerMax, stateAccent, titleBuf, nullptr, ThemePalette::IvoryTitle);
+            const ImVec2 tierSz = CalcOrnateBadgeSize(tierBuf, 6.0f, 1.5f);
+            DrawOrnateBadge(
+                dl,
+                ImVec2(bannerMax.x - tierSz.x - 6.0f, std::floor(headerMin.y + (bannerH - tierSz.y) * 0.5f)),
+                tierBuf,
+                ThemePalette::FiligreeGold,
+                ThemePalette::HighlightGild,
+                6.0f,
+                1.5f);
         }
-        ImGui::Dummy(ImVec2(panelWidth, lineH + 2.0f));
+        ImGui::Dummy(ImVec2(panelWidth, bannerH + 4.0f));
 
-        // Status & Boss Phase row
-        ImU32 statusCol = ThemePalette::TarnishedGold;
-        if (cur.State == kInstanceStateCompleted)
+        // Status pill badge & Boss Phase row
+        char stateUpper[24] = {};
+        const char *stateLabel = InstanceHud_StateLabel(cur.State);
         {
-            statusCol = ThemePalette::PoisonTop;
-        }
-        else if (cur.State == kInstanceStateFailed || cur.State == kInstanceStateEvacuating)
-        {
-            statusCol = ThemePalette::HealthTop;
+            size_t j = 0;
+            for (; stateLabel[j] != '\0' && j + 1u < sizeof(stateUpper); ++j)
+            {
+                stateUpper[j] =
+                    static_cast<char>(std::toupper(static_cast<unsigned char>(stateLabel[j])));
+            }
+            stateUpper[j] = '\0';
         }
 
         char phaseBuf[40] = {};
@@ -456,19 +479,26 @@ void InstanceHud_Draw()
         }
 
         const ImVec2 statusMin = ImGui::GetCursorScreenPos();
+        const ImVec2 stateBadgeSz = CalcOrnateBadgeSize(stateUpper, 6.5f, 1.5f);
+        const float statusRowH = std::max(lineH, stateBadgeSz.y);
         if (dl != nullptr)
         {
-            const char *stateLabel = InstanceHud_StateLabel(cur.State);
+            DrawOrnateBadge(dl, statusMin, stateUpper, stateAccent, 0u, 6.5f, 1.5f);
             const float phaseW = ImGui::CalcTextSize(phaseBuf).x;
-            dl->AddText(statusMin, statusCol, stateLabel);
+            const ImVec2 phasePos(
+                std::floor(statusMin.x + std::max(84.0f, panelWidth - phaseW)),
+                std::floor(statusMin.y + (statusRowH - lineH) * 0.5f));
+            dl->AddText(ImVec2(phasePos.x + 1.0f, phasePos.y + 1.0f), ThemePalette::TextShadow, phaseBuf);
             dl->AddText(
-                ImVec2(statusMin.x + std::max(80.0f, panelWidth - phaseW), statusMin.y),
-                ThemePalette::MutedAshText,
+                phasePos,
+                cur.BossPhase > 0u ? ThemePalette::WarmAmberAccent : ThemePalette::WarmParchment,
                 phaseBuf);
         }
-        ImGui::Dummy(ImVec2(panelWidth, lineH + 3.0f));
+        ImGui::Dummy(ImVec2(panelWidth, statusRowH + 2.0f));
 
-        // Objective progress bar
+        OrnateSeparator(stateAccent, 4.0f);
+
+        // Sculpted objective progress bar
         const float progress = InstanceHud_ComputeProgressFraction(s_InstanceState);
         const uint8_t completedCount = InstanceHud_CountCompletedObjectives(cur.ObjectivesMask);
 
@@ -504,12 +534,12 @@ void InstanceHud_Draw()
         }
 
         const ImVec2 barMin = ImGui::GetCursorScreenPos();
-        const ImVec2 barMax(barMin.x + panelWidth, barMin.y + 15.0f);
+        const ImVec2 barMax(barMin.x + panelWidth, barMin.y + 18.0f);
         if (dl != nullptr)
         {
-            DrawVitalBar(dl, barMin, barMax, progress, barBottom, barTop, ThemePalette::AgedBronze, objLabel);
+            DrawOrnateBar(dl, barMin, barMax, progress, barBottom, barTop, stateAccent, objLabel, true, true);
         }
-        ImGui::Dummy(ImVec2(panelWidth, 18.0f));
+        ImGui::Dummy(ImVec2(panelWidth, 21.0f));
 
         // Elapsed & Remaining countdown timers (smoothly interpolated from server sync)
         const uint32_t elapsedMs = InstanceHud_ComputeElapsedMs(s_InstanceState, g_Ticks);
@@ -522,6 +552,7 @@ void InstanceHud_Draw()
         std::snprintf(timerLeft, sizeof(timerLeft), "Elapsed %s", elapsedStr);
 
         char timerRight[32] = {};
+        const bool urgentRem = (cur.RemainingMs > 0u && remainingMs <= 60000u);
         if (cur.RemainingMs > 0u)
         {
             char remStr[16] = {};
@@ -534,20 +565,36 @@ void InstanceHud_Draw()
         }
 
         const ImVec2 timeMin = ImGui::GetCursorScreenPos();
+        const ImVec2 urgentSz = urgentRem ? CalcOrnateBadgeSize(timerRight, 6.0f, 1.5f) : ImVec2(0.0f, lineH);
+        const float timeRowH = std::max(lineH, urgentSz.y);
         if (dl != nullptr)
         {
-            const float rightW = ImGui::CalcTextSize(timerRight).x;
-            const ImU32 remColor =
-                (cur.RemainingMs > 0u && remainingMs <= 60000u)
-                    ? ThemePalette::HealthTop
-                    : ThemePalette::ParchmentText;
-            dl->AddText(timeMin, ThemePalette::MutedAshText, timerLeft);
-            dl->AddText(
-                ImVec2(timeMin.x + std::max(90.0f, panelWidth - rightW), timeMin.y),
-                remColor,
-                timerRight);
+            const float leftY = std::floor(timeMin.y + (timeRowH - lineH) * 0.5f);
+            dl->AddText(ImVec2(timeMin.x + 1.0f, leftY + 1.0f), ThemePalette::TextShadow, timerLeft);
+            dl->AddText(ImVec2(timeMin.x, leftY), ThemePalette::MutedAshText, timerLeft);
+
+            if (urgentRem)
+            {
+                DrawOrnateBadge(
+                    dl,
+                    ImVec2(timeMin.x + panelWidth - urgentSz.x, timeMin.y),
+                    timerRight,
+                    ThemePalette::CrimsonAccent,
+                    ThemePalette::IvoryTitle,
+                    6.0f,
+                    1.5f);
+            }
+            else
+            {
+                const float rightW = ImGui::CalcTextSize(timerRight).x;
+                const ImVec2 rightPos(
+                    std::floor(timeMin.x + std::max(96.0f, panelWidth - rightW)),
+                    leftY);
+                dl->AddText(ImVec2(rightPos.x + 1.0f, rightPos.y + 1.0f), ThemePalette::TextShadow, timerRight);
+                dl->AddText(rightPos, ThemePalette::IvoryTitle, timerRight);
+            }
         }
-        ImGui::Dummy(ImVec2(panelWidth, lineH + 1.0f));
+        ImGui::Dummy(ImVec2(panelWidth, timeRowH + 1.0f));
     }
     ImGui::End();
     ImGui::PopStyleVar();

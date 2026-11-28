@@ -891,8 +891,13 @@ inline bool ItemCounters_ShouldRunRecount(
     bool autoRecountEnabled,
     bool manualRecount,
     bool hasActiveConsumer,
-    bool containerRestorePending)
+    bool containerRestorePending,
+    bool silentSyncActive = false)
 {
+    if (silentSyncActive)
+    {
+        return false;
+    }
     if (manualRecount)
     {
         return true;
@@ -916,6 +921,7 @@ struct ContainerChangeInput
     bool AutoRecountEnabled = true;
     bool SkipPouches = true;
     uint16_t TargetBagGraphic = 0;
+    bool SilentSyncActive = false;
 };
 
 inline ContainerChangeAction ItemCounters_DecideContainerChange(const ContainerChangeInput &input)
@@ -925,7 +931,8 @@ inline ContainerChangeAction ItemCounters_DecideContainerChange(const ContainerC
         return ContainerChangeAction::Ignore;
     }
 
-    if (input.AutoRecountEnabled &&
+    if (!input.SilentSyncActive &&
+        input.AutoRecountEnabled &&
         !ItemCounters_ShouldSkipAutoOpenBag(input.TargetBagGraphic, input.SkipPouches) &&
         !input.ContainerOpened &&
         (input.IsNewSubcontainer || input.MatchesTrackedCounter))

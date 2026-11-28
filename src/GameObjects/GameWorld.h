@@ -33,6 +33,9 @@ public:
     CGameObject *FindWorldObject(uint32_t serial);
     CGameItem *FindWorldItem(uint32_t serial);
     CGameCharacter *FindWorldCharacter(uint32_t serial);
+    bool IsAncestorOf(uint32_t potentialAncestorSerial, uint32_t serial) const;
+    bool IsPlayerOwnedContainer(const CGameItem *obj) const;
+    bool IsPlayerOwnedItem(const CGameItem *obj) const;
     void ReplaceObject(CGameObject *obj, uint32_t newSerial);
     void RemoveObject(CGameObject *obj);
     void RemoveFromContainer(CGameObject *obj);

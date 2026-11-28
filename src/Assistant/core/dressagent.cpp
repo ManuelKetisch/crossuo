@@ -19,6 +19,7 @@
 
 #include "assist.h"
 #include "inventoryagent.h"
+#include "playerinventory.h"
 #include "../config/assistantconfig.h"
 #include "world.h"
 
@@ -82,7 +83,8 @@ void CDressAgent::DressSet(const CDressSetEntry *set)
 
         if (serial != 0 && g_LayerSafe[layer])
         {
-            if (g_World->FindWorldItem(serial) != nullptr)
+            CGameItem *worldItem = g_World->FindWorldItem(serial);
+            if (worldItem != nullptr && !worldItem->Dragged)
             {
                 CGameItem *obj = g_Player->FindLayer(layer);
                 bool equipped = false;
@@ -212,9 +214,15 @@ void CDressAgent::Tick()
 
             if (item != nullptr && g_LayerSafe[step.Layer])
             {
-                g_MoveItemData.Reset();
-                g_MoveItemData.Container = g_Backpack;
-                g_Assistant.MoveItem(item);
+                CGameItem *pack = PlayerInventory_GetBackpack();
+                const uint32_t targetPack =
+                    (pack != nullptr && pack->Serial != 0u) ? pack->Serial : g_Backpack;
+                if (targetPack != 0u)
+                {
+                    g_MoveItemData.Reset();
+                    g_MoveItemData.Container = targetPack;
+                    g_Assistant.MoveItem(item);
+                }
             }
 
             // missing item: skip silently (the layer is already empty - the

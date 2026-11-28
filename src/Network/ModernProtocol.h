@@ -25,8 +25,9 @@ static constexpr size_t MaxOutboundPayloadBytes = 512u; // Client -> Server
 
 static constexpr size_t HelloPayloadBytes = 11u;   // u16 ver + u64 caps + u8 viewRange (len = 16)
 static constexpr size_t WelcomePayloadBytes = 11u; // u16 ver + u64 caps + u8 viewRange (len = 16)
+static constexpr size_t InventorySyncPayloadBytes = 4u; // u32 BE containerSerial (0 = full backpack tree)
 
-// Canonical opcodes 0x01..0x0A (ADR-002 §3.3)
+// Canonical opcodes 0x01..0x0B (ADR-002 §3.3 + Silent Inventory Sync)
 static constexpr uint8_t Op_Hello = 0x01u;
 static constexpr uint8_t Op_Welcome = 0x02u;
 static constexpr uint8_t Op_CastBar = 0x03u;
@@ -37,8 +38,9 @@ static constexpr uint8_t Op_StashTabSync = 0x07u;
 static constexpr uint8_t Op_CombatEvent = 0x08u;
 static constexpr uint8_t Op_PetDirective = 0x09u;
 static constexpr uint8_t Op_InstanceStatus = 0x0Au;
+static constexpr uint8_t Op_InventorySync = 0x0Bu;
 
-// Locked 9-bit u64 capability bitmask (ADR-002 §3.2)
+// Locked 10-bit u64 capability bitmask (ADR-002 §3.2 + Silent Inventory Sync)
 static constexpr uint64_t Cap_CastBar = 1ULL << 0;
 static constexpr uint64_t Cap_Cooldown = 1ULL << 1;
 static constexpr uint64_t Cap_GroundTelegraph = 1ULL << 2;
@@ -48,10 +50,11 @@ static constexpr uint64_t Cap_CombatEvent = 1ULL << 5;
 static constexpr uint64_t Cap_PetDirective = 1ULL << 6;
 static constexpr uint64_t Cap_InstanceStatus = 1ULL << 7;
 static constexpr uint64_t Cap_DynamicViewRange = 1ULL << 8;
+static constexpr uint64_t Cap_SilentInventorySync = 1ULL << 9;
 
-static constexpr uint64_t Cap_KnownMask = 0x00000000000001FFULL;
-// Base UOContent-only capabilities (bits 0..7); Cap_ClientDynamicMask includes Cap_DynamicViewRange (bit 8).
-static constexpr uint64_t Cap_ClientDefaultMask = 0x00000000000000FFULL;
+static constexpr uint64_t Cap_KnownMask = 0x00000000000003FFULL;
+// Base UOContent-only capabilities (bits 0..7 + bit 9); Cap_ClientDynamicMask includes Cap_DynamicViewRange (bit 8).
+static constexpr uint64_t Cap_ClientDefaultMask = 0x00000000000002FFULL;
 static constexpr uint64_t Cap_ClientDynamicMask = Cap_KnownMask;
 
 using HandlerId = uint32_t;
@@ -118,6 +121,10 @@ public:
     bool SendHello(
         uint64_t requestedCapFlags = Cap_ClientDefaultMask,
         uint8_t requestedViewRange = DefaultViewRange);
+
+    // Sends 0x0B InventorySync request (exact 9-byte frame: [0xF0][0x00 0x09][0xB0][0x0B][u32 BE containerSerial])
+    // strictly if Cap_SilentInventorySync has been negotiated. containerSerial == 0 requests full backpack tree.
+    bool SendInventorySyncRequest(uint32_t containerSerial = 0u) const;
 
     // Parses full [0xF0][u16 len][0xB0][u8 op][payload] wire frame
     bool HandlePacket(const uint8_t *data, size_t len);
@@ -188,6 +195,7 @@ bool SendFrame(uint8_t op, const uint8_t *payload, size_t payloadLen);
 bool SendHello(
     uint64_t requestedCapFlags = Cap_ClientDefaultMask,
     uint8_t requestedViewRange = DefaultViewRange);
+bool SendInventorySyncRequest(uint32_t containerSerial = 0u);
 bool HandlePacket(const uint8_t *data, size_t len);
 bool HandleSubcommandPayload(uint8_t op, const uint8_t *payload, size_t payloadLen);
 void Reset();

@@ -4,9 +4,11 @@
 
 #if defined(XUO_ASSISTANT)
 
+#include <cstdio>
 #include <external/gfx/imgui/imgui.h>
 
 #include "../core/modernconfig.h"
+#include "HudTheme.h"
 
 namespace xuoassist {
 namespace hud {
@@ -14,6 +16,21 @@ namespace hud {
 namespace {
 
 ModernSettingsRuntimeQueryFn s_RuntimeQueryFn = nullptr;
+
+void DrawOrnateSettingsTooltip(const char *text)
+{
+    if (text == nullptr || text[0] == '\0')
+    {
+        return;
+    }
+    ImGui::BeginTooltip();
+    DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::BurnishedBrass);
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+    ImGui::TextColored(
+        ImGui::ColorConvertU32ToFloat4(ThemePalette::WarmParchment), "%s", text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
 
 void ResolveFallbackRuntimeInfo(
     const ModernConfig &cfg, ModernSettingsRuntimeInfo &outInfo)
@@ -98,7 +115,7 @@ void ModernSettingsHud_Draw(bool *pOpen)
         ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 16.0f, viewport->WorkPos.y + 52.0f),
         ImGuiCond_FirstUseEver,
         ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(376.0f, 0.0f), ImGuiCond_FirstUseEver);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoFocusOnAppearing |
@@ -107,10 +124,19 @@ void ModernSettingsHud_Draw(bool *pOpen)
 
     if (ImGui::Begin("Modern Settings##ModernHudSettingsDrawer", pOpen, flags))
     {
+        DrawOrnateWindowChrome(
+            ImGui::GetWindowDrawList(),
+            ImGui::GetWindowPos(),
+            ImGui::GetWindowSize(),
+            ThemePalette::BurnishedBrass,
+            true,
+            true,
+            true);
+
         ModernConfig &cfg = g_ModernConfig;
         bool changed = false;
 
-        ImGui::TextDisabled("Renderer Tier & Super-Resolution");
+        DrawOrnateSectionHeader("Renderer Tier & Super-Resolution", ThemePalette::FiligreeGold);
         static const char *const kRendererTierLabels[] = {
             "Classic (0)",
             "Tier A: HD-2D (1)",
@@ -120,41 +146,54 @@ void ModernSettingsHud_Draw(bool *pOpen)
         if (ImGui::Combo("Renderer Tier", &rendererTier, kRendererTierLabels, 3))
         {
             cfg.RendererTier = rendererTier;
-            // Enabling Tier B from Classic visual preset switches cleanly into HD-2D Diorama
-            // so the deferred PBR diorama pipeline becomes active immediately.
-            if (cfg.RendererTier == static_cast<int>(ModernRendererTier::TierB_Diorama) &&
-                cfg.VisualPreset == static_cast<int>(ModernVisualPreset::Classic))
+            if (cfg.RendererTier == static_cast<int>(ModernRendererTier::Classic))
             {
+                // Switching Renderer Tier to Classic disables HD-2D/Tier B presentation immediately.
+                cfg.VisualPreset = static_cast<int>(ModernVisualPreset::Classic);
+            }
+            else if (cfg.VisualPreset == static_cast<int>(ModernVisualPreset::Classic))
+            {
+                // Enabling Tier A or Tier B from Classic immediately activates HD-2D presentation
+                // so the change takes visible effect on the first click.
                 cfg.VisualPreset = static_cast<int>(ModernVisualPreset::HD2D_Diorama);
             }
             changed = true;
         }
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip(
+            DrawOrnateSettingsTooltip(
                 "Live switch between Classic (0 B Tier B VRAM), Tier A HD-2D (0 B Tier B VRAM),\n"
                 "and Tier B 3D PBR Diorama (Shadows, Froxel Fog, 100k Particles, Compute FSR 1.0).");
         }
 
         static const char *const kUpscalerModeLabels[] = {
-            "Off (Native 1x)",
-            "MMpx (Crisp Pixel Art)",
-            "MetalFX -> FSR 1.0 (ADR-006)",
-            "FSR 1.0 (Compute EASU+RCAS)",
-            "DLSS (Unavailable on macOS)"
+            "Off (Native / Nearest)",
+            "MMpx (Pixel-Art Edge 2x)",
+            "MetalFX (Fallback -> FSR 1.0)",
+            "FSR 1.0 (Pre-AA + EASU + RCAS)",
+            "DLSS (Fallback -> FSR 1.0)"
         };
+        const bool isClassicTier =
+            (cfg.RendererTier == static_cast<int>(ModernRendererTier::Classic));
+        const bool isTierB =
+            (cfg.RendererTier == static_cast<int>(ModernRendererTier::TierB_Diorama));
         int upscalerMode = cfg.UpscalerMode;
+        ImGui::BeginDisabled(!isTierB);
         if (ImGui::Combo("Upscaler Mode", &upscalerMode, kUpscalerModeLabels, 5))
         {
             cfg.UpscalerMode = upscalerMode;
             changed = true;
         }
-        if (ImGui::IsItemHovered())
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
-            ImGui::SetTooltip(
-                "Classic/Tier A auto-select crisp 1x pixel-art upscaling.\n"
-                "Tier B runs pure-SDL_GPU Compute FSR 1.0 (Pre-EASU AA + EASU + Conservative RCAS)\n"
-                "with un-jittered output-resolution upright sprites.");
+            DrawOrnateSettingsTooltip(
+                "Active live on Tier B (3D PBR Diorama on Metal - switches immediately):\n"
+                "  Off     = Raw Native / Nearest (0 MB upscaler VRAM)\n"
+                "  MMpx    = PBR-aware 2x diagonal pixel-art edge reconstruction\n"
+                "  FSR 1.0 = Compute Pre-AA + EASU + RCAS (Native AA + RCAS at 1:1 physical)\n"
+                "  MetalFX / DLSS fall back to FSR 1.0 on macOS (ADR-006 Option B).\n"
+                "On Tier A: HD-2D, use the Upscale Filter dropdown below.");
         }
 
         ModernSettingsRuntimeInfo rtInfo;
@@ -167,28 +206,117 @@ void ModernSettingsHud_Draw(bool *pOpen)
             ResolveFallbackRuntimeInfo(cfg, rtInfo);
         }
 
-        ImGui::Text(
-            "Effective Upscaler: %s%s",
-            (rtInfo.effectiveUpscalerName != nullptr) ? rtInfo.effectiveUpscalerName : "MMpx",
-            rtInfo.fellBack ? " (Fallback)" : "");
-        if (rtInfo.upscalerStatusReason != nullptr && rtInfo.upscalerStatusReason[0] != '\0')
+        ImDrawList *winDl = ImGui::GetWindowDrawList();
+        const float wrapWidth = 344.0f;
+
+        if (isClassicTier || (rtInfo.isGpuBackend && !rtInfo.hd2dActive))
         {
-            ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 332.0f);
-            ImGui::TextDisabled("%s", rtInfo.upscalerStatusReason);
+            const ImVec2 badgePos = ImGui::GetCursorScreenPos();
+            const ImVec2 badgeSz = DrawOrnateBadge(
+                winDl,
+                badgePos,
+                "Classic Direct",
+                ThemePalette::AgedBronzeDim,
+                ThemePalette::WarmParchment);
+            ImGui::Dummy(ImVec2(badgeSz.x, badgeSz.y + 2.0f));
+            ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + wrapWidth);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::MutedAshText),
+                "Classic draws directly to the swapchain (switch to Tier A or Tier B to use upscalers).");
             ImGui::PopTextWrapPos();
         }
-        if (rtInfo.isGpuBackend &&
-            cfg.RendererTier == static_cast<int>(ModernRendererTier::TierB_Diorama))
+        else
+        {
+            const char *activeLabel =
+                (rtInfo.activeUpscalerPassName != nullptr &&
+                 rtInfo.activeUpscalerPassName[0] != '\0')
+                    ? rtInfo.activeUpscalerPassName
+                    : ((rtInfo.effectiveUpscalerName != nullptr) ? rtInfo.effectiveUpscalerName
+                                                                 : "MMpx");
+            char badgeBuf[96];
+            std::snprintf(
+                badgeBuf,
+                sizeof(badgeBuf),
+                "%s%s",
+                activeLabel,
+                (isTierB && rtInfo.fellBack) ? " (Fallback)" : "");
+            const ImU32 badgeAccent =
+                (isTierB && rtInfo.fellBack)
+                    ? ThemePalette::WarmAmberAccent
+                    : ((isTierB && cfg.UpscalerMode == static_cast<int>(ModernUpscalerMode::Off))
+                           ? ThemePalette::AgedBronze
+                           : ThemePalette::EmeraldAccent);
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::WarmParchment), "Active Pass:");
+            ImGui::SameLine(0.0f, 6.0f);
+            const ImVec2 badgePos = ImGui::GetCursorScreenPos();
+            const ImVec2 badgeSz = DrawOrnateBadge(
+                winDl, badgePos, badgeBuf, badgeAccent, ThemePalette::IvoryTitle);
+            ImGui::Dummy(ImVec2(badgeSz.x, badgeSz.y + 2.0f));
+
+            if (rtInfo.sceneWidth > 0u && rtInfo.sceneHeight > 0u && rtInfo.outputWidth > 0u &&
+                rtInfo.outputHeight > 0u)
+            {
+                const float scaleX = float(rtInfo.outputWidth) / float(rtInfo.sceneWidth);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::StatValueGold),
+                    "Viewport: %ux%u -> %ux%u (%.2fx)",
+                    rtInfo.sceneWidth,
+                    rtInfo.sceneHeight,
+                    rtInfo.outputWidth,
+                    rtInfo.outputHeight,
+                    scaleX);
+                if (isTierB && rtInfo.sceneWidth == rtInfo.outputWidth &&
+                    rtInfo.sceneHeight == rtInfo.outputHeight)
+                {
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + wrapWidth);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(ThemePalette::MutedAshText),
+                        cfg.RetinaHiDpi
+                            ? "Native physical resolution active (FSR 1.0 runs Native AA + RCAS; "
+                              "MMpx runs 2x pixel-art reconstruction)."
+                            : "1:1 native backing store: enable Retina HiDPI for 2x spatial scaling "
+                              "(FSR 1.0 runs 1:1 Native AA + RCAS).");
+                    ImGui::PopTextWrapPos();
+                }
+            }
+            if (isTierB && rtInfo.fellBack)
+            {
+                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + wrapWidth);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::WarmAmberAccent),
+                    "Note: %s (output matches FSR 1.0).",
+                    (rtInfo.upscalerStatusReason != nullptr && rtInfo.upscalerStatusReason[0] != '\0')
+                        ? rtInfo.upscalerStatusReason
+                        : "Falling back to pure-SDL_GPU FSR 1.0");
+                ImGui::PopTextWrapPos();
+            }
+            else if (rtInfo.upscalerStatusReason != nullptr && rtInfo.upscalerStatusReason[0] != '\0')
+            {
+                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + wrapWidth);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::MutedAshText),
+                    "%s",
+                    rtInfo.upscalerStatusReason);
+                ImGui::PopTextWrapPos();
+            }
+        }
+        if (rtInfo.isGpuBackend && isTierB)
         {
             const double vramMb = double(rtInfo.tierBVramBytes) / (1000.0 * 1000.0);
-            ImGui::TextDisabled(
-                "Tier B GPU Passes: %s (%.1f MB active)",
+            const double upVramMb = double(rtInfo.tierBUpscalerVramBytes) / (1000.0 * 1000.0);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::MutedAshText),
+                "Tier B GPU Passes: %s (%.1f MB | Upscaler %.1f MB)",
                 rtInfo.tierBActive ? "Active" : "Standby (0.0 MB on menu)",
-                vramMb);
+                vramMb,
+                upVramMb);
         }
 
-        ImGui::Separator();
-        ImGui::TextDisabled("Visuals & Presentation");
+        OrnateSeparator(ThemePalette::BurnishedBrass, 6.0f);
+        DrawOrnateSectionHeader("Visuals & Presentation", ThemePalette::FiligreeGold);
         static const char *const kPresetLabels[] = {
             "Classic",
             "HD-2D Diorama",
@@ -198,6 +326,14 @@ void ModernSettingsHud_Draw(bool *pOpen)
         if (ImGui::Combo("Visual Preset", &preset, kPresetLabels, 3))
         {
             cfg.VisualPreset = preset;
+            if (cfg.VisualPreset == static_cast<int>(ModernVisualPreset::Classic))
+            {
+                cfg.RendererTier = static_cast<int>(ModernRendererTier::Classic);
+            }
+            else if (cfg.RendererTier == static_cast<int>(ModernRendererTier::Classic))
+            {
+                cfg.RendererTier = static_cast<int>(ModernRendererTier::TierA_HD2D);
+            }
             changed = true;
         }
 
@@ -206,11 +342,21 @@ void ModernSettingsHud_Draw(bool *pOpen)
             "Sharp-Bilinear",
             "MMpx"
         };
+        const bool upscaleFilterActive =
+            !isClassicTier && !(isTierB && rtInfo.isGpuBackend);
         int upscale = cfg.UpscaleFilter;
+        ImGui::BeginDisabled(!upscaleFilterActive);
         if (ImGui::Combo("Upscale Filter", &upscale, kUpscaleLabels, 3))
         {
             cfg.UpscaleFilter = upscale;
             changed = true;
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            DrawOrnateSettingsTooltip(
+                "Active on Tier A: HD-2D (Nearest = crisp 2x2 blocks, Sharp-Bilinear = smooth anti-aliased edges,\n"
+                "MMpx = 2x diagonal pixel-art reconstruction). On Tier B, Upscaler Mode above controls upscaling.");
         }
 
         if (ImGui::Checkbox("Depth of Field", &cfg.DoFEnabled))
@@ -229,11 +375,11 @@ void ModernSettingsHud_Draw(bool *pOpen)
         }
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("Applies crisp HiDPI backing store on next client launch.");
+            DrawOrnateSettingsTooltip("Applies crisp HiDPI backing store on next client launch.");
         }
 
-        ImGui::Separator();
-        ImGui::TextDisabled("HUD, Camera & Feel");
+        OrnateSeparator(ThemePalette::BurnishedBrass, 6.0f);
+        DrawOrnateSectionHeader("HUD, Camera & Feel", ThemePalette::FiligreeGold);
 
         if (ImGui::Checkbox("Modern HUD", &cfg.ModernHudEnabled))
         {
@@ -241,7 +387,7 @@ void ModernSettingsHud_Draw(bool *pOpen)
         }
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip(
+            DrawOrnateSettingsTooltip(
                 "Toggles the Modern Action Bar, Boss Bar, and Settings overlay.\n"
                 "If X:UO Assist is disabled, re-enabling after turning off requires ModernConfig.ini.");
         }
@@ -258,8 +404,8 @@ void ModernSettingsHud_Draw(bool *pOpen)
             changed = true;
         }
 
-        ImGui::Separator();
-        ImGui::TextDisabled("Audio & Controls");
+        OrnateSeparator(ThemePalette::BurnishedBrass, 6.0f);
+        DrawOrnateSectionHeader("Audio & Controls", ThemePalette::FiligreeGold);
 
         if (ImGui::Checkbox("Spatial Audio", &cfg.SpatialAudio))
         {
@@ -274,7 +420,7 @@ void ModernSettingsHud_Draw(bool *pOpen)
             changed = true;
         }
 
-        ImGui::Separator();
+        OrnateSeparator(ThemePalette::BurnishedBrass, 6.0f);
         if (ImGui::Button("Reset Defaults"))
         {
             ModernConfig_ResetDefaults(cfg);

@@ -22,6 +22,14 @@ public:
     uint32_t LastAmbientTick = 0;
     float DustSpawnAccum = 0.0f;
     float EmberSpawnAccum = 0.0f;
+    float MothSpawnAccum = 0.0f;
+    float SmokeSpawnAccum = 0.0f;
+    float CandleSpawnAccum = 0.0f;
+    float ArcaneSpawnAccum = 0.0f;
+    bool HasLastCamOrigin = false;
+    float LastCamOriginX = 0.0f;
+    float LastCamOriginY = 0.0f;
+    uint32_t FixtureEmitSeq = 0u;
     float SimulationRatio = 37.0f;
 
     CWeather();

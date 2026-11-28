@@ -103,6 +103,7 @@ public:
         , m_outputWidth(0u)
         , m_outputHeight(0u)
         , m_hasPreAaTex(false)
+        , m_hasEasuTex(false)
         , m_hasRcasOutTex(false)
         , m_allocatedBytes(0ull)
         , m_initialized(false)
@@ -245,7 +246,15 @@ public:
         const SDL_GPUTextureFormat desiredFmt = desc.inputIsHdrLinear
                                                     ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
                                                     : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        const bool needPreAaTex = desc.enablePreEasuAA;
+        // At 1:1 native resolution (input == output) with Pre-AA or RCAS active, skip the
+        // redundant 12-tap EASU pass to run pure Native AA + Conservative RCAS with lower VRAM.
+        const bool isNative1to1 =
+            (desc.inputWidth == desc.outputWidth && desc.inputHeight == desc.outputHeight);
+        const bool runEasu = !isNative1to1 || (!desc.enablePreEasuAA && !desc.enableRcas);
+        const bool preAaWritesCallerOut =
+            desc.enablePreEasuAA && !runEasu && !desc.enableRcas && (desc.outputColor != nullptr);
+        const bool needPreAaTex = desc.enablePreEasuAA && !preAaWritesCallerOut;
+        const bool needEasuTex = runEasu && (desc.enableRcas || desc.outputColor == nullptr);
         const bool needRcasOutTex = desc.enableRcas && (desc.outputColor == nullptr);
 
         if (!EnsureIntermediateTextures(
@@ -256,23 +265,30 @@ public:
                 desc.outputHeight,
                 desiredFmt,
                 needPreAaTex,
+                needEasuTex,
                 needRcasOutTex))
         {
             return false;
         }
 
         SDL_GPUTexture *easuInputTex = desc.inputColor;
+        m_lastOutputTex = nullptr;
 
         // -------------------------------------------------------------------
         // Pass 1: Mandatory ADR-006 §3 #1 Pre-EASU Perceptual Spatial AA
         // -------------------------------------------------------------------
-        if (desc.enablePreEasuAA && m_preAaTex != nullptr)
+        if (desc.enablePreEasuAA)
         {
+            SDL_GPUTexture *preAaDstTex = preAaWritesCallerOut ? desc.outputColor : m_preAaTex;
+            if (preAaDstTex == nullptr)
+            {
+                return false;
+            }
             SDL_GPUStorageTextureReadWriteBinding rwTex = {};
-            rwTex.texture = m_preAaTex;
+            rwTex.texture = preAaDstTex;
             rwTex.mip_level = 0u;
             rwTex.layer = 0u;
-            rwTex.cycle = true;
+            rwTex.cycle = (preAaDstTex == m_preAaTex);
 
             SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(cmdBuf, &rwTex, 1u, nullptr, 0u);
             if (pass == nullptr)
@@ -301,15 +317,22 @@ public:
                 pass, (desc.inputWidth + 7u) / 8u, (desc.inputHeight + 7u) / 8u, 1u);
             SDL_EndGPUComputePass(pass);
 
-            easuInputTex = m_preAaTex;
+            easuInputTex = preAaDstTex;
+            m_lastOutputTex = preAaDstTex;
         }
 
         // -------------------------------------------------------------------
         // Pass 2: AMD FidelityFX FSR 1.0 EASU (12-Tap Directional Upsample)
         // -------------------------------------------------------------------
-        SDL_GPUTexture *easuDstTex =
-            (!desc.enableRcas && desc.outputColor != nullptr) ? desc.outputColor : m_easuTex;
+        SDL_GPUTexture *easuDstTex = easuInputTex;
+        if (runEasu)
         {
+            easuDstTex =
+                (!desc.enableRcas && desc.outputColor != nullptr) ? desc.outputColor : m_easuTex;
+            if (easuDstTex == nullptr)
+            {
+                return false;
+            }
             SDL_GPUStorageTextureReadWriteBinding rwTex = {};
             rwTex.texture = easuDstTex;
             rwTex.mip_level = 0u;
@@ -344,9 +367,9 @@ public:
             SDL_DispatchGPUCompute(
                 pass, (desc.outputWidth + 7u) / 8u, (desc.outputHeight + 7u) / 8u, 1u);
             SDL_EndGPUComputePass(pass);
-        }
 
-        m_lastOutputTex = easuDstTex;
+            m_lastOutputTex = easuDstTex;
+        }
 
         // -------------------------------------------------------------------
         // Pass 3: AMD FidelityFX FSR 1.0 Conservative RCAS Sharpening
@@ -434,6 +457,7 @@ public:
         m_outputWidth = 0u;
         m_outputHeight = 0u;
         m_hasPreAaTex = false;
+        m_hasEasuTex = false;
         m_hasRcasOutTex = false;
         m_allocatedBytes = 0ull;
     }
@@ -479,13 +503,15 @@ private:
         uint32_t outH,
         SDL_GPUTextureFormat fmt,
         bool needPreAa,
+        bool needEasu,
         bool needRcasOut)
     {
         const bool sameLayout =
             (m_inputWidth == inW && m_inputHeight == inH && m_outputWidth == outW &&
              m_outputHeight == outH && m_texFormat == fmt && m_hasPreAaTex == needPreAa &&
-             m_hasRcasOutTex == needRcasOut && m_easuTex != nullptr &&
-             (!needPreAa || m_preAaTex != nullptr) && (!needRcasOut || m_rcasOutTex != nullptr));
+             m_hasEasuTex == needEasu && m_hasRcasOutTex == needRcasOut &&
+             (!needPreAa || m_preAaTex != nullptr) && (!needEasu || m_easuTex != nullptr) &&
+             (!needRcasOut || m_rcasOutTex != nullptr));
         if (sameLayout)
         {
             return true;
@@ -503,11 +529,14 @@ private:
             }
         }
 
-        m_easuTex = CreateComputeStorageTexture2D(device, outW, outH, fmt);
-        if (m_easuTex == nullptr)
+        if (needEasu)
         {
-            ReleaseResources(device);
-            return false;
+            m_easuTex = CreateComputeStorageTexture2D(device, outW, outH, fmt);
+            if (m_easuTex == nullptr)
+            {
+                ReleaseResources(device);
+                return false;
+            }
         }
 
         if (needRcasOut)
@@ -526,11 +555,12 @@ private:
         m_outputWidth = outW;
         m_outputHeight = outH;
         m_hasPreAaTex = needPreAa;
+        m_hasEasuTex = needEasu;
         m_hasRcasOutTex = needRcasOut;
 
         const uint64_t bpp = uint64_t(FormatBytesPerPixel(fmt));
         const uint64_t preBytes = needPreAa ? (uint64_t(inW) * uint64_t(inH) * bpp) : 0ull;
-        const uint64_t easuBytes = uint64_t(outW) * uint64_t(outH) * bpp;
+        const uint64_t easuBytes = needEasu ? (uint64_t(outW) * uint64_t(outH) * bpp) : 0ull;
         const uint64_t rcasBytes = needRcasOut ? (uint64_t(outW) * uint64_t(outH) * bpp) : 0ull;
         m_allocatedBytes = preBytes + easuBytes + rcasBytes;
         return true;
@@ -559,6 +589,7 @@ private:
     uint32_t m_outputWidth;
     uint32_t m_outputHeight;
     bool m_hasPreAaTex;
+    bool m_hasEasuTex;
     bool m_hasRcasOutTex;
     uint64_t m_allocatedBytes;
     bool m_initialized;

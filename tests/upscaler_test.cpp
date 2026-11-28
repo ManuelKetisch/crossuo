@@ -286,14 +286,106 @@ void TestFsr1EasuAndConservativeRcasClamping()
         EXPECT_NEAR(out[2], 0.0f, 1e-6f);
     }
 
-    // Normal midtone edge sharpens gently without overshoot or NaN.
+    // Normal midtone edge sharpens gently without overshoot or NaN, and SDR sharpness=0.50
+    // produces strictly stronger crispness than sharpness=0.0 while keeping 0.0/1.0 zero-ringing.
     {
         const float e[3] = { 0.60f, 0.55f, 0.50f };
         const float n[3] = { 0.30f, 0.30f, 0.30f };
-        float out[3] = {};
-        Fsr1_EvaluateRcasSample(e, n, n, n, n, 0.25f, false, true, out);
-        EXPECT_TRUE(out[0] > e[0] && out[0] <= 1.0f);
+        float outOff[3] = {};
+        float outDef[3] = {};
+        float outMax[3] = {};
+        Fsr1_EvaluateRcasSample(e, n, n, n, n, 0.0f, false, true, outOff);
+        Fsr1_EvaluateRcasSample(e, n, n, n, n, 0.25f, false, true, outDef);
+        Fsr1_EvaluateRcasSample(e, n, n, n, n, kFsr1MaxConservativeRcasSharpness, false, true, outMax);
+        EXPECT_NEAR(outOff[0], e[0], 1e-5f);
+        EXPECT_TRUE(outDef[0] > e[0] && outDef[0] <= 1.0f);
+        EXPECT_TRUE(outMax[0] > outDef[0] && outMax[0] <= 1.0f);
+
+        // SDR dark center (e=0, neighbors=1) and bright peak (e=1, neighbors=0) stay clamped cleanly.
+        const float darkE[3] = { 0.0f, 0.0f, 0.0f };
+        const float brightN[3] = { 1.0f, 1.0f, 1.0f };
+        float darkOut[3] = {};
+        float brightOut[3] = {};
+        Fsr1_EvaluateRcasSample(darkE, brightN, brightN, brightN, brightN, 0.50f, false, false, darkOut);
+        Fsr1_EvaluateRcasSample(brightN, darkE, darkE, darkE, darkE, 0.50f, false, false, brightOut);
+        EXPECT_NEAR(darkOut[0], 0.0f, 1e-6f);
+        EXPECT_NEAR(brightOut[0], 1.0f, 1e-6f);
     }
+}
+
+void TestTierBLiveModeSwitchingAndNative1xContract()
+{
+    const int tierB = static_cast<int>(xuoassist::ModernRendererTier::TierB_Diorama);
+
+    // Register builtin factories so live switching exercises the exact production registry.
+    UpscalerFSR_RegisterFactory();
+    UpscalerDLSS_RegisterFactory();
+    UnregisterUpscalerFactory(UpscalerBackendKind::MetalFX);
+
+    const int switchOrder[6] = {
+        static_cast<int>(xuoassist::ModernUpscalerMode::FSR),
+        static_cast<int>(xuoassist::ModernUpscalerMode::Off),
+        static_cast<int>(xuoassist::ModernUpscalerMode::MMpx),
+        static_cast<int>(xuoassist::ModernUpscalerMode::MetalFX),
+        static_cast<int>(xuoassist::ModernUpscalerMode::DLSS),
+        static_cast<int>(xuoassist::ModernUpscalerMode::FSR),
+    };
+    const UpscalerBackendKind expectedBackends[6] = {
+        UpscalerBackendKind::FSR1,
+        UpscalerBackendKind::Native1x,
+        UpscalerBackendKind::MMpx,
+        UpscalerBackendKind::FSR1,
+        UpscalerBackendKind::FSR1,
+        UpscalerBackendKind::FSR1,
+    };
+    const bool expectedCompute[6] = { true, false, false, true, true, true };
+    const bool expectedFallback[6] = { false, false, false, true, true, false };
+
+    for (int i = 0; i < 6; ++i)
+    {
+        const UpscalerResolutionResult res = ResolveEffectiveUpscaler(tierB, switchOrder[i], true);
+        EXPECT_TRUE(res.effectiveBackend == expectedBackends[i]);
+        EXPECT_TRUE(res.usesTierBComputeUpscaler == expectedCompute[i]);
+        EXPECT_TRUE(res.fellBack == expectedFallback[i]);
+        EXPECT_TRUE(res.effectiveName != nullptr && res.effectiveName[0] != '\0');
+        EXPECT_TRUE(res.statusReason != nullptr && res.statusReason[0] != '\0');
+    }
+
+    // Verify FSR1 factory executes cleanly for both 2x Retina upscale (Pre-AA + EASU + RCAS)
+    // and 1:1 native display (Native AA + RCAS fast path) and releases resources cleanly.
+    std::unique_ptr<IUpscaler> fsr = CreateUpscaler(UpscalerBackendKind::FSR1);
+    EXPECT_TRUE(fsr != nullptr);
+    EXPECT_TRUE(fsr->IsAvailable());
+
+    int dummyDevice = 0;
+    int dummyCmd = 0;
+    int dummyTex = 0;
+    SDL_GPUDevice *devPtr = reinterpret_cast<SDL_GPUDevice *>(&dummyDevice);
+    SDL_GPUCommandBuffer *cmdPtr = reinterpret_cast<SDL_GPUCommandBuffer *>(&dummyCmd);
+    SDL_GPUTexture *texPtr = reinterpret_cast<SDL_GPUTexture *>(&dummyTex);
+
+    EXPECT_TRUE(fsr->Init(devPtr));
+
+    UpscalerDispatchDesc desc2x;
+    desc2x.inputColor = texPtr;
+    desc2x.inputWidth = 962u;
+    desc2x.inputHeight = 689u;
+    desc2x.outputWidth = 1924u;
+    desc2x.outputHeight = 1378u;
+    desc2x.sharpness = kFsr1MaxConservativeRcasSharpness;
+    desc2x.enablePreEasuAA = true;
+    desc2x.enableRcas = true;
+    desc2x.inputIsHdrLinear = false;
+    EXPECT_TRUE(fsr->Execute(devPtr, cmdPtr, desc2x));
+
+    UpscalerDispatchDesc desc1x = desc2x;
+    desc1x.outputWidth = 962u;
+    desc1x.outputHeight = 689u;
+    EXPECT_TRUE(fsr->Execute(devPtr, cmdPtr, desc1x));
+
+    fsr->ReleaseResources(devPtr);
+    EXPECT_TRUE(fsr->GetAllocatedBytes() == 0ull);
+    fsr->Shutdown(devPtr);
 }
 
 void TestUnjitteredPostUpscaleSpriteContract()
@@ -382,6 +474,7 @@ int main()
     TestClassicAndTierAAutoSelectMmpx();
     TestTierBOptionBFallbacksAndFsrSelection();
     TestFsr1EasuAndConservativeRcasClamping();
+    TestTierBLiveModeSwitchingAndNative1xContract();
     TestUnjitteredPostUpscaleSpriteContract();
     TestTierBUnifiedMemoryVramBudgetAndModernConfigRoundTrip();
 
@@ -390,6 +483,6 @@ int main()
         std::fprintf(stderr, "upscaler_test FAILED (%d failures)\n", g_Failures);
         return 1;
     }
-    std::printf("upscaler_test PASSED (all 6 suites)\n");
+    std::printf("upscaler_test PASSED (all 7 suites)\n");
     return 0;
 }

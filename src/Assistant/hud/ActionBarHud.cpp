@@ -4,6 +4,8 @@
 
 #if defined(XUO_ASSISTANT)
 
+#include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -13,6 +15,8 @@
 #include "../AssistantWindow.h"
 #include "../core/global.h"
 #include "../core/itemcounters.h"
+#include "../core/itemcounters_rules.h"
+#include "../core/playerinventory.h"
 #include "../core/world.h"
 #include "../script/scriptstate.h"
 #include "CrossUO.h"
@@ -33,6 +37,10 @@ ModernProtocol::HandlerId s_CooldownHandlerId = 0u;
 ModernProtocol::HandlerId s_WelcomeHandlerId = 0u;
 ModernProtocol::HandlerId s_CapsChangedHandlerId = 0u;
 bool s_WasNegotiated = false;
+SuppliesSnapshot s_CachedSupplies;
+uint64_t s_CachedSuppliesRev = 0u;
+uint64_t s_CachedInventoryRev = 0u;
+bool s_HasCachedSupplies = false;
 
 void CopyStr(char *dst, size_t dstSize, const char *src)
 {
@@ -208,26 +216,50 @@ const QuickBindPreset kQuickBindPresets[] = {
     { ActionSlotKind::Skill, 38, 0xFFFF, "Tracking", "Skills" },
 };
 
-int CountItemRecursive(const CGameItem *container, uint16_t graphic, uint16_t hue, int depth)
+int CountItemInPlayerInventory(uint16_t graphic, uint16_t hue)
 {
-    if (container == nullptr || depth > 4)
-    {
-        return 0;
-    }
     int total = 0;
-    for (CBaseQueueItem *node = container->m_Items; node != nullptr; node = node->m_Next)
-    {
-        const CGameItem *item = static_cast<const CGameItem *>(node);
-        if (item->Graphic == graphic && (hue == 0xFFFF || item->Color == hue))
-        {
-            total += (item->Count > 0u) ? static_cast<int>(item->Count) : 1;
-        }
-        if (item->m_Items != nullptr)
-        {
-            total += CountItemRecursive(item, graphic, hue, depth + 1);
-        }
-    }
+    PlayerInventory_ForEachItem(
+        [&](const CGameItem *item, uint8_t) -> bool {
+            if (item->Graphic == graphic && !item->Dragged &&
+                ItemCounters_HueMatches(hue, item->Color))
+            {
+                total += (item->Count > 0u) ? static_cast<int>(item->Count) : 1;
+            }
+            return true;
+        },
+        /*recurseProtected=*/false);
     return total;
+}
+
+CGameItem *FindUsableItemInPlayerInventory(uint16_t graphic, uint16_t hue)
+{
+    CGameItem *best = nullptr;
+    uint16_t bestColor = 0xFFFFu;
+    PlayerInventory_ForEachItem(
+        [&](const CGameItem *item, uint8_t) -> bool {
+            if (item->Graphic != graphic || item->Count == 0u || item->Dragged)
+            {
+                return true;
+            }
+            if (!ItemCounters_HueMatches(hue, item->Color))
+            {
+                return true;
+            }
+            if (hue == 0xFFFFu)
+            {
+                if (best == nullptr || item->Color < bestColor)
+                {
+                    best = const_cast<CGameItem *>(item);
+                    bestColor = item->Color;
+                }
+                return true;
+            }
+            best = const_cast<CGameItem *>(item);
+            return false;
+        },
+        /*recurseProtected=*/false);
+    return best;
 }
 
 int QuerySupplyCount(uint16_t graphic, uint16_t hue, const SuppliesSnapshot *cachedSupplies)
@@ -237,7 +269,9 @@ int QuerySupplyCount(uint16_t graphic, uint16_t hue, const SuppliesSnapshot *cac
         for (size_t i = 0; i < cachedSupplies->Entries.size(); ++i)
         {
             const SupplyCounter &entry = cachedSupplies->Entries[i];
-            const bool hueMatches = (hue == 0xFFFF) ? (entry.Hue == 0xFFFF) : (entry.Hue == hue);
+            const bool hueMatches = (hue == 0xFFFFu)
+                ? (entry.Hue == 0xFFFFu)
+                : (entry.Hue != 0xFFFFu && ItemCounters_HueMatches(hue, entry.Hue));
             if (entry.Graphic == graphic && hueMatches && entry.Count >= 0)
             {
                 return entry.Count;
@@ -248,12 +282,7 @@ int QuerySupplyCount(uint16_t graphic, uint16_t hue, const SuppliesSnapshot *cac
     {
         return 0;
     }
-    const CGameItem *backpack = g_Player->FindLayer(OL_BACKPACK);
-    if (backpack == nullptr)
-    {
-        return 0;
-    }
-    return CountItemRecursive(backpack, graphic, hue, 0);
+    return CountItemInPlayerInventory(graphic, hue);
 }
 
 void ExecuteActionSlot(ActionBarState &state, int slotIndex)
@@ -297,15 +326,11 @@ void ExecuteActionSlot(ActionBarState &state, int slotIndex)
         case ActionSlotKind::SupplyItem:
         {
             const uint16_t graphic = static_cast<uint16_t>(slot.ActionId);
-            CGameItem *backpack = g_Player->FindLayer(OL_BACKPACK);
-            if (backpack != nullptr)
+            CGameItem *found = FindUsableItemInPlayerInventory(graphic, slot.ItemHue);
+            if (found != nullptr)
             {
-                CGameItem *found = backpack->FindItem(graphic, slot.ItemHue);
-                if (found != nullptr)
-                {
-                    g_Game.DoubleClick(found->Serial);
-                    break;
-                }
+                g_Game.DoubleClick(found->Serial);
+                break;
             }
             if (AssistantWindow_IsAssistantInitialized())
             {
@@ -377,7 +402,7 @@ void DrawBuffStrip(const ImGuiViewport *viewport, float anchorBottomY)
             }
 
             const ImVec2 textSize = ImGui::CalcTextSize(chipLabel);
-            const ImVec2 chipSize(textSize.x + 12.0f, textSize.y + 8.0f);
+            const ImVec2 chipSize(textSize.x + 20.0f, textSize.y + 9.0f);
             const ImVec2 pMin = ImGui::GetCursorScreenPos();
             const ImVec2 pMax(pMin.x + chipSize.x, pMin.y + chipSize.y);
 
@@ -386,24 +411,43 @@ void DrawBuffStrip(const ImGuiViewport *viewport, float anchorBottomY)
             const bool hovered = ImGui::IsItemHovered();
             ImGui::PopID();
 
-            const ImU32 borderCol = hovered ? ThemePalette::BrightGold : ThemePalette::AgedBronze;
-            DrawBeveledFrame(dl, pMin, pMax, ThemePalette::ObsidianPanel, borderCol, 3.0f, 1.2f);
-            dl->AddText(
-                ImVec2(pMin.x + 6.0f, pMin.y + 4.0f),
-                ThemePalette::ParchmentText,
-                chipLabel);
+            const ImU32 chipAccent = hovered ? ThemePalette::HighlightGild : ThemePalette::BurnishedBrass;
+            DrawDropShadow(dl, pMin, pMax, 3.0f, 5.0f, 0.7f);
+            DrawBeveledFrame(dl, pMin, pMax, ThemePalette::ObsidianPanel, chipAccent, 3.0f, hovered ? 1.5f : 1.15f);
+
+            // Subtle gilded diamond pip on left edge of buff pill
+            const float cy = (pMin.y + pMax.y) * 0.5f;
+            const float cx = pMin.x + 7.5f;
+            dl->AddQuadFilled(
+                ImVec2(cx, cy - 2.8f),
+                ImVec2(cx + 2.8f, cy),
+                ImVec2(cx, cy + 2.8f),
+                ImVec2(cx - 2.8f, cy),
+                hovered ? ThemePalette::HighlightGild : ThemePalette::FiligreeGold);
+
+            const ImVec2 txtPos(std::floor(pMin.x + 14.0f), std::floor(pMin.y + (chipSize.y - textSize.y) * 0.5f));
+            dl->AddText(ImVec2(txtPos.x + 1.0f, txtPos.y + 1.0f), ThemePalette::TextShadow, chipLabel);
+            dl->AddText(txtPos, ThemePalette::IvoryTitle, chipLabel);
 
             if (hovered)
             {
                 ImGui::BeginTooltip();
-                ImGui::Text("%s", rawName);
+                DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::FiligreeGold);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
+                    "%s",
+                    rawName);
+                OrnateSeparator(ThemePalette::AgedBronzeDim, 3.0f);
                 if (!remText.empty())
                 {
-                    ImGui::TextDisabled("Remaining: %s", remText.c_str());
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(ThemePalette::StatValueGold),
+                        "Remaining: %s",
+                        remText.c_str());
                 }
                 else
                 {
-                    ImGui::TextDisabled("Active");
+                    ImGui::TextDisabled("Active Effect");
                 }
                 ImGui::EndTooltip();
             }
@@ -427,16 +471,19 @@ float DrawCastbar(const ImGuiViewport *viewport, ActionBarState &state, float an
 
     const bool interrupted = ActionBar_IsCastInterruptFlashing(state.Castbar, g_Ticks);
 
-    const float barW = 280.0f;
-    const float barH = 20.0f;
-    const float windowH = barH + 10.0f;
+    const float barW = 304.0f;
+    const float barH = 22.0f;
+    const float padX = 10.0f;
+    const float padY = 6.0f;
+    const float windowW = barW + padX * 2.0f;
+    const float windowH = barH + padY * 2.0f;
 
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::SetNextWindowPos(
         ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, anchorBottomY - 6.0f),
         ImGuiCond_Always,
         ImVec2(0.5f, 1.0f));
-    ImGui::SetNextWindowSize(ImVec2(barW + 12.0f, windowH), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(windowW, windowH), ImGuiCond_Always);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoDocking |
@@ -447,12 +494,13 @@ float DrawCastbar(const ImGuiViewport *viewport, ActionBarState &state, float an
                                    ImGuiWindowFlags_NoTitleBar |
                                    ImGuiWindowFlags_NoBackground;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 5.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
     if (ImGui::Begin("##ModernHudCastbar", nullptr, flags))
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        const ImVec2 pMin = ImGui::GetCursorScreenPos();
-        const ImVec2 pMax(pMin.x + barW, pMin.y + barH);
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winMax(winPos.x + windowW, winPos.y + windowH);
 
         char castLabel[80] = {};
         const char *spellName =
@@ -476,14 +524,18 @@ float DrawCastbar(const ImGuiViewport *viewport, ActionBarState &state, float an
         const ImU32 fillTop = interrupted ? ThemePalette::HealthTop : ThemePalette::CastTop;
         const ImU32 borderCol =
             interrupted
-                ? IM_COL32(240, 72, 72, 255)
-                : (state.Castbar.Authoritative ? ThemePalette::BrightGold : ThemePalette::TarnishedGold);
+                ? ThemePalette::CrimsonAccent
+                : (state.Castbar.Authoritative ? ThemePalette::HighlightGild : ThemePalette::FiligreeGold);
 
-        DrawVitalBar(dl, pMin, pMax, progress, fillBottom, fillTop, borderCol, castLabel);
+        DrawOrnatePanel(dl, winPos, winMax, borderCol, 5.0f, true, true, false);
+
+        const ImVec2 pMin(winPos.x + padX, winPos.y + padY);
+        const ImVec2 pMax(pMin.x + barW, pMin.y + barH);
+        DrawOrnateBar(dl, pMin, pMax, progress, fillBottom, fillTop, borderCol, castLabel, true, true);
         ImGui::Dummy(ImVec2(barW, barH));
     }
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 
     return anchorBottomY - windowH - 6.0f;
 }
@@ -1121,6 +1173,10 @@ void ActionBarHud_Reset()
     ActionBar_ClearAllCooldowns(s_ActionBarState);
     s_ContextSlotIndex = -1;
     s_WasNegotiated = false;
+    s_CachedSupplies = SuppliesSnapshot();
+    s_CachedSuppliesRev = 0u;
+    s_CachedInventoryRev = 0u;
+    s_HasCachedSupplies = false;
 }
 
 void ActionBarHud_Draw(bool *settingsDrawerOpen)
@@ -1150,26 +1206,40 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
     }
     s_WasNegotiated = negotiated;
 
-    // Snapshot supplies once per frame only when X:UO Assist is initialized.
-    SuppliesSnapshot suppliesSnapshot;
+    // Refresh cached supplies immediately whenever ItemCounters or PlayerInventory revisions advance.
     const SuppliesSnapshot *suppliesPtr = nullptr;
     if (AssistantWindow_IsAssistantInitialized() && g_Player != nullptr && g_World != nullptr)
     {
-        suppliesSnapshot = ItemCounters_GetSupplies();
-        suppliesPtr = &suppliesSnapshot;
+        const uint64_t counterRev = ItemCounters_Revision();
+        const uint64_t invRev = PlayerInventory_GetRevision();
+        if (!s_HasCachedSupplies || counterRev != s_CachedSuppliesRev || invRev != s_CachedInventoryRev)
+        {
+            s_CachedSupplies = ItemCounters_GetSupplies();
+            s_CachedSuppliesRev = ItemCounters_Revision();
+            s_CachedInventoryRev = PlayerInventory_GetRevision();
+            s_HasCachedSupplies = true;
+        }
+        suppliesPtr = &s_CachedSupplies;
+    }
+    else
+    {
+        s_HasCachedSupplies = false;
     }
 
-    const float slotSize = 46.0f;
-    const float slotGap = 4.0f;
-    const float orbRadius = 29.0f;
+    const float slotSize = 48.0f;
+    const float slotGap = 5.0f;
+    const float orbRadius = 31.0f;
+    const float rightColW = 90.0f;
+    const float barPadX = 14.0f;
+    const float barPadY = 10.0f;
     const float barInnerW =
-        (orbRadius * 2.0f + 10.0f) +
+        (orbRadius * 2.0f + 12.0f) +
         (static_cast<float>(kActionBarSlotCount) * slotSize +
          static_cast<float>(kActionBarSlotCount - 1) * slotGap) +
-        10.0f +
+        12.0f +
         (orbRadius * 2.0f + 10.0f) +
-        94.0f;
-    const float barH = 80.0f;
+        rightColW;
+    const float barH = orbRadius * 2.0f + barPadY * 2.0f;
     const float bottomMargin = 14.0f;
 
     const float actionBarTopY =
@@ -1186,7 +1256,7 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
             viewport->WorkPos.y + viewport->WorkSize.y - bottomMargin),
         ImGuiCond_Always,
         ImVec2(0.5f, 1.0f));
-    ImGui::SetNextWindowSize(ImVec2(barInnerW + 20.0f, barH), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(barInnerW + barPadX * 2.0f, barH), ImGuiCond_Always);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoDocking |
@@ -1194,22 +1264,17 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                                    ImGuiWindowFlags_NoMove |
                                    ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoTitleBar;
+                                   ImGuiWindowFlags_NoTitleBar |
+                                   ImGuiWindowFlags_NoBackground;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(barPadX, barPadY));
     if (ImGui::Begin("##ModernHudActionBar", nullptr, flags))
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
         const ImVec2 winPos = ImGui::GetWindowPos();
         const ImVec2 winSize = ImGui::GetWindowSize();
-        DrawBeveledFrame(
-            dl,
-            winPos,
-            ImVec2(winPos.x + winSize.x, winPos.y + winSize.y),
-            ThemePalette::ObsidianBg,
-            ThemePalette::AgedBronze,
-            4.0f,
-            1.5f);
+        const ImVec2 winMax(winPos.x + winSize.x, winPos.y + winSize.y);
 
         // Read player vitals safely (null-safe on login / debug screen).
         const uint16_t hits = (g_Player != nullptr) ? g_Player->Hits : 0;
@@ -1222,11 +1287,14 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
         const bool mortal = (g_Player != nullptr) && g_Player->YellowHits();
         const bool warmode = (g_Player != nullptr) && g_Player->Warmode;
 
+        const ImU32 barAccent = warmode ? ThemePalette::CrimsonAccent : ThemePalette::BurnishedBrass;
+        DrawOrnatePanel(dl, winPos, winMax, barAccent, 6.0f, true, true, true);
+
         const float hpFrac = (maxHits > 0u) ? (static_cast<float>(hits) / static_cast<float>(maxHits)) : 0.0f;
         const float mpFrac = (maxMana > 0u) ? (static_cast<float>(mana) / static_cast<float>(maxMana)) : 0.0f;
         const float stFrac = (maxStam > 0u) ? (static_cast<float>(stam) / static_cast<float>(maxStam)) : 0.0f;
 
-        // 1) Left: Hit Points Orb
+        // 1) Left: Alchemical Hit Points Orb
         {
             const ImVec2 orbStart = ImGui::GetCursorScreenPos();
             const ImVec2 orbCenter(orbStart.x + orbRadius, orbStart.y + orbRadius);
@@ -1251,35 +1319,43 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                 hpFrac,
                 hpBottom,
                 hpTop,
-                warmode ? ThemePalette::WarModeActive : ThemePalette::AgedBronze,
+                warmode ? ThemePalette::WarModeActive : ThemePalette::BurnishedBrass,
                 hpText,
                 "HP");
             ImGui::InvisibleButton("##hpOrb", ImVec2(orbRadius * 2.0f, orbRadius * 2.0f));
             if (ImGui::IsItemHovered())
             {
                 ImGui::BeginTooltip();
-                ImGui::Text("Hit Points: %u / %u", static_cast<unsigned>(hits), static_cast<unsigned>(maxHits));
+                DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::CrimsonAccent);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
+                    "Hit Points: %u / %u",
+                    static_cast<unsigned>(hits),
+                    static_cast<unsigned>(maxHits));
                 if (poisoned)
                 {
-                    ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "Poisoned");
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(ThemePalette::EmeraldAccent), "Poisoned");
                 }
                 if (mortal)
                 {
-                    ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f), "Mortal Strike");
+                    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(ThemePalette::WarmAmberAccent), "Mortal Strike");
                 }
                 ImGui::EndTooltip();
             }
         }
 
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, 12.0f);
 
-        // 2) Center: 12 Action Slots
+        // 2) Center: 12 Carved Action Slot Wells
         ImGui::BeginGroup();
         const float slotsTopPad = (orbRadius * 2.0f - slotSize) * 0.5f;
         if (slotsTopPad > 0.0f)
         {
             ImGui::Dummy(ImVec2(0.0f, slotsTopPad));
         }
+
+        ImFont *slotFont = ImGui::GetFont();
+        const float keyFontSize = ImGui::GetFontSize() * 0.82f;
 
         for (int i = 0; i < kActionBarSlotCount; ++i)
         {
@@ -1315,65 +1391,76 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                 abilityActive = ((g_Ability[abIdx] & 0x80) != 0);
             }
 
-            const ImU32 bgCol = active
-                                    ? ThemePalette::SlotActiveBg
-                                    : (hovered ? ThemePalette::SlotHoverBg : ThemePalette::SlotWellBg);
-            const ImU32 borderCol = abilityActive
-                                        ? ThemePalette::BrightGold
-                                        : (hovered ? ThemePalette::TarnishedGold : ThemePalette::AgedBronzeDim);
-
-            DrawBeveledFrame(dl, pMin, pMax, bgCol, borderCol, 3.0f, abilityActive ? 2.0f : 1.25f);
-
+            ImU32 slotAccent = 0u;
             if (abilityActive)
             {
-                dl->AddRectFilled(
-                    ImVec2(pMin.x + 2.0f, pMin.y + 2.0f),
-                    ImVec2(pMax.x - 2.0f, pMax.y - 2.0f),
-                    IM_COL32(236, 198, 92, 42),
-                    2.0f);
+                slotAccent = ThemePalette::HighlightGild;
+            }
+            else if (slot.Kind == ActionSlotKind::Spell)
+            {
+                slotAccent = WithAlpha(ThemePalette::ArcaneAzure, 175);
+            }
+            else if (slot.Kind == ActionSlotKind::WeaponAbility)
+            {
+                slotAccent = WithAlpha(ThemePalette::WarmAmberAccent, 185);
+            }
+            else if (slot.Kind == ActionSlotKind::SupplyItem)
+            {
+                slotAccent = WithAlpha(ThemePalette::EmeraldAccent, 165);
+            }
+            else if (slot.Kind == ActionSlotKind::Skill)
+            {
+                slotAccent = WithAlpha(ThemePalette::RelicViolet, 165);
             }
 
-            // Keybind badge (top-left)
+            DrawOrnateSlotWell(dl, pMin, pMax, slotAccent, hovered, active, abilityActive, 4.0f);
+
+            // Keybind badge (top-left, crisp scaled antique gold)
             if (slot.Keybind[0] != '\0')
             {
-                dl->AddText(
-                    ImVec2(pMin.x + 4.0f, pMin.y + 2.0f),
-                    ThemePalette::MutedAshText,
-                    slot.Keybind);
+                const ImVec2 kbPos(std::floor(pMin.x + 4.0f), std::floor(pMin.y + 2.0f));
+                const ImU32 kbCol = hovered ? ThemePalette::HighlightGild : ThemePalette::MutedAshText;
+                if (slotFont != nullptr && keyFontSize > 0.0f)
+                {
+                    dl->AddText(slotFont, keyFontSize, ImVec2(kbPos.x + 1.0f, kbPos.y + 1.0f), ThemePalette::TextShadow, slot.Keybind);
+                    dl->AddText(slotFont, keyFontSize, kbPos, kbCol, slot.Keybind);
+                }
+                else
+                {
+                    dl->AddText(kbPos, kbCol, slot.Keybind);
+                }
             }
 
-            // Short label (centered)
+            // Short label (centered with shadow)
             if (slot.Kind != ActionSlotKind::Empty && slot.Label[0] != '\0')
             {
                 const ImVec2 lblSize = ImGui::CalcTextSize(slot.Label);
-                const float lx = pMin.x + (slotSize - lblSize.x) * 0.5f;
-                const float ly = pMin.y + (slotSize - lblSize.y) * 0.5f + 2.0f;
+                const float lx = std::floor(pMin.x + (slotSize - lblSize.x) * 0.5f);
+                const float ly = std::floor(pMin.y + (slotSize - lblSize.y) * 0.5f + 2.0f);
                 dl->PushClipRect(
-                    ImVec2(pMin.x + 2.0f, pMin.y + 2.0f),
-                    ImVec2(pMax.x - 2.0f, pMax.y - 2.0f),
+                    ImVec2(pMin.x + 3.0f, pMin.y + 3.0f),
+                    ImVec2(pMax.x - 3.0f, pMax.y - 3.0f),
                     true);
                 dl->AddText(ImVec2(lx + 1.0f, ly + 1.0f), ThemePalette::TextShadow, slot.Label);
                 dl->AddText(
                     ImVec2(lx, ly),
-                    abilityActive ? ThemePalette::BrightGold : ThemePalette::ParchmentText,
+                    abilityActive ? ThemePalette::HighlightGild : ThemePalette::IvoryTitle,
                     slot.Label);
                 dl->PopClipRect();
             }
 
-            // Supply count badge (bottom-right)
+            // Supply count dark-stone pill (bottom-right)
             if (slot.Kind == ActionSlotKind::SupplyItem)
             {
                 const int count = QuerySupplyCount(
                     static_cast<uint16_t>(slot.ActionId), slot.ItemHue, suppliesPtr);
                 char cntBuf[16] = {};
                 snprintf(cntBuf, sizeof(cntBuf), "%d", count);
-                const ImVec2 cntSize = ImGui::CalcTextSize(cntBuf);
-                const ImVec2 cntPos(pMax.x - cntSize.x - 3.0f, pMax.y - cntSize.y - 2.0f);
-                dl->AddText(ImVec2(cntPos.x + 1.0f, cntPos.y + 1.0f), ThemePalette::TextShadow, cntBuf);
-                dl->AddText(
-                    cntPos,
-                    count > 0 ? ThemePalette::BrightGold : IM_COL32(220, 74, 74, 255),
-                    cntBuf);
+                DrawOrnateQuantityPill(
+                    dl,
+                    pMax,
+                    cntBuf,
+                    count > 0 ? ThemePalette::BrightGold : ThemePalette::StatNegative);
             }
 
             // Radial cooldown sweep overlay (driven by 0x04 Cooldown)
@@ -1385,25 +1472,31 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                 char cdBuf[16] = {};
                 snprintf(cdBuf, sizeof(cdBuf), "%.1f", static_cast<double>(cdRemMs) / 1000.0);
                 const ImVec2 cdSize = ImGui::CalcTextSize(cdBuf);
-                dl->AddText(
-                    ImVec2(
-                        pMin.x + (slotSize - cdSize.x) * 0.5f,
-                        pMin.y + (slotSize - cdSize.y) * 0.5f),
-                    ThemePalette::BrightGold,
-                    cdBuf);
+                const ImVec2 cdPos(
+                    std::floor(pMin.x + (slotSize - cdSize.x) * 0.5f),
+                    std::floor(pMin.y + (slotSize - cdSize.y) * 0.5f));
+                dl->AddText(ImVec2(cdPos.x + 1.0f, cdPos.y + 1.0f), ThemePalette::TextShadow, cdBuf);
+                dl->AddText(cdPos, ThemePalette::HighlightGild, cdBuf);
             }
 
             if (hovered)
             {
                 ImGui::BeginTooltip();
-                ImGui::Text(
+                DrawOrnateTooltipPopupChrome(
+                    ImGui::GetWindowDrawList(),
+                    slotAccent != 0u ? slotAccent : ThemePalette::BurnishedBrass);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
                     "[%s] %s",
                     slot.Keybind,
                     slot.Kind == ActionSlotKind::Empty ? "Empty Slot" : slot.Label);
                 if (abilityActive)
                 {
-                    ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "Weapon Ability Active");
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(ThemePalette::HighlightGild),
+                        "Weapon Ability Active");
                 }
+                OrnateSeparator(ThemePalette::AgedBronzeDim, 3.0f);
                 ImGui::TextDisabled("Left-click: Use  |  Right-click: Rebind");
                 ImGui::EndTooltip();
             }
@@ -1412,8 +1505,19 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
         // Right-click quick-bind popup
         if (ImGui::BeginPopup("##SlotQuickBind"))
         {
-            ImGui::Text("Bind Slot %d", s_ContextSlotIndex + 1);
-            ImGui::Separator();
+            DrawOrnateWindowChrome(
+                ImGui::GetWindowDrawList(),
+                ImGui::GetWindowPos(),
+                ImGui::GetWindowSize(),
+                ThemePalette::FiligreeGold,
+                true,
+                false,
+                true);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::HighlightGild),
+                "Bind Action Slot %d",
+                s_ContextSlotIndex + 1);
+            OrnateSeparator(ThemePalette::BurnishedBrass, 4.0f);
             const size_t presetCount = sizeof(kQuickBindPresets) / sizeof(kQuickBindPresets[0]);
             for (size_t p = 0; p < presetCount; ++p)
             {
@@ -1431,7 +1535,7 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                         preset.ItemHue);
                 }
             }
-            ImGui::Separator();
+            OrnateSeparator(ThemePalette::AgedBronzeDim, 3.0f);
             if (ImGui::MenuItem("Clear Slot"))
             {
                 ActionBar_BindSlot(state, s_ContextSlotIndex, ActionSlotKind::Empty, 0, "");
@@ -1440,9 +1544,9 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
         }
         ImGui::EndGroup();
 
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, 12.0f);
 
-        // 3) Right: Mana Orb
+        // 3) Right: Alchemical Mana Orb
         {
             const ImVec2 orbStart = ImGui::GetCursorScreenPos();
             const ImVec2 orbCenter(orbStart.x + orbRadius, orbStart.y + orbRadius);
@@ -1455,74 +1559,94 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                 mpFrac,
                 ThemePalette::ManaBottom,
                 ThemePalette::ManaTop,
-                ThemePalette::AgedBronze,
+                ThemePalette::BurnishedBrass,
                 mpText,
                 "MP");
             ImGui::InvisibleButton("##mpOrb", ImVec2(orbRadius * 2.0f, orbRadius * 2.0f));
             if (ImGui::IsItemHovered())
             {
                 ImGui::BeginTooltip();
-                ImGui::Text("Mana: %u / %u", static_cast<unsigned>(mana), static_cast<unsigned>(maxMana));
+                DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::ArcaneAzure);
+                ImGui::TextColored(
+                    ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
+                    "Mana: %u / %u",
+                    static_cast<unsigned>(mana),
+                    static_cast<unsigned>(maxMana));
                 ImGui::EndTooltip();
             }
         }
 
-        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SameLine(0.0f, 10.0f);
 
-        // 4) Far Right: Stamina Bar + War/Peace + Settings Button
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 3.0f));
+        // 4) Far Right: Sculpted Stamina Bar + War/Peace + Settings Ornate Controls
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
         ImGui::BeginGroup();
         {
-            const float rightColW = 86.0f;
-            const float stamH = 16.0f;
+            const float stamH = 18.0f;
             const ImVec2 stMin = ImGui::GetCursorScreenPos();
             const ImVec2 stMax(stMin.x + rightColW, stMin.y + stamH);
             char stText[24] = {};
             snprintf(stText, sizeof(stText), "ST %u/%u", static_cast<unsigned>(stam), static_cast<unsigned>(maxStam));
-            DrawVitalBar(
+            DrawOrnateBar(
                 dl,
                 stMin,
                 stMax,
                 stFrac,
                 ThemePalette::StaminaBottom,
                 ThemePalette::StaminaTop,
-                ThemePalette::AgedBronzeDim,
-                stText);
+                ThemePalette::AgedBronze,
+                stText,
+                true,
+                false);
             ImGui::Dummy(ImVec2(rightColW, stamH));
 
-            // War / Peace toggle button
-            const ImVec4 modeCol = warmode
-                                       ? ImGui::ColorConvertU32ToFloat4(ThemePalette::WarModeActive)
-                                       : ImGui::ColorConvertU32ToFloat4(ThemePalette::PeaceModeActive);
-            ImGui::PushStyleColor(ImGuiCol_Button, modeCol);
-            if (ImGui::Button(warmode ? "WAR" : "PEACE", ImVec2(rightColW, 18.0f)))
+            // Sculpted War / Peace toggle button
             {
-                if (g_Player != nullptr)
+                const ImVec2 btnMin = ImGui::GetCursorScreenPos();
+                const ImVec2 btnMax(btnMin.x + rightColW, btnMin.y + 18.0f);
+                const bool clicked = ImGui::InvisibleButton("##warPeaceBtn", ImVec2(rightColW, 18.0f));
+                const bool hovered = ImGui::IsItemHovered();
+                const ImU32 modeAccent = warmode ? ThemePalette::CrimsonAccent : ThemePalette::ArcaneAzure;
+                DrawOrnateTab(dl, btnMin, btnMax, warmode ? "WAR" : "PEACE", warmode, hovered, modeAccent);
+                if (clicked && g_Player != nullptr)
                 {
                     g_Game.ChangeWarmode();
                 }
             }
-            ImGui::PopStyleColor();
 
-            // Inline Modern Settings Drawer toggle button
-            const bool drawerOpen = (settingsDrawerOpen != nullptr) && *settingsDrawerOpen;
-            if (ImGui::Button(drawerOpen ? "Settings [-]" : "Settings", ImVec2(rightColW, 18.0f)))
+            // Sculpted Modern Settings Drawer toggle button
             {
-                if (settingsDrawerOpen != nullptr)
+                const bool drawerOpen = (settingsDrawerOpen != nullptr) && *settingsDrawerOpen;
+                const ImVec2 btnMin = ImGui::GetCursorScreenPos();
+                const ImVec2 btnMax(btnMin.x + rightColW, btnMin.y + 18.0f);
+                const bool clicked = ImGui::InvisibleButton("##settingsDrawerBtn", ImVec2(rightColW, 18.0f));
+                const bool hovered = ImGui::IsItemHovered();
+                DrawOrnateTab(
+                    dl,
+                    btnMin,
+                    btnMax,
+                    drawerOpen ? "Settings [-]" : "Settings",
+                    drawerOpen,
+                    hovered,
+                    ThemePalette::FiligreeGold);
+                if (clicked && settingsDrawerOpen != nullptr)
                 {
                     *settingsDrawerOpen = !*settingsDrawerOpen;
                 }
-            }
-            if (ImGui::IsItemHovered())
-            {
-                ImGui::SetTooltip("Modern Settings (Ctrl+Shift+M)");
+                if (hovered)
+                {
+                    ImGui::BeginTooltip();
+                    DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::FiligreeGold);
+                    ImGui::TextUnformatted("Modern Settings (Ctrl+Shift+M)");
+                    ImGui::EndTooltip();
+                }
             }
         }
         ImGui::EndGroup();
         ImGui::PopStyleVar();
     }
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 }
 
 } // namespace hud

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
@@ -1658,8 +1659,26 @@ void ItemTooltip_ClearRequestThrottle(TooltipRequestThrottle &throttle)
 namespace {
 
 constexpr float kDefaultCursorOffset = 18.0f;
-constexpr float kTooltipCardMinWidth = 230.0f;
-constexpr float kTooltipCardMaxWidth = 340.0f;
+constexpr float kTooltipCardMinWidth = 264.0f;
+constexpr float kTooltipCardMaxWidth = 368.0f;
+constexpr float kTooltipPadX = 14.0f;
+constexpr float kTooltipPadY = 12.0f;
+
+struct TooltipStatusPill
+{
+    std::string Label;
+    ImU32 AccentColor = ThemePalette::FiligreeGold;
+};
+
+struct TooltipStatRow
+{
+    std::string Key;
+    std::string Value;
+    ImU32 ValueColor = ThemePalette::StatValueGold;
+    bool IsKeyValue = false;
+    bool IsHighlightTrait = false;
+    bool IsStructuredExtra = false;
+};
 
 struct ResolvedHudCompareTarget
 {
@@ -1672,16 +1691,290 @@ struct CachedTooltipState
 {
     uint32_t Serial = 0;
     uint64_t Signature = 0;
+    bool IsNpc = false;
+    uint8_t NpcNotoriety = 0u;
     ItemRarity Rarity = ItemRarity::Common;
     std::string Title;
     std::string Subtitle;
+    std::string BadgeLabel;
+    std::string SlotSubtitle;
+    std::vector<TooltipStatusPill> StatusPills;
+    std::vector<TooltipStatRow> BodyRows;
     std::vector<std::string> Lines;
     std::vector<std::string> ExtraLines;
     std::string FlavorText;
     bool HasComparison = false;
     EquipmentCompareResult CompareResult;
-    ImVec2 LastCardSize = ImVec2(280.0f, 120.0f);
+    ImVec2 LastCardSize = ImVec2(296.0f, 136.0f);
 };
+
+std::string ToUpperAsciiHud(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(text[i]))));
+    }
+    return out;
+}
+
+bool TryClassifyStatusTagLine(const std::string &line, TooltipStatusPill &outPill)
+{
+    const std::string lower = ToLowerAsciiStr(line);
+    if (lower == "blessed" || lower == "blessed item")
+    {
+        outPill.Label = "BLESSED";
+        outPill.AccentColor = ThemePalette::WarmAmberAccent;
+        return true;
+    }
+    if (lower == "insured")
+    {
+        outPill.Label = "INSURED";
+        outPill.AccentColor = ThemePalette::ArcaneAzure;
+        return true;
+    }
+    if (lower == "exceptional")
+    {
+        outPill.Label = "EXCEPTIONAL";
+        outPill.AccentColor = ThemePalette::EmeraldAccent;
+        return true;
+    }
+    if (lower == "cursed")
+    {
+        outPill.Label = "CURSED";
+        outPill.AccentColor = ThemePalette::CrimsonAccent;
+        return true;
+    }
+    if (lower == "newbied")
+    {
+        outPill.Label = "NEWBIED";
+        outPill.AccentColor = ThemePalette::ArcaneAzure;
+        return true;
+    }
+    if (lower == "antique")
+    {
+        outPill.Label = "ANTIQUE";
+        outPill.AccentColor = ThemePalette::RelicViolet;
+        return true;
+    }
+    if (lower == "brittle" || lower == "no repair")
+    {
+        outPill.Label = ToUpperAsciiHud(line);
+        outPill.AccentColor = ThemePalette::CrimsonAccent;
+        return true;
+    }
+    if (lower == "quest item" || lower == "account bound")
+    {
+        outPill.Label = ToUpperAsciiHud(line);
+        outPill.AccentColor = ThemePalette::RelicViolet;
+        return true;
+    }
+    return false;
+}
+
+bool IsTrailingNumericValueToken(const std::string &val)
+{
+    if (val.empty() || val.size() > 22u)
+    {
+        return false;
+    }
+
+    size_t scanEnd = val.size();
+    static const char *const kAllowedUnits[] = {
+        " stones", " stone", " skill", " items", " item", " charges", " charge", " uses", " gold"
+    };
+    const std::string lower = ToLowerAsciiStr(val);
+    for (size_t u = 0; u < sizeof(kAllowedUnits) / sizeof(kAllowedUnits[0]); ++u)
+    {
+        const std::string unit(kAllowedUnits[u]);
+        if (lower.size() > unit.size() &&
+            lower.compare(lower.size() - unit.size(), unit.size(), unit) == 0)
+        {
+            scanEnd = lower.size() - unit.size();
+            break;
+        }
+    }
+
+    bool sawDigit = false;
+    for (size_t i = 0; i < scanEnd; ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(val[i]);
+        if (std::isdigit(ch))
+        {
+            sawDigit = true;
+            continue;
+        }
+        if (ch == '+' || ch == '-' || ch == '.' || ch == '%' || ch == '/' || ch == ' ')
+        {
+            continue;
+        }
+        if ((ch == 's' || ch == 'S') && i + 1u == scanEnd && sawDigit)
+        {
+            continue;
+        }
+        return false;
+    }
+    return sawDigit;
+}
+
+ImU32 ResolveStatValueColor(const std::string &keyLower, bool isExtraStructured)
+{
+    if (ContainsAscii(keyLower, "fire"))
+    {
+        return IM_COL32(248, 142, 86, 255);
+    }
+    if (ContainsAscii(keyLower, "cold") || ContainsAscii(keyLower, "frost"))
+    {
+        return IM_COL32(124, 208, 252, 255);
+    }
+    if (ContainsAscii(keyLower, "poison"))
+    {
+        return IM_COL32(104, 226, 126, 255);
+    }
+    if (ContainsAscii(keyLower, "energy") || ContainsAscii(keyLower, "lightning"))
+    {
+        return IM_COL32(182, 148, 252, 255);
+    }
+    if (ContainsAscii(keyLower, "artifact") || ContainsAscii(keyLower, "relic") ||
+        ContainsAscii(keyLower, "luck") || ContainsAscii(keyLower, "level"))
+    {
+        return ThemePalette::HighlightGild;
+    }
+    if (ContainsAscii(keyLower, "weight") || ContainsAscii(keyLower, "durability") ||
+        ContainsAscii(keyLower, "strength requirement") || ContainsAscii(keyLower, "contents"))
+    {
+        return ThemePalette::WarmParchment;
+    }
+    if (ContainsAscii(keyLower, "physical") || ContainsAscii(keyLower, "weapon damage") ||
+        ContainsAscii(keyLower, "weapon speed") || ContainsAscii(keyLower, "range"))
+    {
+        return ThemePalette::IvoryTitle;
+    }
+    return isExtraStructured ? ThemePalette::BrightGold : ThemePalette::StatValueGold;
+}
+
+bool IsNotableBooleanTrait(const std::string &lineLower)
+{
+    return ContainsAscii(lineLower, "slayer") ||
+           ContainsAscii(lineLower, "spell channeling") ||
+           ContainsAscii(lineLower, "mage armor") ||
+           ContainsAscii(lineLower, "night sight") ||
+           ContainsAscii(lineLower, "balanced") ||
+           ContainsAscii(lineLower, "use best weapon") ||
+           ContainsAscii(lineLower, "damnation") ||
+           ContainsAscii(lineLower, "peerless");
+}
+
+TooltipStatRow ParseTooltipStatRow(const std::string &line, bool isExtraStructured)
+{
+    TooltipStatRow row;
+    row.IsStructuredExtra = isExtraStructured;
+
+    // 1) Explicit "Key: Value" format (compact values only; long prose wraps as normal line).
+    const size_t colonPos = line.find(':');
+    if (colonPos != std::string::npos && colonPos >= 2u && colonPos + 1u < line.size())
+    {
+        std::string key = line.substr(0, colonPos);
+        size_t valStart = colonPos + 1u;
+        while (valStart < line.size() && line[valStart] == ' ')
+        {
+            ++valStart;
+        }
+        std::string val = line.substr(valStart);
+        if (!key.empty() && !val.empty() && val.size() <= 24u && key.size() <= 28u)
+        {
+            row.Key = key;
+            row.Value = val;
+            row.IsKeyValue = true;
+            row.ValueColor = ResolveStatValueColor(ToLowerAsciiStr(key), isExtraStructured);
+            return row;
+        }
+    }
+
+    // 2) UO OPL space-separated stat format ("Damage Increase 35%", "Weapon Damage 14 - 18").
+    if (line.size() >= 5u && std::isalpha(static_cast<unsigned char>(line[0])))
+    {
+        for (size_t i = 2u; i + 1u < line.size(); ++i)
+        {
+            if (line[i] != ' ')
+            {
+                continue;
+            }
+            const unsigned char nextCh = static_cast<unsigned char>(line[i + 1u]);
+            const bool startsNumeric =
+                std::isdigit(nextCh) ||
+                ((nextCh == '+' || nextCh == '-') && i + 2u < line.size() &&
+                 std::isdigit(static_cast<unsigned char>(line[i + 2u])));
+            if (!startsNumeric)
+            {
+                continue;
+            }
+            const std::string val = line.substr(i + 1u);
+            if (IsTrailingNumericValueToken(val))
+            {
+                row.Key = line.substr(0, i);
+                row.Value = val;
+                row.IsKeyValue = true;
+                row.ValueColor = ResolveStatValueColor(ToLowerAsciiStr(row.Key), isExtraStructured);
+                return row;
+            }
+        }
+    }
+
+    row.Key = line;
+    const std::string lineLower = ToLowerAsciiStr(line);
+    row.IsHighlightTrait = IsNotableBooleanTrait(lineLower);
+    row.ValueColor = row.IsHighlightTrait
+                         ? (ContainsAscii(lineLower, "slayer") || ContainsAscii(lineLower, "damnation")
+                                ? ThemePalette::RelicViolet
+                                : ThemePalette::BrightGold)
+                         : (isExtraStructured ? ThemePalette::BrightGold : ThemePalette::WarmParchment);
+    return row;
+}
+
+void DrawTooltipScaledText(
+    ImDrawList *dl,
+    const ImVec2 &pos,
+    ImU32 col,
+    const char *text,
+    float scale,
+    float wrapWidth = 0.0f)
+{
+    if (dl == nullptr || text == nullptr || text[0] == '\0')
+    {
+        return;
+    }
+    const ImVec2 snapped(std::floor(pos.x), std::floor(pos.y));
+    ImFont *font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * scale;
+    if (font != nullptr && fontSize > 0.0f)
+    {
+        dl->AddText(
+            font, fontSize, ImVec2(snapped.x + 1.0f, snapped.y + 1.0f), ThemePalette::TextShadow, text, nullptr, wrapWidth);
+        dl->AddText(font, fontSize, snapped, col, text, nullptr, wrapWidth);
+    }
+    else
+    {
+        dl->AddText(ImVec2(snapped.x + 1.0f, snapped.y + 1.0f), ThemePalette::TextShadow, text);
+        dl->AddText(snapped, col, text);
+    }
+}
+
+ImVec2 CalcTooltipScaledTextSize(const char *text, float scale, float wrapWidth = 0.0f)
+{
+    if (text == nullptr || text[0] == '\0')
+    {
+        return ImVec2(0.0f, 0.0f);
+    }
+    ImFont *font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * scale;
+    if (font != nullptr && fontSize > 0.0f)
+    {
+        return font->CalcTextSizeA(fontSize, FLT_MAX, wrapWidth, text);
+    }
+    return ImGui::CalcTextSize(text);
+}
 
 CachedTooltipState s_Cache;
 TooltipRequestThrottle s_RequestThrottle;
@@ -1904,11 +2197,6 @@ uint32_t ResolveHoveredSerial()
     }
 
     return 0u;
-}
-
-ImVec4 ColorU32ToVec4Hud(ImU32 col)
-{
-    return ImGui::ColorConvertU32ToFloat4(col);
 }
 
 ImU32 VerdictColorHud(UpgradeVerdict verdict)
@@ -2335,6 +2623,16 @@ void ItemTooltipHud_Draw()
         const std::string nameLower = ToLowerAsciiStr(rawName);
         const std::string dataLower = ToLowerAsciiStr(rawData);
 
+        s_Cache.IsNpc = worldObj->NPC;
+        if (worldObj->NPC)
+        {
+            const CGameCharacter *gc = worldObj->GameCharacterPtr();
+            if (gc != nullptr)
+            {
+                s_Cache.NpcNotoriety = gc->Notoriety;
+            }
+        }
+
         s_Cache.Rarity = ItemTooltip_ClassifyRarity(
             hoveredParsed, nameLower, dataLower, overrideData);
 
@@ -2354,23 +2652,31 @@ void ItemTooltipHud_Draw()
         if (overrideData != nullptr && !overrideData->SubtitleOverride.empty())
         {
             s_Cache.Subtitle = overrideData->SubtitleOverride;
+            s_Cache.BadgeLabel = ToUpperAsciiHud(ItemTooltip_WireRarityLabel(overrideData->WireRarity));
+            const char *slotLabel = ItemTooltip_SlotKindLabel(overrideData->SlotKind);
+            if (slotLabel != nullptr && slotLabel[0] != '\0')
+            {
+                s_Cache.SlotSubtitle = slotLabel;
+            }
         }
         else if (worldObj->NPC)
         {
-            const CGameCharacter *gc = worldObj->GameCharacterPtr();
-            if (gc != nullptr)
-            {
-                s_Cache.Subtitle = NotorietyLabel(gc->Notoriety);
-            }
+            const char *notoStr = NotorietyLabel(s_Cache.NpcNotoriety);
+            s_Cache.Subtitle = notoStr;
+            s_Cache.BadgeLabel = ToUpperAsciiHud(notoStr);
         }
         else if (td != nullptr && ItemTooltip_IsPrefetchableLayer(td->Layer))
         {
-            s_Cache.Subtitle = std::string(ItemTooltip_RarityLabel(s_Cache.Rarity)) + " - " +
-                               str_from(HudEquipmentSlotLabel(td->Layer));
+            const char *rarLabel = ItemTooltip_RarityLabel(s_Cache.Rarity);
+            s_Cache.BadgeLabel = ToUpperAsciiHud(rarLabel);
+            s_Cache.SlotSubtitle = str_from(HudEquipmentSlotLabel(td->Layer));
+            s_Cache.Subtitle = std::string(rarLabel) + " - " + s_Cache.SlotSubtitle;
         }
         else
         {
-            s_Cache.Subtitle = ItemTooltip_RarityLabel(s_Cache.Rarity);
+            const char *rarLabel = ItemTooltip_RarityLabel(s_Cache.Rarity);
+            s_Cache.BadgeLabel = ToUpperAsciiHud(rarLabel);
+            s_Cache.Subtitle = rarLabel;
         }
 
         s_Cache.Lines = ItemTooltip_SplitLines(rawData);
@@ -2381,6 +2687,32 @@ void ItemTooltipHud_Draw()
             s_Cache.ExtraLines =
                 ItemTooltip_DeduplicateExtraLines(s_Cache.Lines, overrideData->ExtraLines);
             s_Cache.FlavorText = overrideData->FlavorText;
+        }
+
+        // Partition OPL lines into promoted status pills (Blessed/Insured/Exceptional/etc.)
+        // and structured key/value stat rows.
+        s_Cache.StatusPills.clear();
+        s_Cache.BodyRows.clear();
+        s_Cache.BodyRows.reserve(s_Cache.Lines.size() + s_Cache.ExtraLines.size());
+        for (size_t i = 0; i < s_Cache.Lines.size(); ++i)
+        {
+            TooltipStatusPill pill;
+            if (TryClassifyStatusTagLine(s_Cache.Lines[i], pill))
+            {
+                s_Cache.StatusPills.push_back(std::move(pill));
+                continue;
+            }
+            s_Cache.BodyRows.push_back(ParseTooltipStatRow(s_Cache.Lines[i], false));
+        }
+        for (size_t i = 0; i < s_Cache.ExtraLines.size(); ++i)
+        {
+            TooltipStatusPill pill;
+            if (TryClassifyStatusTagLine(s_Cache.ExtraLines[i], pill))
+            {
+                s_Cache.StatusPills.push_back(std::move(pill));
+                continue;
+            }
+            s_Cache.BodyRows.push_back(ParseTooltipStatRow(s_Cache.ExtraLines[i], true));
         }
 
         if (isComparableWearable)
@@ -2537,13 +2869,83 @@ void ItemTooltipHud_Draw()
         }
     }
 
+    ImU32 accentCol = RarityBorderColor(s_Cache.Rarity);
+    ImU32 bannerTintCol = RarityBannerTint(s_Cache.Rarity);
+    const CGameCharacter *npcChar = worldObj->NPC ? worldObj->GameCharacterPtr() : nullptr;
+    if (npcChar != nullptr)
+    {
+        accentCol = NotorietyColor(npcChar->Notoriety);
+        bannerTintCol = NotorietyBannerTint(npcChar->Notoriety);
+    }
+
+    // Resolve optional item thumbnail upfront so width estimation accounts for icon well.
+    ImTextureRef itemThumb;
+    bool hasItemThumb = false;
+    if (item != nullptr && item->Graphic != 0u)
+    {
+        const uint64_t staticFlags = g_Game.GetStaticFlags(item->Graphic);
+        const uint16_t maskedHue = GridInventory_MaskHue(item->Color);
+        const bool partialHue = GridInventory_ResolvePartialHue(
+            item->Color, IsPartialHue(static_cast<int64_t>(staticFlags)));
+        itemThumb = AssetGrid_AcquireThumbHued(
+            AssetTextureKind::Static, item->Graphic, maskedHue, partialHue, 40);
+        hasItemThumb = AssetTextureCache_IsReady(itemThumb);
+    }
+
+    const bool hasNpcEmblem = (npcChar != nullptr);
+    const float emblemW = hasItemThumb ? 46.0f : (hasNpcEmblem ? 38.0f : 0.0f);
+    const float emblemGap = (emblemW > 0.0f) ? 10.0f : 0.0f;
+
+    // Pre-calculate crisp dynamic card width so right-aligned key/value rows line up on Frame 1.
+    const float titleScale = 1.12f;
+    const float maxInnerW = kTooltipCardMaxWidth - kTooltipPadX * 2.0f;
+    float desiredInnerW = kTooltipCardMinWidth - kTooltipPadX * 2.0f;
+
+    const ImVec2 titleRawSz = CalcTooltipScaledTextSize(s_Cache.Title.c_str(), titleScale);
+    desiredInnerW = std::max(desiredInnerW, emblemW + emblemGap + std::min(titleRawSz.x + 6.0f, maxInnerW - emblemW - emblemGap));
+
+    if (!s_Cache.BadgeLabel.empty())
+    {
+        float subRowW = CalcOrnateBadgeSize(s_Cache.BadgeLabel.c_str(), 7.0f, 2.0f).x;
+        if (!s_Cache.SlotSubtitle.empty())
+        {
+            subRowW += 8.0f + CalcTooltipScaledTextSize(s_Cache.SlotSubtitle.c_str(), 0.92f).x;
+        }
+        desiredInnerW = std::max(desiredInnerW, emblemW + emblemGap + subRowW + 4.0f);
+    }
+
+    for (size_t i = 0; i < s_Cache.BodyRows.size(); ++i)
+    {
+        const TooltipStatRow &row = s_Cache.BodyRows[i];
+        if (row.IsKeyValue)
+        {
+            const float kw = CalcTooltipScaledTextSize(row.Key.c_str(), 0.96f).x;
+            const float vw = CalcTooltipScaledTextSize(row.Value.c_str(), 0.96f).x;
+            desiredInnerW = std::max(desiredInnerW, kw + vw + 20.0f);
+        }
+        else
+        {
+            const float lw = CalcTooltipScaledTextSize(row.Key.c_str(), 0.96f).x +
+                             (row.IsHighlightTrait ? 14.0f : 0.0f);
+            desiredInnerW = std::max(desiredInnerW, lw + 4.0f);
+        }
+    }
+
+    if (s_Cache.HasComparison)
+    {
+        desiredInnerW = std::max(desiredInnerW, 276.0f);
+    }
+
+    const float innerW = std::min(maxInnerW, desiredInnerW);
+    const float targetCardW = std::floor(innerW + kTooltipPadX * 2.0f);
+
     const ImVec2 mousePos = ImGui::GetMousePos();
     float winX = 0.0f;
     float winY = 0.0f;
     ItemTooltip_ClampToViewport(
         mousePos.x,
         mousePos.y,
-        s_Cache.LastCardSize.x,
+        targetCardW,
         s_Cache.LastCardSize.y,
         viewport->WorkPos.x,
         viewport->WorkPos.y,
@@ -2553,26 +2955,17 @@ void ItemTooltipHud_Draw()
         winX,
         winY);
 
-    ImU32 accentCol = RarityBorderColor(s_Cache.Rarity);
-    if (worldObj->NPC)
-    {
-        const CGameCharacter *gc = worldObj->GameCharacterPtr();
-        if (gc != nullptr)
-        {
-            accentCol = NotorietyColor(gc->Notoriety);
-        }
-    }
-
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::SetNextWindowPos(ImVec2(winX, winY), ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(kTooltipCardMinWidth, 0.0f),
+        ImVec2(targetCardW, 0.0f),
         ImVec2(
-            kTooltipCardMaxWidth,
-            std::max(64.0f, viewport->WorkSize.y - kViewportEdgePad * 2.0f)));
+            targetCardW,
+            std::max(72.0f, viewport->WorkSize.y - kViewportEdgePad * 2.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar |
                                    ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoBackground |
                                    ImGuiWindowFlags_NoMove |
                                    ImGuiWindowFlags_NoSavedSettings |
                                    ImGuiWindowFlags_NoFocusOnAppearing |
@@ -2580,110 +2973,315 @@ void ItemTooltipHud_Draw()
                                    ImGuiWindowFlags_NoNav |
                                    ImGuiWindowFlags_NoInputs;
 
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ColorU32ToVec4Hud(ThemePalette::ObsidianBg));
-    ImGui::PushStyleColor(ImGuiCol_Border, ColorU32ToVec4Hud(accentCol));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kTooltipPadX, kTooltipPadY));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 5.0f);
 
     if (ImGui::Begin("##ModernItemTooltipCard", nullptr, flags))
     {
         const ImVec2 cardPos = ImGui::GetWindowPos();
-        const ImVec2 cardSize = ImGui::GetWindowSize();
-        s_Cache.LastCardSize = cardSize;
-
-        // Subtle inner gothic bevel highlight along top edge.
         ImDrawList *dl = ImGui::GetWindowDrawList();
+
+        // Split channels so exact single-frame background + header banner render behind
+        // foreground typography with zero 1-frame resize lag.
         if (dl != nullptr)
         {
-            dl->AddLine(
-                ImVec2(cardPos.x + 2.0f, cardPos.y + 2.0f),
-                ImVec2(cardPos.x + cardSize.x - 2.0f, cardPos.y + 2.0f),
-                accentCol,
-                1.0f);
+            dl->ChannelsSplit(2);
+            dl->ChannelsSetCurrent(1);
+            dl->PushClipRect(
+                viewport->WorkPos,
+                ImVec2(viewport->WorkPos.x + viewport->WorkSize.x, viewport->WorkPos.y + viewport->WorkSize.y),
+                false);
         }
 
-        // Header: optional 40x40 hued item thumbnail + title & subtitle.
-        bool drewIcon = false;
-        if (item != nullptr && item->Graphic != 0u)
-        {
-            const uint64_t staticFlags = g_Game.GetStaticFlags(item->Graphic);
-            const uint16_t maskedHue = GridInventory_MaskHue(item->Color);
-            const bool partialHue = GridInventory_ResolvePartialHue(
-                item->Color, IsPartialHue(static_cast<int64_t>(staticFlags)));
-            const ImTextureRef thumb = AssetGrid_AcquireThumbHued(
-                AssetTextureKind::Static, item->Graphic, maskedHue, partialHue, 40);
+        const float headerContentX = cardPos.x + kTooltipPadX;
+        const float headerContentY = cardPos.y + kTooltipPadY;
+        const float textAreaX = headerContentX + emblemW + emblemGap;
+        const float textAreaW = std::max(80.0f, innerW - emblemW - emblemGap);
 
-            if (dl != nullptr && AssetTextureCache_IsReady(thumb))
+        // Compute header typography heights first to vertically center emblem nicely.
+        const ImVec2 titleSz = CalcTooltipScaledTextSize(s_Cache.Title.c_str(), titleScale, textAreaW);
+        const ImVec2 badgeSz = !s_Cache.BadgeLabel.empty()
+                                   ? CalcOrnateBadgeSize(s_Cache.BadgeLabel.c_str(), 7.0f, 2.0f)
+                                   : ImVec2(0.0f, 0.0f);
+        const float textBlockH = titleSz.y + (badgeSz.y > 0.0f ? (5.0f + badgeSz.y) : 0.0f);
+        const float emblemH = hasItemThumb ? 46.0f : (hasNpcEmblem ? 38.0f : 0.0f);
+        const float headerInnerH = std::max(textBlockH, emblemH);
+
+        if (dl != nullptr)
+        {
+            // Left header emblem: recessed rarity item well OR sculpted NPC heraldic medallion.
+            if (hasItemThumb)
             {
-                const ImVec2 wellMin = ImGui::GetCursorScreenPos();
-                const ImVec2 wellMax(wellMin.x + 42.0f, wellMin.y + 42.0f);
-                DrawBeveledFrame(
-                    dl, wellMin, wellMax, ThemePalette::SlotWellBg, accentCol, 3.0f, 1.25f);
+                const float wellY = std::floor(headerContentY + (headerInnerH - 46.0f) * 0.5f);
+                const ImVec2 wellMin(headerContentX, wellY);
+                const ImVec2 wellMax(wellMin.x + 46.0f, wellMin.y + 46.0f);
+                DrawOrnateSlotWell(dl, wellMin, wellMax, accentCol, false, false, false, 4.0f);
                 dl->AddImage(
-                    thumb,
-                    ImVec2(wellMin.x + 2.0f, wellMin.y + 2.0f),
-                    ImVec2(wellMax.x - 2.0f, wellMax.y - 2.0f));
-                ImGui::Dummy(ImVec2(42.0f, 42.0f));
-                ImGui::SameLine(0.0f, 8.0f);
-                drewIcon = true;
+                    itemThumb,
+                    ImVec2(wellMin.x + 3.0f, wellMin.y + 3.0f),
+                    ImVec2(wellMax.x - 3.0f, wellMax.y - 3.0f));
             }
-        }
-
-        ImGui::BeginGroup();
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + (drewIcon ? 255.0f : 310.0f));
-        ImGui::TextColored(ColorU32ToVec4Hud(accentCol), "%s", s_Cache.Title.c_str());
-        if (!s_Cache.Subtitle.empty())
-        {
-            ImGui::TextColored(
-                ColorU32ToVec4Hud(ThemePalette::MutedAshText), "%s", s_Cache.Subtitle.c_str());
-        }
-        ImGui::PopTextWrapPos();
-        ImGui::EndGroup();
-
-        // OPL property lines.
-        if (!s_Cache.Lines.empty() || !s_Cache.ExtraLines.empty())
-        {
-            ImGui::Separator();
-            ImGui::PushTextWrapPos(kTooltipCardMaxWidth - 20.0f);
-            for (size_t i = 0; i < s_Cache.Lines.size(); ++i)
+            else if (hasNpcEmblem)
             {
-                ImGui::TextColored(
-                    ColorU32ToVec4Hud(ThemePalette::ParchmentText),
-                    "%s",
-                    s_Cache.Lines[i].c_str());
+                const float wellY = std::floor(headerContentY + (headerInnerH - 38.0f) * 0.5f);
+                const ImVec2 wellMin(headerContentX, wellY);
+                const ImVec2 wellMax(wellMin.x + 38.0f, wellMin.y + 38.0f);
+                DrawOrnateSlotWell(dl, wellMin, wellMax, accentCol, false, false, false, 4.0f);
+                const ImVec2 medCenter(wellMin.x + 19.0f, wellMin.y + 19.0f);
+                DrawOrnateMedallion(
+                    dl,
+                    medCenter,
+                    11.5f,
+                    accentCol,
+                    BlendColor(ThemePalette::FiligreeGold, accentCol, 0.35f),
+                    true);
             }
-            for (size_t i = 0; i < s_Cache.ExtraLines.size(); ++i)
+
+            // Title (high-contrast ivory-blended accent with crisp drop shadow)
+            const float textStartY = std::floor(headerContentY + (headerInnerH - textBlockH) * 0.5f);
+            const ImU32 titleCol = BlendColor(accentCol, ThemePalette::IvoryTitle, 0.42f);
+            DrawTooltipScaledText(
+                dl,
+                ImVec2(textAreaX, textStartY),
+                titleCol,
+                s_Cache.Title.c_str(),
+                titleScale,
+                textAreaW);
+
+            // Subtitle row: ornate rarity/notoriety pill badge + optional slot type or live NPC flags
+            float badgeX = textAreaX;
+            const float badgeY = textStartY + titleSz.y + 5.0f;
+            if (!s_Cache.BadgeLabel.empty())
             {
-                ImGui::TextColored(
-                    ColorU32ToVec4Hud(ThemePalette::BrightGold),
-                    "%s",
-                    s_Cache.ExtraLines[i].c_str());
+                const ImVec2 drawn = DrawOrnateBadge(
+                    dl, ImVec2(badgeX, badgeY), s_Cache.BadgeLabel.c_str(), accentCol, 0u, 7.0f, 2.0f);
+                badgeX += drawn.x + 7.0f;
             }
-            ImGui::PopTextWrapPos();
+            if (!s_Cache.SlotSubtitle.empty())
+            {
+                const ImVec2 slotSz = CalcTooltipScaledTextSize(s_Cache.SlotSubtitle.c_str(), 0.90f);
+                const float slotY = badgeY + std::max(0.0f, (badgeSz.y - slotSz.y) * 0.5f);
+                DrawTooltipScaledText(
+                    dl,
+                    ImVec2(badgeX, slotY),
+                    ThemePalette::WarmParchment,
+                    s_Cache.SlotSubtitle.c_str(),
+                    0.90f);
+            }
+            else if (npcChar != nullptr)
+            {
+                if (npcChar->IsDead())
+                {
+                    const ImVec2 drawn = DrawOrnateBadge(
+                        dl, ImVec2(badgeX, badgeY), "SLAIN", ThemePalette::CrimsonAccent, 0u, 6.0f, 2.0f);
+                    badgeX += drawn.x + 5.0f;
+                }
+                else
+                {
+                    if (npcChar->IsPoisoned())
+                    {
+                        const ImVec2 drawn = DrawOrnateBadge(
+                            dl, ImVec2(badgeX, badgeY), "POISONED", ThemePalette::EmeraldAccent, 0u, 6.0f, 2.0f);
+                        badgeX += drawn.x + 5.0f;
+                    }
+                    if (npcChar->YellowHits())
+                    {
+                        DrawOrnateBadge(
+                            dl, ImVec2(badgeX, badgeY), "MORTAL", ThemePalette::WarmAmberAccent, 0u, 6.0f, 2.0f);
+                    }
+                }
+            }
         }
 
-        if (!s_Cache.FlavorText.empty())
+        // Advance ImGui layout cursor cleanly past the header banner.
+        ImGui::Dummy(ImVec2(innerW, headerInnerH));
+        const float headerBannerBottomY = ImGui::GetCursorScreenPos().y + 5.0f;
+
+        // Optional promoted UO status tag pills (Blessed, Insured, Exceptional, Cursed, etc.)
+        const bool hasNpcBody = (npcChar != nullptr);
+        const bool hasBodyContent =
+            !s_Cache.StatusPills.empty() || !s_Cache.BodyRows.empty() ||
+            !s_Cache.FlavorText.empty() || s_Cache.HasComparison || hasNpcBody;
+
+        if (hasBodyContent)
         {
-            ImGui::Spacing();
-            ImGui::PushTextWrapPos(kTooltipCardMaxWidth - 20.0f);
-            ImGui::TextColored(
-                ColorU32ToVec4Hud(ThemePalette::MutedAshText),
-                "\"%s\"",
-                s_Cache.FlavorText.c_str());
-            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(innerW, 4.0f));
+            OrnateSeparator(accentCol, 4.0f);
         }
 
-        // Inline Diablo/WoW stat-delta comparison against equipped slot(s).
-        if (s_Cache.HasComparison)
+        if (!s_Cache.StatusPills.empty() && dl != nullptr)
         {
-            ImGui::Separator();
-            ImGui::PushTextWrapPos(kTooltipCardMaxWidth - 20.0f);
+            ImVec2 pillCursor = ImGui::GetCursorScreenPos();
+            float curX = pillCursor.x;
+            float curY = pillCursor.y;
+            float rowH = 0.0f;
+            for (size_t i = 0; i < s_Cache.StatusPills.size(); ++i)
+            {
+                const TooltipStatusPill &pill = s_Cache.StatusPills[i];
+                const ImVec2 sz = CalcOrnateBadgeSize(pill.Label.c_str(), 6.5f, 2.0f);
+                if (curX > pillCursor.x && (curX + sz.x) > (pillCursor.x + innerW + 1.0f))
+                {
+                    curX = pillCursor.x;
+                    curY += rowH + 4.0f;
+                    rowH = 0.0f;
+                }
+                DrawOrnateBadge(dl, ImVec2(curX, curY), pill.Label.c_str(), pill.AccentColor, 0u, 6.5f, 2.0f);
+                curX += sz.x + 5.0f;
+                rowH = std::max(rowH, sz.y);
+            }
+            const float totalPillH = (curY - pillCursor.y) + rowH + 3.0f;
+            ImGui::Dummy(ImVec2(innerW, totalPillH));
+        }
+
+        // Structured OPL & 0x06 key/value stat rows
+        if (!s_Cache.BodyRows.empty() && dl != nullptr)
+        {
+            const float rowScale = 0.96f;
+            for (size_t i = 0; i < s_Cache.BodyRows.size(); ++i)
+            {
+                const TooltipStatRow &row = s_Cache.BodyRows[i];
+                const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+
+                if (row.IsKeyValue)
+                {
+                    const ImVec2 valSz = CalcTooltipScaledTextSize(row.Value.c_str(), rowScale);
+                    const float maxKeyW = std::max(60.0f, innerW - valSz.x - 12.0f);
+                    const ImVec2 keySz = CalcTooltipScaledTextSize(row.Key.c_str(), rowScale, maxKeyW);
+                    const float rowH = std::max(keySz.y, valSz.y);
+
+                    // Subtle alternating stone band behind rows for effortless scanning
+                    if ((i & 1u) == 1u)
+                    {
+                        dl->AddRectFilled(
+                            ImVec2(rowPos.x - 4.0f, rowPos.y - 1.0f),
+                            ImVec2(rowPos.x + innerW + 4.0f, rowPos.y + rowH + 1.5f),
+                            IM_COL32(255, 240, 210, 9),
+                            2.0f);
+                    }
+
+                    DrawTooltipScaledText(
+                        dl, rowPos, ThemePalette::WarmParchment, row.Key.c_str(), rowScale, maxKeyW);
+                    DrawTooltipScaledText(
+                        dl,
+                        ImVec2(rowPos.x + innerW - valSz.x, rowPos.y),
+                        row.ValueColor,
+                        row.Value.c_str(),
+                        rowScale);
+                    ImGui::Dummy(ImVec2(innerW, rowH + 1.5f));
+                }
+                else if (row.IsHighlightTrait)
+                {
+                    const float textX = rowPos.x + 12.0f;
+                    const float wrapW = std::max(60.0f, innerW - 12.0f);
+                    const ImVec2 sz = CalcTooltipScaledTextSize(row.Key.c_str(), rowScale, wrapW);
+                    const float cy = std::floor(rowPos.y + sz.y * 0.5f) + 0.5f;
+                    const ImVec2 dTop(rowPos.x + 4.0f, cy - 3.0f);
+                    const ImVec2 dRight(rowPos.x + 7.0f, cy);
+                    const ImVec2 dBot(rowPos.x + 4.0f, cy + 3.0f);
+                    const ImVec2 dLeft(rowPos.x + 1.0f, cy);
+                    dl->AddQuadFilled(dTop, dRight, dBot, dLeft, row.ValueColor);
+                    DrawTooltipScaledText(
+                        dl, ImVec2(textX, rowPos.y), row.ValueColor, row.Key.c_str(), rowScale, wrapW);
+                    ImGui::Dummy(ImVec2(innerW, sz.y + 1.5f));
+                }
+                else
+                {
+                    const ImVec2 sz = CalcTooltipScaledTextSize(row.Key.c_str(), rowScale, innerW);
+                    DrawTooltipScaledText(dl, rowPos, row.ValueColor, row.Key.c_str(), rowScale, innerW);
+                    ImGui::Dummy(ImVec2(innerW, sz.y + 1.5f));
+                }
+            }
+        }
+
+        // NPC live vitality bar or Sanctuary status readout so NPC tooltips feel sculpted & complete.
+        if (npcChar != nullptr && dl != nullptr)
+        {
+            const bool isInvuln = (npcChar->Notoriety == 7);
+            const bool hasHpInfo = (npcChar->MaxHits > 0u || npcChar->HitsPercent > 0u || npcChar->IsDead());
+
+            if (isInvuln && !npcChar->IsDead())
+            {
+                const ImVec2 rowPos = ImGui::GetCursorScreenPos();
+                const char *leftTxt = "Protection";
+                const char *rightTxt = "Sanctuary Ward";
+                const ImVec2 rightSz = CalcTooltipScaledTextSize(rightTxt, 0.94f);
+                DrawTooltipScaledText(dl, rowPos, ThemePalette::MutedAshText, leftTxt, 0.94f);
+                DrawTooltipScaledText(
+                    dl,
+                    ImVec2(rowPos.x + innerW - rightSz.x, rowPos.y),
+                    ThemePalette::FiligreeGold,
+                    rightTxt,
+                    0.94f);
+                ImGui::Dummy(ImVec2(innerW, rightSz.y + 2.0f));
+            }
+            else if (hasHpInfo)
+            {
+                float hpFrac = 0.0f;
+                char hpBuf[32] = {};
+                if (npcChar->IsDead())
+                {
+                    std::snprintf(hpBuf, sizeof(hpBuf), "Slain");
+                }
+                else if (npcChar->MaxHits > 0u)
+                {
+                    hpFrac = ClampFraction(
+                        static_cast<float>(npcChar->Hits) / static_cast<float>(npcChar->MaxHits));
+                    std::snprintf(
+                        hpBuf,
+                        sizeof(hpBuf),
+                        "%u / %u",
+                        static_cast<unsigned>(npcChar->Hits),
+                        static_cast<unsigned>(npcChar->MaxHits));
+                }
+                else
+                {
+                    hpFrac = ClampFraction(static_cast<float>(npcChar->HitsPercent) / 100.0f);
+                    std::snprintf(hpBuf, sizeof(hpBuf), "%u%%", static_cast<unsigned>(npcChar->HitsPercent));
+                }
+
+                ImU32 hpBot = ThemePalette::HealthBottom;
+                ImU32 hpTop = ThemePalette::HealthTop;
+                if (npcChar->IsPoisoned())
+                {
+                    hpBot = ThemePalette::PoisonBottom;
+                    hpTop = ThemePalette::PoisonTop;
+                }
+                else if (npcChar->YellowHits())
+                {
+                    hpBot = ThemePalette::MortalBottom;
+                    hpTop = ThemePalette::MortalTop;
+                }
+
+                const ImVec2 barMin = ImGui::GetCursorScreenPos();
+                const ImVec2 barMax(barMin.x + innerW, barMin.y + 15.0f);
+                DrawOrnateBar(dl, barMin, barMax, hpFrac, hpBot, hpTop, accentCol, hpBuf, true, true);
+                ImGui::Dummy(ImVec2(innerW, 17.0f));
+            }
+        }
+
+        // Flavor text quote
+        if (!s_Cache.FlavorText.empty() && dl != nullptr)
+        {
+            OrnateSeparator(ThemePalette::AgedBronzeDim, 4.0f);
+            const std::string quoted = "\"" + s_Cache.FlavorText + "\"";
+            const ImVec2 qPos = ImGui::GetCursorScreenPos();
+            const ImVec2 qSz = CalcTooltipScaledTextSize(quoted.c_str(), 0.92f, innerW);
+            DrawTooltipScaledText(dl, qPos, ThemePalette::MutedAshText, quoted.c_str(), 0.92f, innerW);
+            ImGui::Dummy(ImVec2(innerW, qSz.y + 2.0f));
+        }
+
+        // Inline Diablo / BG3 stat-delta comparison against equipped slot(s).
+        if (s_Cache.HasComparison && dl != nullptr)
+        {
+            OrnateSeparator(ThemePalette::BurnishedBrass, 4.0f);
             if (s_Cache.CompareResult.LoadingEquipped && s_Cache.CompareResult.Comparisons.empty())
             {
-                ImGui::TextColored(
-                    ColorU32ToVec4Hud(ThemePalette::MutedAshText),
-                    "Loading equipped comparison...");
+                const ImVec2 pos = ImGui::GetCursorScreenPos();
+                const char *loadTxt = "Inspecting equipped gear...";
+                const ImVec2 sz = CalcTooltipScaledTextSize(loadTxt, 0.92f);
+                DrawTooltipScaledText(dl, pos, ThemePalette::MutedAshText, loadTxt, 0.92f);
+                ImGui::Dummy(ImVec2(innerW, sz.y + 2.0f));
             }
             else
             {
@@ -2692,28 +3290,37 @@ void ItemTooltipHud_Draw()
                     const EquipmentComparisonEntry &entry = s_Cache.CompareResult.Comparisons[c];
                     if (c > 0u)
                     {
-                        ImGui::Spacing();
+                        ImGui::Dummy(ImVec2(innerW, 4.0f));
                     }
 
                     const std::string targetLabel = str_from(entry.TargetLabel);
                     const ImU32 vCol = VerdictColorHud(entry.Verdict);
+                    char verdictBadge[48] = {};
                     if (entry.EquippedScore > 0.001 && std::fabs(entry.ScoreDeltaPct) >= 0.5)
                     {
-                        ImGui::TextColored(
-                            ColorU32ToVec4Hud(vCol),
-                            "[%s %+.0f%%] vs %s",
+                        std::snprintf(
+                            verdictBadge,
+                            sizeof(verdictBadge),
+                            "%s %+.0f%%",
                             ItemTooltip_VerdictLabel(entry.Verdict),
-                            entry.ScoreDeltaPct,
-                            targetLabel.c_str());
+                            entry.ScoreDeltaPct);
                     }
                     else
                     {
-                        ImGui::TextColored(
-                            ColorU32ToVec4Hud(vCol),
-                            "[%s] vs %s",
-                            ItemTooltip_VerdictLabel(entry.Verdict),
-                            targetLabel.c_str());
+                        std::snprintf(verdictBadge, sizeof(verdictBadge), "%s", ItemTooltip_VerdictLabel(entry.Verdict));
                     }
+
+                    const ImVec2 hdrPos = ImGui::GetCursorScreenPos();
+                    const ImVec2 badgeDrawn = DrawOrnateBadge(dl, hdrPos, verdictBadge, vCol, 0u, 6.5f, 2.0f);
+                    const std::string vsText = "vs " + targetLabel;
+                    const ImVec2 vsSz = CalcTooltipScaledTextSize(vsText.c_str(), 0.90f);
+                    DrawTooltipScaledText(
+                        dl,
+                        ImVec2(hdrPos.x + badgeDrawn.x + 7.0f, hdrPos.y + (badgeDrawn.y - vsSz.y) * 0.5f),
+                        ThemePalette::MutedAshText,
+                        vsText.c_str(),
+                        0.90f);
+                    ImGui::Dummy(ImVec2(innerW, badgeDrawn.y + 4.0f));
 
                     for (size_t d = 0; d < entry.Deltas.size(); ++d)
                     {
@@ -2724,24 +3331,76 @@ void ItemTooltipHud_Draw()
                         if (!delta.IsInformational)
                         {
                             rowCol = ItemTooltip_IsDeltaPositive(delta)
-                                         ? IM_COL32(82, 224, 118, 255)
-                                         : IM_COL32(236, 86, 86, 255);
+                                         ? ThemePalette::StatPositive
+                                         : ThemePalette::StatNegative;
                         }
-                        ImGui::TextColored(
-                            ColorU32ToVec4Hud(rowCol),
-                            "  %s %s",
+
+                        const ImVec2 dPos = ImGui::GetCursorScreenPos();
+                        const ImVec2 valSz = CalcTooltipScaledTextSize(deltaStr.c_str(), 0.94f);
+                        const float maxLblW = std::max(60.0f, innerW - valSz.x - 10.0f);
+                        const ImVec2 lblSz = CalcTooltipScaledTextSize(labelStr.c_str(), 0.94f, maxLblW);
+                        const float rH = std::max(lblSz.y, valSz.y);
+
+                        DrawTooltipScaledText(
+                            dl,
+                            ImVec2(dPos.x + 4.0f, dPos.y),
+                            ThemePalette::WarmParchment,
+                            labelStr.c_str(),
+                            0.94f,
+                            maxLblW);
+                        DrawTooltipScaledText(
+                            dl,
+                            ImVec2(dPos.x + innerW - valSz.x, dPos.y),
+                            rowCol,
                             deltaStr.c_str(),
-                            labelStr.c_str());
+                            0.94f);
+                        ImGui::Dummy(ImVec2(innerW, rH + 1.0f));
                     }
                 }
             }
-            ImGui::PopTextWrapPos();
+        }
+
+        // Measure exact single-frame card bounds and paint layered SOTA stonework chrome on channel 0.
+        const float finalBottomY = std::floor(ImGui::GetCursorScreenPos().y + kTooltipPadY - ImGui::GetStyle().ItemSpacing.y);
+        const ImVec2 exactCardSize(
+            targetCardW,
+            std::max(headerBannerBottomY - cardPos.y + kTooltipPadY, finalBottomY - cardPos.y));
+        const ImVec2 cardMax(cardPos.x + exactCardSize.x, cardPos.y + exactCardSize.y);
+        s_Cache.LastCardSize = exactCardSize;
+
+        if (dl != nullptr)
+        {
+            dl->PopClipRect();
+            dl->ChannelsSetCurrent(0);
+            dl->PushClipRect(
+                ImVec2(cardPos.x - 18.0f, cardPos.y - 18.0f),
+                ImVec2(cardMax.x + 18.0f, cardMax.y + 22.0f),
+                false);
+
+            // Base obsidian stonework body + atmospheric drop shadow
+            DrawOrnatePanel(dl, cardPos, cardMax, accentCol, 5.0f, true, false, false);
+
+            // Rich tinted header banner flush inside top of panel
+            const float bannerBot = std::min(cardMax.y - 3.0f, headerBannerBottomY);
+            DrawOrnateHeaderBanner(
+                dl,
+                ImVec2(cardPos.x + 2.0f, cardPos.y + 2.0f),
+                ImVec2(cardMax.x - 2.0f, bannerBot),
+                bannerTintCol);
+
+            // Crisp metallic frame rim & corner filigree + centered diamond finials on top of banner edges
+            const ImU32 frameCol = BlendColor(ThemePalette::BurnishedBrass, accentCol, 0.52f);
+            const ImU32 filigreeCol = BlendColor(ThemePalette::FiligreeGold, accentCol, 0.35f);
+            dl->AddRect(cardPos, cardMax, frameCol, 5.0f, 1.6f);
+            DrawCornerFiligree(dl, cardPos, cardMax, filigreeCol, ThemePalette::WroughtIron, 11.0f, true);
+
+            dl->PopClipRect();
+            dl->ChannelsMerge();
         }
     }
     ImGui::End();
 
     ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(2);
 }
 
 #endif // !XUO_HUD_UNIT_TEST

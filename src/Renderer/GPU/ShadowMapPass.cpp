@@ -64,6 +64,81 @@ struct RankedTorchCandidate
     float distSq;
 };
 
+#ifndef XUO_HEADLESS_UNIT_TEST
+static inline uint64_t HashMix64(uint64_t h, uint64_t v)
+{
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+    return h;
+}
+
+static inline uint64_t HashChunkRef(uint64_t h, const DioramaGpuChunkDrawRef &chunk)
+{
+    h = HashMix64(h, uint64_t(chunk.key.mapIndex));
+    h = HashMix64(h, uint64_t(uint32_t(chunk.key.blockX)));
+    h = HashMix64(h, uint64_t(uint32_t(chunk.key.blockY)));
+    h = HashMix64(h, uint64_t(reinterpret_cast<uintptr_t>(chunk.vertexBuffer)));
+    h = HashMix64(h, (uint64_t(chunk.opaqueIndexCount) << 32u) | uint64_t(chunk.shadowProxyIndexCount));
+    return h;
+}
+
+static inline bool ChunkOverlapsTorchSphere(
+    const DioramaGpuChunkDrawRef &chunk, float lx, float ly, float radius)
+{
+    const float cullRadY = radius + 144.0f;
+    return !(lx + radius < chunk.aabbMin[0] || lx - radius > chunk.aabbMax[0] ||
+             ly + cullRadY < chunk.aabbMin[1] || ly - cullRadY > chunk.aabbMax[1]);
+}
+
+static bool ChunkOverlapsSunFrustum(
+    const DioramaGpuChunkDrawRef &chunk, const glm::mat4 &lightViewProj)
+{
+    // Derive conservative metric-3D AABB from chunk's isometric screen-XY + isoDepthKey bounds.
+    const float minH =
+        ClampFloat((chunk.aabbMin[2] * 22.0f - chunk.aabbMax[1] - 27.94f) * 0.9478673f, -256.0f, 512.0f);
+    const float maxH =
+        ClampFloat((chunk.aabbMax[2] * 22.0f - chunk.aabbMin[1] - 27.94f) * 0.9478673f, -256.0f, 512.0f);
+    const float loH = std::min(minH, maxH) - 16.0f;
+    const float hiH = std::max(minH, maxH) + 16.0f;
+
+    const glm::vec3 bMin(
+        chunk.aabbMin[0] - 24.0f,
+        chunk.aabbMin[1] + std::min(loH, 0.0f) - 24.0f,
+        loH);
+    const glm::vec3 bMax(
+        chunk.aabbMax[0] + 24.0f,
+        chunk.aabbMax[1] + std::max(hiH, 0.0f) + 24.0f,
+        hiH);
+
+    const glm::vec3 center = (bMin + bMax) * 0.5f;
+    const glm::vec3 halfExt = (bMax - bMin) * 0.5f;
+
+    const glm::vec4 clipC = lightViewProj * glm::vec4(center, 1.0f);
+    const float extX = std::fabs(lightViewProj[0][0]) * halfExt.x +
+                       std::fabs(lightViewProj[1][0]) * halfExt.y +
+                       std::fabs(lightViewProj[2][0]) * halfExt.z;
+    const float extY = std::fabs(lightViewProj[0][1]) * halfExt.x +
+                       std::fabs(lightViewProj[1][1]) * halfExt.y +
+                       std::fabs(lightViewProj[2][1]) * halfExt.z;
+    const float extZ = std::fabs(lightViewProj[0][2]) * halfExt.x +
+                       std::fabs(lightViewProj[1][2]) * halfExt.y +
+                       std::fabs(lightViewProj[2][2]) * halfExt.z;
+
+    if (clipC.x + extX < -1.0f || clipC.x - extX > 1.0f)
+    {
+        return false;
+    }
+    if (clipC.y + extY < -1.0f || clipC.y - extY > 1.0f)
+    {
+        return false;
+    }
+    if (clipC.z + extZ < 0.0f || clipC.z - extZ > 1.0f)
+    {
+        return false;
+    }
+    return true;
+}
+#endif
+
 } // namespace
 
 DioramaSunShadowState ComputeTexelSnappedOrthoSunMatrix(
@@ -89,8 +164,10 @@ DioramaSunShadowState ComputeTexelSnappedOrthoSunMatrix(
     const float diagHalf = 0.5f * std::sqrt(vpW * vpW + vpH * vpH) * std::max(scale, 1.0f) * 1.15f;
     const float halfExtent =
         std::max(config.orthoHalfExtentPx > 16.0f ? config.orthoHalfExtentPx : 1152.0f, diagHalf);
-    const float depthRange =
-        (config.orthoDepthRangePx > 64.0f) ? config.orthoDepthRangePx : 1536.0f;
+    const float cfgDepth =
+        (config.orthoDepthRangePx > 64.0f) ? config.orthoDepthRangePx : 1280.0f;
+    const float minSafeDepth = halfExtent * 0.85f + 280.0f;
+    const float depthRange = std::max(cfgDepth, minSafeDepth);
 
     // Stable reference up vector avoids gimbal flip when sun is directly overhead.
     const glm::vec3 upRef =
@@ -110,8 +187,10 @@ DioramaSunShadowState ComputeTexelSnappedOrthoSunMatrix(
 
     const float snappedX = std::floor(focusLS.x / texelSize) * texelSize;
     const float snappedY = std::floor(focusLS.y / texelSize) * texelSize;
-    // Also snap Z to depthRange-aligned center so near/far stay tightly bracketed.
-    const float centerZ = -focusLS.z;
+    // Also snap Z in coarse light-space quanta so sub-pixel camera panning while
+    // walking/running never shifts zNear/zFar or induces depth-bias shimmer.
+    const float zSnap = 16.0f;
+    const float centerZ = std::floor(-focusLS.z / zSnap) * zSnap;
 
     const glm::mat4 lightProj = glm::orthoZO(
         snappedX - halfExtent,
@@ -290,10 +369,12 @@ uint64_t ShadowMapPass_ComputeVramBytes(bool active, uint32_t sunSize, uint32_t 
 
 ShadowMapPass::ShadowMapPass()
     : m_sunVs(nullptr)
+    , m_depthClearVs(nullptr)
     , m_depthFs(nullptr)
     , m_torchVs(nullptr)
     , m_torchFs(nullptr)
     , m_sunPipeline(nullptr)
+    , m_depthClearPipeline(nullptr)
     , m_torchPipeline(nullptr)
     , m_sunShadowTex(nullptr)
     , m_torchAtlasTex(nullptr)
@@ -303,22 +384,32 @@ ShadowMapPass::ShadowMapPass()
     , m_activeTorchCount(0u)
     , m_lastSunDrawCalls(0u)
     , m_lastTorchDrawCalls(0u)
+    , m_sunShadowValid(false)
+    , m_cachedSunViewProj(1.0f)
+    , m_cachedSunChunksHash(0ull)
+    , m_cachedSunCastProxy(true)
+    , m_torchAtlasInitialized(false)
+    , m_shadowFrameCounter(0ull)
 {
 }
 
 ShadowMapPass::~ShadowMapPass()
 {
     m_sunVs = nullptr;
+    m_depthClearVs = nullptr;
     m_depthFs = nullptr;
     m_torchVs = nullptr;
     m_torchFs = nullptr;
     m_sunPipeline = nullptr;
+    m_depthClearPipeline = nullptr;
     m_torchPipeline = nullptr;
     m_sunShadowTex = nullptr;
     m_torchAtlasTex = nullptr;
     m_allocatedBytes = 0ull;
     m_initialized = false;
     m_allocated = false;
+    m_sunShadowValid = false;
+    m_torchAtlasInitialized = false;
 }
 
 bool ShadowMapPass::Init(SDL_GPUDevice *device, const uint8_t *metallibData, size_t metallibSize)
@@ -352,6 +443,14 @@ bool ShadowMapPass::Init(SDL_GPUDevice *device, const uint8_t *metallibData, siz
     sunVsInfo.num_uniform_buffers = 1u;
     m_sunVs = SDL_CreateGPUShader(device, &sunVsInfo);
 
+    SDL_GPUShaderCreateInfo clearVsInfo = {};
+    clearVsInfo.code = metallibData;
+    clearVsInfo.code_size = metallibSize;
+    clearVsInfo.entrypoint = "vs_diorama_depth_clear";
+    clearVsInfo.format = SDL_GPU_SHADERFORMAT_METALLIB;
+    clearVsInfo.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    m_depthClearVs = SDL_CreateGPUShader(device, &clearVsInfo);
+
     SDL_GPUShaderCreateInfo depthFsInfo = {};
     depthFsInfo.code = metallibData;
     depthFsInfo.code_size = metallibSize;
@@ -377,7 +476,8 @@ bool ShadowMapPass::Init(SDL_GPUDevice *device, const uint8_t *metallibData, siz
     torchFsInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     m_torchFs = SDL_CreateGPUShader(device, &torchFsInfo);
 
-    if (m_sunVs == nullptr || m_depthFs == nullptr || m_torchVs == nullptr || m_torchFs == nullptr)
+    if (m_sunVs == nullptr || m_depthClearVs == nullptr || m_depthFs == nullptr ||
+        m_torchVs == nullptr || m_torchFs == nullptr)
     {
         Error(Renderer, "ShadowMapPass: SDL_CreateGPUShader failed: %s", SDL_GetError());
         Shutdown(device);
@@ -414,9 +514,9 @@ bool ShadowMapPass::Init(SDL_GPUDevice *device, const uint8_t *metallibData, siz
     pipInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     pipInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pipInfo.rasterizer_state.enable_depth_bias = true;
-    pipInfo.rasterizer_state.depth_bias_constant_factor = 1.5f;
-    pipInfo.rasterizer_state.depth_bias_slope_factor = 2.0f;
-    pipInfo.rasterizer_state.depth_bias_clamp = 0.02f;
+    pipInfo.rasterizer_state.depth_bias_constant_factor = 0.75f;
+    pipInfo.rasterizer_state.depth_bias_slope_factor = 1.25f;
+    pipInfo.rasterizer_state.depth_bias_clamp = 0.008f;
     pipInfo.rasterizer_state.enable_depth_clip = true;
 
     pipInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -450,6 +550,33 @@ bool ShadowMapPass::Init(SDL_GPUDevice *device, const uint8_t *metallibData, siz
         Error(
             Renderer,
             "ShadowMapPass: SDL_CreateGPUGraphicsPipeline(torch) failed: %s",
+            SDL_GetError());
+        Shutdown(device);
+        return false;
+    }
+
+    // Tile-local depth-clear pipeline (writes depth=1.0 inside scissor rect during LOADOP_LOAD
+    // so static cached torch shadow atlas tiles stay resident across frames without re-rendering).
+    SDL_GPUGraphicsPipelineCreateInfo clearPipInfo = {};
+    clearPipInfo.vertex_shader = m_depthClearVs;
+    clearPipInfo.fragment_shader = m_depthFs;
+    clearPipInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    clearPipInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    clearPipInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    clearPipInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    clearPipInfo.rasterizer_state.enable_depth_clip = true;
+    clearPipInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    clearPipInfo.depth_stencil_state.enable_depth_test = true;
+    clearPipInfo.depth_stencil_state.enable_depth_write = true;
+    clearPipInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    clearPipInfo.target_info.has_depth_stencil_target = true;
+    clearPipInfo.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    m_depthClearPipeline = SDL_CreateGPUGraphicsPipeline(device, &clearPipInfo);
+    if (m_depthClearPipeline == nullptr)
+    {
+        Error(
+            Renderer,
+            "ShadowMapPass: SDL_CreateGPUGraphicsPipeline(depthClear) failed: %s",
             SDL_GetError());
         Shutdown(device);
         return false;
@@ -557,6 +684,15 @@ void ShadowMapPass::ReleaseResources(SDL_GPUDevice *device)
     m_activeTorchCount = 0u;
     m_lastSunDrawCalls = 0u;
     m_lastTorchDrawCalls = 0u;
+    m_sunShadowValid = false;
+    m_cachedSunViewProj = glm::mat4(1.0f);
+    m_cachedSunChunksHash = 0ull;
+    m_cachedSunCastProxy = true;
+    m_torchAtlasInitialized = false;
+    for (uint32_t i = 0u; i < kDioramaMaxShadowTorches; ++i)
+    {
+        m_cachedTorchSlots[i] = CachedTorchSlotState();
+    }
 }
 
 void ShadowMapPass::Shutdown(SDL_GPUDevice *device)
@@ -569,6 +705,10 @@ void ShadowMapPass::Shutdown(SDL_GPUDevice *device)
         {
             SDL_ReleaseGPUGraphicsPipeline(device, m_sunPipeline);
         }
+        if (m_depthClearPipeline != nullptr)
+        {
+            SDL_ReleaseGPUGraphicsPipeline(device, m_depthClearPipeline);
+        }
         if (m_torchPipeline != nullptr)
         {
             SDL_ReleaseGPUGraphicsPipeline(device, m_torchPipeline);
@@ -576,6 +716,10 @@ void ShadowMapPass::Shutdown(SDL_GPUDevice *device)
         if (m_sunVs != nullptr)
         {
             SDL_ReleaseGPUShader(device, m_sunVs);
+        }
+        if (m_depthClearVs != nullptr)
+        {
+            SDL_ReleaseGPUShader(device, m_depthClearVs);
         }
         if (m_depthFs != nullptr)
         {
@@ -592,8 +736,10 @@ void ShadowMapPass::Shutdown(SDL_GPUDevice *device)
     }
 #endif
     m_sunPipeline = nullptr;
+    m_depthClearPipeline = nullptr;
     m_torchPipeline = nullptr;
     m_sunVs = nullptr;
+    m_depthClearVs = nullptr;
     m_depthFs = nullptr;
     m_torchVs = nullptr;
     m_torchFs = nullptr;
@@ -619,6 +765,7 @@ bool ShadowMapPass::Execute(
         return false;
     }
 
+    ++m_shadowFrameCounter;
     m_sunState = ComputeTexelSnappedOrthoSunMatrix(cam, sunConfig, kDioramaSunShadowMapSize);
 
     const float vpW = (cam.viewportWidth > 0) ? float(cam.viewportWidth) : 1280.0f;
@@ -628,11 +775,12 @@ bool ShadowMapPass::Execute(
         cam.worldOriginPxY + float(cam.viewportY) + vpH * 0.5f,
         0.0f);
 
-    m_activeTorchCount = ShadowMapPass_SelectTorchShadowCasters(
-        lights, lightCount, camFocus, m_torchSlots, kDioramaMaxShadowTorches, kDioramaTorchShadowAtlasSize);
+    DioramaTorchShadowSlot selected[kDioramaMaxShadowTorches];
+    const uint32_t selectedCount = ShadowMapPass_SelectTorchShadowCasters(
+        lights, lightCount, camFocus, selected, kDioramaMaxShadowTorches, kDioramaTorchShadowAtlasSize);
 
 #ifndef XUO_HEADLESS_UNIT_TEST
-    if (m_sunPipeline == nullptr || m_torchPipeline == nullptr ||
+    if (m_sunPipeline == nullptr || m_depthClearPipeline == nullptr || m_torchPipeline == nullptr ||
         m_sunShadowTex == nullptr || m_torchAtlasTex == nullptr)
     {
         return false;
@@ -640,100 +788,261 @@ bool ShadowMapPass::Execute(
 
     // -----------------------------------------------------------------------
     // Pass 1: Orthographic Texel-Snapped Sun Shadow Map (2048x2048 D32_FLOAT)
+    //         Frustum-culled and cached across frames when matrix + chunks match.
     // -----------------------------------------------------------------------
-    SDL_GPUDepthStencilTargetInfo sunDepthTarget = {};
-    sunDepthTarget.texture = m_sunShadowTex;
-    sunDepthTarget.clear_depth = 1.0f;
-    sunDepthTarget.clear_stencil = 0u;
-    sunDepthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    sunDepthTarget.store_op = SDL_GPU_STOREOP_STORE;
-    sunDepthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-    sunDepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-    sunDepthTarget.cycle = true;
-
-    SDL_GPURenderPass *sunPass = SDL_BeginGPURenderPass(cmdBuf, nullptr, 0u, &sunDepthTarget);
-    if (sunPass == nullptr)
+    std::vector<size_t> sunVisibleChunks;
+    sunVisibleChunks.reserve(activeChunks.size());
+    uint64_t sunChunksHash = 0xcbf29ce484222325ull;
+    for (size_t i = 0u; i < activeChunks.size(); ++i)
     {
-        Error(Renderer, "ShadowMapPass: SDL_BeginGPURenderPass(sun) failed: %s", SDL_GetError());
-        return false;
+        const DioramaGpuChunkDrawRef &chunk = activeChunks[i];
+        if (chunk.vertexBuffer == nullptr || chunk.indexBuffer == nullptr)
+        {
+            continue;
+        }
+        if (!ChunkOverlapsSunFrustum(chunk, m_sunState.lightViewProj))
+        {
+            continue;
+        }
+        sunVisibleChunks.push_back(i);
+        sunChunksHash = HashChunkRef(sunChunksHash, chunk);
     }
 
-    const SDL_GPUViewport sunVp = {
-        0.0f, 0.0f, float(kDioramaSunShadowMapSize), float(kDioramaSunShadowMapSize), 0.0f, 1.0f
-    };
-    const SDL_Rect sunScissor = { 0, 0, int(kDioramaSunShadowMapSize), int(kDioramaSunShadowMapSize) };
-    SDL_SetGPUViewport(sunPass, &sunVp);
-    SDL_SetGPUScissor(sunPass, &sunScissor);
+    const bool sunMatrixSame =
+        m_sunShadowValid &&
+        (std::memcmp(
+             glm::value_ptr(m_sunState.lightViewProj),
+             glm::value_ptr(m_cachedSunViewProj),
+             sizeof(float) * 16u) == 0);
+    const bool sunCacheHit =
+        sunMatrixSame && (sunChunksHash == m_cachedSunChunksHash) &&
+        (sunConfig.castProxyShadows == m_cachedSunCastProxy);
 
-    if (!activeChunks.empty())
+    if (!sunCacheHit)
     {
-        SDL_BindGPUGraphicsPipeline(sunPass, m_sunPipeline);
+        SDL_GPUDepthStencilTargetInfo sunDepthTarget = {};
+        sunDepthTarget.texture = m_sunShadowTex;
+        sunDepthTarget.clear_depth = 1.0f;
+        sunDepthTarget.clear_stencil = 0u;
+        sunDepthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+        sunDepthTarget.store_op = SDL_GPU_STOREOP_STORE;
+        sunDepthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+        sunDepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        sunDepthTarget.cycle = true;
 
-        DioramaSunShadowGpuUniforms sunU = {};
-        std::memcpy(sunU.lightViewProj, glm::value_ptr(m_sunState.lightViewProj), sizeof(sunU.lightViewProj));
-        sunU.depthParams[0] = worldDepthRef;
-        sunU.depthParams[1] = sunConfig.normalBiasPx;
-        SDL_PushGPUVertexUniformData(cmdBuf, 0u, &sunU, uint32_t(sizeof(sunU)));
-
-        for (size_t i = 0u; i < activeChunks.size(); ++i)
+        SDL_GPURenderPass *sunPass = SDL_BeginGPURenderPass(cmdBuf, nullptr, 0u, &sunDepthTarget);
+        if (sunPass == nullptr)
         {
-            const DioramaGpuChunkDrawRef &chunk = activeChunks[i];
+            Error(Renderer, "ShadowMapPass: SDL_BeginGPURenderPass(sun) failed: %s", SDL_GetError());
+            return false;
+        }
+
+        const SDL_GPUViewport sunVp = {
+            0.0f, 0.0f, float(kDioramaSunShadowMapSize), float(kDioramaSunShadowMapSize), 0.0f, 1.0f
+        };
+        const SDL_Rect sunScissor = { 0, 0, int(kDioramaSunShadowMapSize), int(kDioramaSunShadowMapSize) };
+        SDL_SetGPUViewport(sunPass, &sunVp);
+        SDL_SetGPUScissor(sunPass, &sunScissor);
+
+        if (!sunVisibleChunks.empty())
+        {
+            SDL_BindGPUGraphicsPipeline(sunPass, m_sunPipeline);
+
+            DioramaSunShadowGpuUniforms sunU = {};
+            std::memcpy(sunU.lightViewProj, glm::value_ptr(m_sunState.lightViewProj), sizeof(sunU.lightViewProj));
+            sunU.depthParams[0] = worldDepthRef;
+            sunU.depthParams[1] = sunConfig.normalBiasPx;
+            SDL_PushGPUVertexUniformData(cmdBuf, 0u, &sunU, uint32_t(sizeof(sunU)));
+
+            for (size_t k = 0u; k < sunVisibleChunks.size(); ++k)
+            {
+                const DioramaGpuChunkDrawRef &chunk = activeChunks[sunVisibleChunks[k]];
+                SDL_GPUBufferBinding vbBind = { chunk.vertexBuffer, 0u };
+                SDL_GPUBufferBinding ibBind = { chunk.indexBuffer, 0u };
+                SDL_BindGPUVertexBuffers(sunPass, 0u, &vbBind, 1u);
+                SDL_BindGPUIndexBuffer(sunPass, &ibBind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+                if (chunk.opaqueIndexCount > 0u)
+                {
+                    SDL_DrawGPUIndexedPrimitives(sunPass, chunk.opaqueIndexCount, 1u, 0u, 0, 0u);
+                    ++m_lastSunDrawCalls;
+                }
+                if (sunConfig.castProxyShadows && chunk.shadowProxyIndexCount > 0u)
+                {
+                    SDL_DrawGPUIndexedPrimitives(
+                        sunPass, chunk.shadowProxyIndexCount, 1u, chunk.shadowProxyIndexOffset, 0, 0u);
+                    ++m_lastSunDrawCalls;
+                }
+            }
+        }
+        SDL_EndGPURenderPass(sunPass);
+
+        m_sunShadowValid = true;
+        m_cachedSunViewProj = m_sunState.lightViewProj;
+        m_cachedSunChunksHash = sunChunksHash;
+        m_cachedSunCastProxy = sunConfig.castProxyShadows;
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 2: Dual-Paraboloid Local Torch Shadow Atlas (2048x2048 D32_FLOAT)
+    //         Persistent per-slot tile cache: static Britain lampposts render
+    //         once and reuse their atlas tiles across frames (0 draws steady-state!).
+    // -----------------------------------------------------------------------
+    int32_t assignedSlot[kDioramaMaxShadowTorches];
+    bool slotTaken[kDioramaMaxShadowTorches] = {};
+    bool slotDirty[kDioramaMaxShadowTorches] = {};
+    uint64_t selectedChunkHashes[kDioramaMaxShadowTorches] = {};
+    int32_t qPosX[kDioramaMaxShadowTorches] = {};
+    int32_t qPosY[kDioramaMaxShadowTorches] = {};
+    int32_t qPosZ[kDioramaMaxShadowTorches] = {};
+    int32_t qRad[kDioramaMaxShadowTorches] = {};
+
+    for (uint32_t i = 0u; i < selectedCount; ++i)
+    {
+        assignedSlot[i] = -1;
+        qPosX[i] = int32_t(std::floor(selected[i].worldX + 0.5f));
+        qPosY[i] = int32_t(std::floor(selected[i].worldY + 0.5f));
+        qPosZ[i] = int32_t(std::floor(selected[i].worldZ + 0.5f));
+        qRad[i] = int32_t(std::floor(selected[i].radius + 0.5f));
+
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t c = 0u; c < activeChunks.size(); ++c)
+        {
+            const DioramaGpuChunkDrawRef &chunk = activeChunks[c];
             if (chunk.vertexBuffer == nullptr || chunk.indexBuffer == nullptr)
             {
                 continue;
             }
-            SDL_GPUBufferBinding vbBind = { chunk.vertexBuffer, 0u };
-            SDL_GPUBufferBinding ibBind = { chunk.indexBuffer, 0u };
-            SDL_BindGPUVertexBuffers(sunPass, 0u, &vbBind, 1u);
-            SDL_BindGPUIndexBuffer(sunPass, &ibBind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-
-            if (chunk.opaqueIndexCount > 0u)
+            if (ChunkOverlapsTorchSphere(chunk, selected[i].worldX, selected[i].worldY, selected[i].radius))
             {
-                SDL_DrawGPUIndexedPrimitives(sunPass, chunk.opaqueIndexCount, 1u, 0u, 0, 0u);
-                ++m_lastSunDrawCalls;
+                h = HashChunkRef(h, chunk);
             }
-            if (sunConfig.castProxyShadows && chunk.shadowProxyIndexCount > 0u)
+        }
+        selectedChunkHashes[i] = h;
+    }
+
+    // 1. Reuse persistent atlas slots for unchanged stationary torches.
+    for (uint32_t i = 0u; i < selectedCount; ++i)
+    {
+        for (uint32_t slotIdx = 0u; slotIdx < kDioramaMaxShadowTorches; ++slotIdx)
+        {
+            if (slotTaken[slotIdx])
             {
-                SDL_DrawGPUIndexedPrimitives(
-                    sunPass, chunk.shadowProxyIndexCount, 1u, chunk.shadowProxyIndexOffset, 0, 0u);
-                ++m_lastSunDrawCalls;
+                continue;
+            }
+            const CachedTorchSlotState &cs = m_cachedTorchSlots[slotIdx];
+            if (cs.valid && cs.qWorldX == qPosX[i] && cs.qWorldY == qPosY[i] &&
+                cs.qWorldZ == qPosZ[i] && cs.qRadius == qRad[i])
+            {
+                assignedSlot[i] = int32_t(slotIdx);
+                slotTaken[slotIdx] = true;
+                slotDirty[slotIdx] =
+                    (!m_torchAtlasInitialized || cs.chunksHash != selectedChunkHashes[i] ||
+                     cs.castProxy != sunConfig.castProxyShadows);
+                m_cachedTorchSlots[slotIdx].lastUsedFrame = m_shadowFrameCounter;
+                break;
             }
         }
     }
-    SDL_EndGPURenderPass(sunPass);
 
-    // -----------------------------------------------------------------------
-    // Pass 2: Dual-Paraboloid Local Torch Shadow Atlas (2048x2048 D32_FLOAT)
-    // -----------------------------------------------------------------------
-    SDL_GPUDepthStencilTargetInfo atlasDepthTarget = {};
-    atlasDepthTarget.texture = m_torchAtlasTex;
-    atlasDepthTarget.clear_depth = 1.0f;
-    atlasDepthTarget.clear_stencil = 0u;
-    atlasDepthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    atlasDepthTarget.store_op = SDL_GPU_STOREOP_STORE;
-    atlasDepthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-    atlasDepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-    atlasDepthTarget.cycle = true;
-
-    SDL_GPURenderPass *torchPass = SDL_BeginGPURenderPass(cmdBuf, nullptr, 0u, &atlasDepthTarget);
-    if (torchPass == nullptr)
+    // 2. Assign free or LRU slots to newly visible / moved torches.
+    for (uint32_t i = 0u; i < selectedCount; ++i)
     {
-        Error(Renderer, "ShadowMapPass: SDL_BeginGPURenderPass(torchAtlas) failed: %s", SDL_GetError());
-        return false;
+        if (assignedSlot[i] >= 0)
+        {
+            continue;
+        }
+        int32_t bestSlot = -1;
+        for (uint32_t slotIdx = 0u; slotIdx < kDioramaMaxShadowTorches; ++slotIdx)
+        {
+            if (slotTaken[slotIdx])
+            {
+                continue;
+            }
+            if (!m_cachedTorchSlots[slotIdx].valid)
+            {
+                bestSlot = int32_t(slotIdx);
+                break;
+            }
+            if (bestSlot < 0 ||
+                m_cachedTorchSlots[slotIdx].lastUsedFrame < m_cachedTorchSlots[bestSlot].lastUsedFrame)
+            {
+                bestSlot = int32_t(slotIdx);
+            }
+        }
+        if (bestSlot >= 0)
+        {
+            assignedSlot[i] = bestSlot;
+            slotTaken[bestSlot] = true;
+            slotDirty[bestSlot] = true;
+        }
     }
 
-    if (m_activeTorchCount > 0u && !activeChunks.empty())
-    {
-        SDL_BindGPUGraphicsPipeline(torchPass, m_torchPipeline);
+    // Limit incremental dirty slot updates per frame (2 slots = 4 tiles) on warm atlas frames
+    // so teleporting or walking into dense Britain never causes a frame-time spike.
+    const uint32_t maxUpdatesThisFrame = m_torchAtlasInitialized ? 2u : kDioramaMaxShadowTorches;
+    uint32_t dirtyToRenderCount = 0u;
+    uint32_t dirtySelectedIndices[kDioramaMaxShadowTorches] = {};
+    bool selectedReady[kDioramaMaxShadowTorches] = {};
 
-        for (uint32_t s = 0u; s < m_activeTorchCount; ++s)
+    for (uint32_t i = 0u; i < selectedCount; ++i)
+    {
+        const int32_t slotIdx = assignedSlot[i];
+        if (slotIdx < 0)
         {
-            const DioramaTorchShadowSlot &slot = m_torchSlots[s];
-            const float radius = slot.radius;
+            continue;
+        }
+        if (!slotDirty[slotIdx])
+        {
+            selectedReady[i] = true;
+        }
+        else if (dirtyToRenderCount < maxUpdatesThisFrame)
+        {
+            dirtySelectedIndices[dirtyToRenderCount++] = i;
+            selectedReady[i] = true;
+        }
+        else
+        {
+            // Defer remaining dirty slots to next frame (8ms later) without exposing stale depth.
+            m_cachedTorchSlots[slotIdx].valid = false;
+            selectedReady[i] = false;
+        }
+    }
+
+    const bool needFullClear = !m_torchAtlasInitialized;
+    if (needFullClear || dirtyToRenderCount > 0u)
+    {
+        SDL_GPUDepthStencilTargetInfo atlasDepthTarget = {};
+        atlasDepthTarget.texture = m_torchAtlasTex;
+        atlasDepthTarget.clear_depth = 1.0f;
+        atlasDepthTarget.clear_stencil = 0u;
+        atlasDepthTarget.load_op = needFullClear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        atlasDepthTarget.store_op = SDL_GPU_STOREOP_STORE;
+        atlasDepthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+        atlasDepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        atlasDepthTarget.cycle = needFullClear;
+
+        SDL_GPURenderPass *torchPass = SDL_BeginGPURenderPass(cmdBuf, nullptr, 0u, &atlasDepthTarget);
+        if (torchPass == nullptr)
+        {
+            Error(Renderer, "ShadowMapPass: SDL_BeginGPURenderPass(torchAtlas) failed: %s", SDL_GetError());
+            return false;
+        }
+
+        for (uint32_t d = 0u; d < dirtyToRenderCount; ++d)
+        {
+            const uint32_t selIdx = dirtySelectedIndices[d];
+            const uint32_t slotIdx = uint32_t(assignedSlot[selIdx]);
+            const DioramaTorchShadowSlot &src = selected[selIdx];
+            const float radius = src.radius;
+            const DioramaShadowTileRect frontTile =
+                ShadowMapPass_GetTorchAtlasTileRect(slotIdx * 2u, kDioramaTorchShadowAtlasSize);
+            const DioramaShadowTileRect backTile =
+                ShadowMapPass_GetTorchAtlasTileRect(slotIdx * 2u + 1u, kDioramaTorchShadowAtlasSize);
 
             for (uint32_t hemi = 0u; hemi < 2u; ++hemi)
             {
-                const DioramaShadowTileRect &tile = (hemi == 0u) ? slot.frontTile : slot.backTile;
+                const DioramaShadowTileRect &tile = (hemi == 0u) ? frontTile : backTile;
                 const SDL_GPUViewport tileVp = {
                     float(tile.pixelX),
                     float(tile.pixelY),
@@ -748,54 +1057,94 @@ bool ShadowMapPass::Execute(
                 SDL_SetGPUViewport(torchPass, &tileVp);
                 SDL_SetGPUScissor(torchPass, &tileScissor);
 
-                DioramaTorchShadowGpuUniforms tu = {};
-                tu.lightPosAndRadius[0] = slot.worldX;
-                tu.lightPosAndRadius[1] = slot.worldY;
-                tu.lightPosAndRadius[2] = slot.worldZ;
-                tu.lightPosAndRadius[3] = radius;
-                tu.depthAndHemi[0] = worldDepthRef;
-                tu.depthAndHemi[1] = (hemi == 0u) ? 1.0f : -1.0f;
-                SDL_PushGPUVertexUniformData(cmdBuf, 0u, &tu, uint32_t(sizeof(tu)));
-
-                for (size_t c = 0u; c < activeChunks.size(); ++c)
+                if (!needFullClear)
                 {
-                    const DioramaGpuChunkDrawRef &chunk = activeChunks[c];
-                    if (chunk.vertexBuffer == nullptr || chunk.indexBuffer == nullptr)
-                    {
-                        continue;
-                    }
-                    // Coarse AABB sphere culling against torch radius in XY.
-                    if (slot.worldX + radius < chunk.aabbMin[0] ||
-                        slot.worldX - radius > chunk.aabbMax[0] ||
-                        slot.worldY + radius < chunk.aabbMin[1] ||
-                        slot.worldY - radius > chunk.aabbMax[1])
-                    {
-                        continue;
-                    }
+                    SDL_BindGPUGraphicsPipeline(torchPass, m_depthClearPipeline);
+                    SDL_DrawGPUPrimitives(torchPass, 3u, 1u, 0u, 0u);
+                }
 
-                    SDL_GPUBufferBinding vbBind = { chunk.vertexBuffer, 0u };
-                    SDL_GPUBufferBinding ibBind = { chunk.indexBuffer, 0u };
-                    SDL_BindGPUVertexBuffers(torchPass, 0u, &vbBind, 1u);
-                    SDL_BindGPUIndexBuffer(torchPass, &ibBind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                if (!activeChunks.empty())
+                {
+                    SDL_BindGPUGraphicsPipeline(torchPass, m_torchPipeline);
 
-                    if (chunk.opaqueIndexCount > 0u)
+                    DioramaTorchShadowGpuUniforms tu = {};
+                    tu.lightPosAndRadius[0] = src.worldX;
+                    tu.lightPosAndRadius[1] = src.worldY;
+                    tu.lightPosAndRadius[2] = src.worldZ;
+                    tu.lightPosAndRadius[3] = radius;
+                    tu.depthAndHemi[0] = worldDepthRef;
+                    tu.depthAndHemi[1] = (hemi == 0u) ? 1.0f : -1.0f;
+                    SDL_PushGPUVertexUniformData(cmdBuf, 0u, &tu, uint32_t(sizeof(tu)));
+
+                    for (size_t c = 0u; c < activeChunks.size(); ++c)
                     {
-                        SDL_DrawGPUIndexedPrimitives(torchPass, chunk.opaqueIndexCount, 1u, 0u, 0, 0u);
-                        ++m_lastTorchDrawCalls;
-                    }
-                    if (sunConfig.castProxyShadows && chunk.shadowProxyIndexCount > 0u)
-                    {
-                        SDL_DrawGPUIndexedPrimitives(
-                            torchPass, chunk.shadowProxyIndexCount, 1u, chunk.shadowProxyIndexOffset, 0, 0u);
-                        ++m_lastTorchDrawCalls;
+                        const DioramaGpuChunkDrawRef &chunk = activeChunks[c];
+                        if (chunk.vertexBuffer == nullptr || chunk.indexBuffer == nullptr)
+                        {
+                            continue;
+                        }
+                        if (!ChunkOverlapsTorchSphere(chunk, src.worldX, src.worldY, radius))
+                        {
+                            continue;
+                        }
+
+                        SDL_GPUBufferBinding vbBind = { chunk.vertexBuffer, 0u };
+                        SDL_GPUBufferBinding ibBind = { chunk.indexBuffer, 0u };
+                        SDL_BindGPUVertexBuffers(torchPass, 0u, &vbBind, 1u);
+                        SDL_BindGPUIndexBuffer(torchPass, &ibBind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+                        if (chunk.opaqueIndexCount > 0u)
+                        {
+                            SDL_DrawGPUIndexedPrimitives(torchPass, chunk.opaqueIndexCount, 1u, 0u, 0, 0u);
+                            ++m_lastTorchDrawCalls;
+                        }
+                        if (sunConfig.castProxyShadows && chunk.shadowProxyIndexCount > 0u)
+                        {
+                            SDL_DrawGPUIndexedPrimitives(
+                                torchPass, chunk.shadowProxyIndexCount, 1u, chunk.shadowProxyIndexOffset, 0, 0u);
+                            ++m_lastTorchDrawCalls;
+                        }
                     }
                 }
             }
+
+            CachedTorchSlotState &cs = m_cachedTorchSlots[slotIdx];
+            cs.valid = true;
+            cs.qWorldX = qPosX[selIdx];
+            cs.qWorldY = qPosY[selIdx];
+            cs.qWorldZ = qPosZ[selIdx];
+            cs.qRadius = qRad[selIdx];
+            cs.chunksHash = selectedChunkHashes[selIdx];
+            cs.castProxy = sunConfig.castProxyShadows;
+            cs.lastUsedFrame = m_shadowFrameCounter;
         }
+
+        SDL_EndGPURenderPass(torchPass);
+        m_torchAtlasInitialized = true;
     }
-    SDL_EndGPURenderPass(torchPass);
+
+    // Export all ready active torch slots with their persistent atlas tile rects.
+    uint32_t outCount = 0u;
+    for (uint32_t i = 0u; i < selectedCount; ++i)
+    {
+        if (!selectedReady[i] || assignedSlot[i] < 0)
+        {
+            continue;
+        }
+        const uint32_t slotIdx = uint32_t(assignedSlot[i]);
+        DioramaTorchShadowSlot &dst = m_torchSlots[outCount++];
+        dst = selected[i];
+        dst.frontTile = ShadowMapPass_GetTorchAtlasTileRect(slotIdx * 2u, kDioramaTorchShadowAtlasSize);
+        dst.backTile = ShadowMapPass_GetTorchAtlasTileRect(slotIdx * 2u + 1u, kDioramaTorchShadowAtlasSize);
+    }
+    m_activeTorchCount = outCount;
     return true;
 #else
+    for (uint32_t i = 0u; i < selectedCount; ++i)
+    {
+        m_torchSlots[i] = selected[i];
+    }
+    m_activeTorchCount = selectedCount;
     (void)activeChunks;
     (void)worldDepthRef;
     return true;

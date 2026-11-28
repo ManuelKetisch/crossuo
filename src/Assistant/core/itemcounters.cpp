@@ -6,6 +6,7 @@
 #include "assist.h"
 #include "assistantevents.h"
 #include "inventoryagent.h"
+#include "playerinventory.h"
 #include "../macros/macroexecutor.h"
 #include "../model/commonitems/journalmessage.h"
 #include "Managers/ClilocManager.h"
@@ -145,6 +146,9 @@ uint32_t s_Pack = 0;
 uint32_t s_LastRefresh = 0;
 bool s_NeedsRefresh = true;
 uint64_t s_Revision = 1;
+uint64_t s_LastInventoryRevision = 0;
+uint32_t s_AutoSilentSyncAt = 0;
+uint8_t s_AutoSilentSyncAttempts = 0;
 struct BackpackRecount
 {
     uint32_t Backpack = 0;
@@ -342,6 +346,9 @@ void switch_profile()
     s_LabelText = {};
     s_Pack = 0;
     s_NeedsRefresh = true;
+    s_LastInventoryRevision = 0;
+    s_AutoSilentSyncAt = 0;
+    s_AutoSilentSyncAttempts = 0;
     s_Bandaging = false;
     s_GoldStarted = false;
     s_Recount = {};
@@ -667,42 +674,25 @@ vector<uint16_t> spell_reagents(const char *reagents)
     return result;
 }
 
+void sync_inventory_revision()
+{
+    const uint64_t invRev = PlayerInventory_GetRevision();
+    if (invRev != s_LastInventoryRevision)
+    {
+        s_LastInventoryRevision = invRev;
+        s_NeedsRefresh = true;
+        ++s_Revision;
+    }
+}
+
+bool is_container_synced(const CGameItem &container)
+{
+    return PlayerInventory_IsContainerSynced(&container);
+}
+
 bool is_in_player_backpack(uint32_t containerSerial)
 {
-    if (g_World == nullptr || g_Player == nullptr || containerSerial == 0 || containerSerial == 0xFFFFFFFF)
-    {
-        return false;
-    }
-    const auto *pack = g_Player->FindLayer(OL_BACKPACK);
-    if (pack == nullptr)
-    {
-        return false;
-    }
-    if (containerSerial == pack->Serial)
-    {
-        return true;
-    }
-    constexpr size_t MaxDepth = 16;
-    uint32_t current = containerSerial;
-    for (size_t depth = 0; depth < MaxDepth && current != 0 && current != 0xFFFFFFFF; ++depth)
-    {
-        if (current == pack->Serial)
-        {
-            return true;
-        }
-        const auto *obj = g_World->FindWorldObject(current);
-        if (obj == nullptr || obj->NPC || obj->IsCorpse())
-        {
-            return false;
-        }
-        const auto *item = static_cast<const CGameItem *>(obj);
-        if (item->Layer == OL_BANK)
-        {
-            return false;
-        }
-        current = obj->Container;
-    }
-    return false;
+    return PlayerInventory_IsOwnedContainerSerial(containerSerial);
 }
 
 bool matches_tracked_counter(uint16_t graphic, uint16_t hue)
@@ -718,44 +708,35 @@ bool matches_tracked_counter(uint16_t graphic, uint16_t hue)
     return false;
 }
 
-const CGameItem *find_backpack_item(const CGameItem &root, uint16_t graphic, uint16_t hue, size_t depth = 0)
+const CGameItem *find_backpack_item(uint16_t graphic, uint16_t hue)
 {
-    constexpr size_t MaxDepth = 12;
-    if (depth >= MaxDepth)
-    {
-        return nullptr;
-    }
-    vector<const CGameItem *> subcontainers;
-    for (auto *node = root.m_Items; node != nullptr; node = node->m_Next)
-    {
-        auto *object = static_cast<CGameObject *>(node);
-        if (object->NPC || object->Container != root.Serial || object->IsCorpse())
-        {
-            continue;
-        }
-        const auto *item = static_cast<const CGameItem *>(object);
-        if (item->Layer != OL_NONE || item->Dragged)
-        {
-            continue;
-        }
-        if (item->Graphic == graphic &&
-            (hue == AnyHue || item->Color == hue || (item->Color & 0x3FFF) == hue))
-        {
-            return item;
-        }
-        if (!item->Empty() && item->Layer != OL_BANK)
-        {
-            subcontainers.push_back(item);
-        }
-    }
-    for (const auto *sub : subcontainers)
-    {
-        if (const auto *found = find_backpack_item(*sub, graphic, hue, depth + 1))
-        {
-            return found;
-        }
-    }
-    return nullptr;
+    const CGameItem *found = nullptr;
+    uint16_t bestColor = 0xFFFFu;
+    PlayerInventory_ForEachItem(
+        [&](const CGameItem *item, uint8_t) -> bool {
+            if (item->Layer != OL_NONE || item->Dragged || item->Count == 0u ||
+                item->Graphic != graphic)
+            {
+                return true;
+            }
+            if (!ItemCounters_HueMatches(hue, item->Color))
+            {
+                return true;
+            }
+            if (hue == AnyHue)
+            {
+                if (found == nullptr || item->Color < bestColor)
+                {
+                    found = item;
+                    bestColor = item->Color;
+                }
+                return true;
+            }
+            found = item;
+            return false;
+        },
+        /*recurseProtected=*/false);
+    return found;
 }
 
 bool is_recountable_bag(CGameObject &object, const CGameItem &item)
@@ -765,6 +746,7 @@ bool is_recountable_bag(CGameObject &object, const CGameItem &item)
            object.IsContainer() &&
            !object.IsCorpse() &&
            !ItemCounters_IsNonBagContainerGraphic(item.Graphic) &&
+           !PlayerInventory_IsProtectedSubContainer(&item) &&
            s_NonBagSerials.count(item.Serial) == 0;
 }
 
@@ -775,7 +757,7 @@ void mark_unopened_bags_attempted(const CGameItem &root, std::set<uint32_t> &att
     {
         return;
     }
-    if (!root.Opened)
+    if (!is_container_synced(root))
     {
         attempted.insert(root.Serial);
     }
@@ -804,26 +786,37 @@ int count_and_weigh_items(
     uint16_t hue,
     uint16_t unitWeightMilliStones,
     int &outWeightStones,
-    bool &outEstimated)
+    bool &outEstimated,
+    size_t depth = 0)
 {
-    if (root == nullptr)
+    constexpr size_t MaxDepth = 16;
+    if (root == nullptr || depth >= MaxDepth)
     {
         return 0;
     }
 
     int count = 0;
-    for (auto *item = static_cast<CGameItem *>(root->m_Items);
-         item != nullptr;
-         item = static_cast<CGameItem *>(item->m_Next))
+    for (auto *node = root->m_Items; node != nullptr; node = node->m_Next)
     {
+        auto *object = static_cast<CGameObject *>(node);
+        if (object->NPC || object->IsCorpse() || object->Container != root->Serial)
+        {
+            continue;
+        }
+        auto *item = static_cast<CGameItem *>(object);
+        if (item->Layer == OL_BANK || item->Dragged)
+        {
+            continue;
+        }
+
         if ((graphic == ItemCounters_AnyHue || graphic == item->Graphic) &&
             ItemCounters_HueMatches(hue, item->Color))
         {
             count += item->Count;
 
             int stackWeight = -1;
-            if (const CObjectProperty *prop = g_ObjectPropertiesManager.Find(item->Serial);
-                prop != nullptr && !prop->Properties.empty())
+            const CObjectProperty *prop = g_ObjectPropertiesManager.Find(item->Serial);
+            if (prop != nullptr && !prop->Properties.empty())
             {
                 stackWeight = ItemCounters_ParseOplWeightStones(prop->Properties);
             }
@@ -838,18 +831,22 @@ int count_and_weigh_items(
                     item->Count, unitWeightMilliStones);
                 outEstimated = true;
             }
-            else if (const auto *td = item->GetStaticData();
-                     td != nullptr && td->Weight > 0 && td->Weight < 255)
+            else
             {
-                outWeightStones += item->Count * static_cast<int>(td->Weight);
-                outEstimated = true;
+                const auto *td = item->GetStaticData();
+                if (td != nullptr && td->Weight > 0 && td->Weight < 255)
+                {
+                    outWeightStones += item->Count * static_cast<int>(td->Weight);
+                    outEstimated = true;
+                }
             }
         }
 
-        if (!item->Empty() && item->Layer != OL_BANK)
+        if (!item->Empty() && item->Layer != OL_BANK &&
+            !PlayerInventory_IsProtectedSubContainer(item))
         {
             count += count_and_weigh_items(
-                item, graphic, hue, unitWeightMilliStones, outWeightStones, outEstimated);
+                item, graphic, hue, unitWeightMilliStones, outWeightStones, outEstimated, depth + 1);
         }
     }
 
@@ -859,7 +856,8 @@ int count_and_weigh_items(
 void refresh_counts()
 {
     switch_profile();
-    const auto *pack = g_Player != nullptr ? g_Player->FindLayer(OL_BACKPACK) : nullptr;
+    sync_inventory_revision();
+    const auto *pack = PlayerInventory_GetBackpack();
     const uint32_t packSerial = pack != nullptr ? pack->Serial : 0;
     if (s_Pack != packSerial)
     {
@@ -869,6 +867,8 @@ void refresh_counts()
         s_AutoAttempted.clear();
         s_NonBagSerials.clear();
         s_PriorityBags.clear();
+        s_AutoSilentSyncAt = 0;
+        s_AutoSilentSyncAttempts = 0;
         ++s_Revision;
         for (auto &counter : s_Counters)
         {
@@ -885,7 +885,7 @@ void refresh_counts()
 
     s_NeedsRefresh = false;
     s_LastRefresh = g_Ticks;
-    if (pack == nullptr || (!pack->Opened && pack->Empty()))
+    if (pack == nullptr || (!is_container_synced(*pack) && pack->Empty()))
     {
         bool changed = false;
         for (auto &counter : s_Counters)
@@ -949,7 +949,7 @@ const CGameItem *unopened_bag(const CGameItem &root, bool &partial,
         partial = true;
         return nullptr;
     }
-    if (!root.Opened)
+    if (!is_container_synced(root))
     {
         partial = true;
         const bool skipPouch = depth > 0 && ItemCounters_ShouldSkipAutoOpenBag(root.Graphic, skipPouches);
@@ -997,7 +997,7 @@ const CGameItem *next_priority_bag(const CGameItem &pack, const std::set<uint32_
             continue;
         }
         auto *item = g_World != nullptr ? g_World->FindWorldItem(serial) : nullptr;
-        if (item == nullptr || item->Opened || item->IsCorpse() || item->Dragged)
+        if (item == nullptr || is_container_synced(*item) || item->IsCorpse() || item->Dragged)
         {
             continue;
         }
@@ -1020,7 +1020,7 @@ const CGameItem *next_priority_bag(const CGameItem &pack, const std::set<uint32_
 
 void recount_backpack(bool hasActiveConsumer = true)
 {
-    const auto *pack = g_Player != nullptr ? g_Player->FindLayer(OL_BACKPACK) : nullptr;
+    const auto *pack = PlayerInventory_GetBackpack();
     if (!g_Connected || g_World == nullptr || pack == nullptr || g_Player->IsDead())
     {
         if (s_Recount.Backpack != 0)
@@ -1038,10 +1038,35 @@ void recount_backpack(bool hasActiveConsumer = true)
         s_AutoAttempted.clear();
         s_NonBagSerials.clear();
         s_PriorityBags.clear();
+        s_AutoSilentSyncAt = 0;
+        s_AutoSilentSyncAttempts = 0;
         ++s_Revision;
     }
+    // When ModernProtocol Cap_SilentInventorySync is active, NEVER send 0x06 double-clicks
+    // that pop open classic container gumps — rely on silent server-side 0x3C sync instead.
+    const bool silentSync = PlayerInventory_HasSilentSync();
+    if (silentSync)
+    {
+        if (s_Recount.Backpack != 0 || !s_PriorityBags.empty())
+        {
+            s_Recount = {};
+            s_PriorityBags.clear();
+            ++s_Revision;
+        }
+        if (hasActiveConsumer && !is_container_synced(*pack) && s_AutoSilentSyncAttempts < 2u)
+        {
+            if (s_AutoSilentSyncAttempts == 0u || (g_Ticks - s_AutoSilentSyncAt) >= RecountTimeout)
+            {
+                s_AutoSilentSyncAt = g_Ticks;
+                ++s_AutoSilentSyncAttempts;
+                PlayerInventory_RequestSilentSync(0u);
+            }
+        }
+        return;
+    }
+
     const bool restorePending = !g_UseItemActions.Empty();
-    if (!ItemCounters_ShouldRunRecount(s_AutoRecount, s_Recount.Manual, hasActiveConsumer, restorePending))
+    if (!ItemCounters_ShouldRunRecount(s_AutoRecount, s_Recount.Manual, hasActiveConsumer, restorePending, false))
     {
         if (!s_Recount.Manual && !restorePending && s_Recount.Backpack != 0)
         {
@@ -1099,11 +1124,11 @@ void recount_backpack(bool hasActiveConsumer = true)
         else
         {
             const auto elapsed = g_Ticks - s_Recount.RequestedAt;
-            if (requested != nullptr && !requested->Opened && elapsed < RecountTimeout)
+            if (requested != nullptr && !is_container_synced(*requested) && elapsed < RecountTimeout)
             {
                 return;
             }
-            if (requested == nullptr || !requested->Opened)
+            if (requested == nullptr || !is_container_synced(*requested))
             {
                 ++s_Recount.Unavailable;
             }
@@ -1501,6 +1526,9 @@ void ItemCounters_ResetSession()
     s_HUDVisible = false;
     s_Pack = 0;
     s_NeedsRefresh = true;
+    s_LastInventoryRevision = 0;
+    s_AutoSilentSyncAt = 0;
+    s_AutoSilentSyncAttempts = 0;
     s_Bandaging = false;
     s_GoldStarted = false;
     s_Online = false;
@@ -1785,15 +1813,17 @@ SuppliesSnapshot ItemCounters_GetSupplies()
     refresh_counts();
 
     SuppliesSnapshot result;
-    const auto *pack = g_Player != nullptr ? g_Player->FindLayer(OL_BACKPACK) : nullptr;
-    result.Recounting = s_Recount.Backpack != 0;
+    const auto *pack = PlayerInventory_GetBackpack();
+    const bool silentSync = PlayerInventory_HasSilentSync();
+    result.SilentSync = silentSync;
+    result.Recounting = !silentSync && s_Recount.Backpack != 0;
     result.CanRecount = g_Connected && pack != nullptr && g_World != nullptr && !g_Player->IsDead();
     result.AutoRecount = s_AutoRecount;
     result.SkipPouches = s_SkipPouches;
     result.ActiveCategory = s_StatusCategory;
     result.HideZero = s_StatusHideZero;
     result.CollapsedCategories = s_StatusCollapsedCategories;
-    if (pack != nullptr && (pack->Opened || !pack->Empty()))
+    if (pack != nullptr && (is_container_synced(*pack) || !pack->Empty()))
     {
         bool partial = result.Recounting;
         unopened_bag(*pack, partial);
@@ -1898,6 +1928,16 @@ bool ItemCounters_StartRecount()
         g_Player == nullptr || g_Player->IsDead())
     {
         return false;
+    }
+    if (PlayerInventory_HasSilentSync())
+    {
+        s_Recount = {};
+        s_PriorityBags.clear();
+        s_NeedsRefresh = true;
+        ++s_Revision;
+        PlayerInventory_RequestSilentSync(0u);
+        s_Feedback = "Syncing backpack silently.";
+        return true;
     }
     if (s_Recount.Backpack != 0 && s_Recount.Manual)
     {
@@ -2039,12 +2079,11 @@ bool ItemCounters_UseCounter(uint16_t graphic, uint16_t hue)
     {
         return false;
     }
-    const auto *pack = g_Player->FindLayer(OL_BACKPACK);
-    if (pack == nullptr)
+    if (PlayerInventory_GetBackpack() == nullptr)
     {
         return false;
     }
-    const auto *item = find_backpack_item(*pack, graphic, hue);
+    const auto *item = find_backpack_item(graphic, hue);
     if (item == nullptr)
     {
         return false;
@@ -2101,13 +2140,14 @@ void ItemCounters_OnContainerChanged(
     input.AutoRecountEnabled = s_AutoRecount;
     input.SkipPouches = s_SkipPouches;
     input.MatchesTrackedCounter = matches_tracked_counter(graphic, hue);
+    input.SilentSyncActive = PlayerInventory_HasSilentSync();
 
     uint32_t targetBagSerial = 0;
     if (isContainer && itemSerial != 0)
     {
         const auto *itemObj = g_World->FindWorldItem(itemSerial);
-        input.IsNewSubcontainer = itemObj == nullptr || !itemObj->IsCorpse();
-        input.ContainerOpened = itemObj != nullptr && itemObj->Opened;
+        input.IsNewSubcontainer = itemObj == nullptr || (!itemObj->IsCorpse() && !PlayerInventory_IsProtectedSubContainer(itemObj));
+        input.ContainerOpened = itemObj != nullptr && is_container_synced(*itemObj);
         input.TargetBagGraphic = itemObj != nullptr ? itemObj->Graphic : graphic;
         targetBagSerial = itemSerial;
     }
@@ -2115,7 +2155,7 @@ void ItemCounters_OnContainerChanged(
     {
         const auto *containerObj = g_World->FindWorldItem(containerSerial);
         input.IsNewSubcontainer = false;
-        input.ContainerOpened = containerObj != nullptr && containerObj->Opened;
+        input.ContainerOpened = containerObj != nullptr && is_container_synced(*containerObj);
         input.TargetBagGraphic = containerObj != nullptr ? containerObj->Graphic : 0;
         targetBagSerial = containerSerial;
     }
@@ -2162,6 +2202,7 @@ void ItemCounters_MarkNonBag(uint32_t serial)
 
 uint64_t ItemCounters_Revision()
 {
+    sync_inventory_revision();
     return s_Revision;
 }
 
@@ -2269,7 +2310,14 @@ void ItemCounters_DrawEditor()
             ++s_Revision;
         }
     }
-    ImGui::TextDisabled("Recount opens bags inside your backpack.");
+    if (PlayerInventory_HasSilentSync())
+    {
+        ImGui::TextDisabled("Silent sync keeps your backpack and nested bags updated automatically without opening bag windows.");
+    }
+    else
+    {
+        ImGui::TextDisabled("Recount opens bags inside your backpack.");
+    }
     if (ImGui::CollapsingHeader("Combat display"))
     {
         display_checkbox("Highlight spell reagents on cast", s_Options.Reagents);
@@ -2385,7 +2433,7 @@ void ItemCounters_DrawEditor()
         }
     }
     ImGui::SameLine();
-    if (s_Recount.Backpack != 0)
+    if (!PlayerInventory_HasSilentSync() && s_Recount.Backpack != 0)
     {
         if (ImGui::Button("Cancel recount"))
         {
@@ -2395,7 +2443,7 @@ void ItemCounters_DrawEditor()
     else
     {
         ImGui::BeginDisabled(!g_Connected || s_Pack == 0 || g_Player == nullptr || g_Player->IsDead());
-        if (ImGui::Button("Recount backpack"))
+        if (ImGui::Button(PlayerInventory_HasSilentSync() ? "Resync backpack" : "Recount backpack"))
         {
             ItemCounters_StartRecount();
         }

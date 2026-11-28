@@ -5,6 +5,7 @@
 #if defined(XUO_ASSISTANT)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -479,6 +480,12 @@ void CorpseLootHud_Draw()
     const std::string corpseTitle = ResolveCorpseItemName(corpse) + "###ModernCorpseLoot";
     if (ImGui::Begin(corpseTitle.c_str(), &windowOpen, winFlags))
     {
+        ImDrawList *winDl = ImGui::GetWindowDrawList();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winSize = ImGui::GetWindowSize();
+        DrawOrnateWindowChrome(winDl, winPos, winSize, ThemePalette::BurnishedBrass, true, true, true);
+        DrawOrnateResizeCue(winDl, winPos, winSize, false);
+
         // Quick-loot action bar
         if (ImGui::SmallButton("Loot Gold"))
         {
@@ -498,24 +505,26 @@ void CorpseLootHud_Draw()
         if (!s_LootQueue.Pending.empty())
         {
             ImGui::SameLine(0.0f, 8.0f);
-            ImGui::TextColored(
-                ImVec4(0.92f, 0.78f, 0.42f, 1.0f),
-                "(%u)",
-                static_cast<unsigned>(s_LootQueue.Pending.size()));
-            ImGui::SameLine(0.0f, 4.0f);
+            char qBuf[20] = {};
+            std::snprintf(qBuf, sizeof(qBuf), "%u QUEUED", static_cast<unsigned>(s_LootQueue.Pending.size()));
+            const ImVec2 bPos = ImGui::GetCursorScreenPos();
+            const ImVec2 bSz = DrawOrnateBadge(winDl, bPos, qBuf, ThemePalette::WarmAmberAccent, 0u, 6.0f, 2.0f);
+            ImGui::Dummy(bSz);
+            ImGui::SameLine(0.0f, 5.0f);
             if (ImGui::SmallButton("Stop"))
             {
                 CorpseLoot_ClearQueue(s_LootQueue);
             }
         }
 
-        ImGui::Separator();
+        OrnateSeparator(ThemePalette::BurnishedBrass, 5.0f);
 
         if (ImGui::BeginChild("##CorpseLootList", ImVec2(0.0f, 0.0f), false))
         {
             ImDrawList *dl = ImGui::GetWindowDrawList();
-            const float rowH = 38.0f;
-            const float iconSize = 32.0f;
+            const float rowH = 44.0f;
+            const float wellSize = 36.0f;
+            const float iconSize = 30.0f;
 
             for (size_t i = 0; i < items.size(); ++i)
             {
@@ -535,43 +544,69 @@ void CorpseLootHud_Draw()
                     s_CorpseHoveredSerial = entry.Serial;
                 }
 
-                const ImU32 bgCol =
-                    active ? ThemePalette::SlotActiveBg
-                           : (hovered ? ThemePalette::SlotHoverBg : ThemePalette::SlotWellBg);
-                const ImU32 borderCol =
-                    hovered ? ThemePalette::TarnishedGold : ThemePalette::AgedBronzeDim;
-                DrawBeveledFrame(dl, pMin, pMax, bgCol, borderCol, 2.5f, hovered ? 1.4f : 1.0f);
+                ImU32 rowAccent = 0u;
+                if (GridInventory_IsGoldGraphic(entry.Graphic))
+                {
+                    rowAccent = ThemePalette::WarmAmberAccent;
+                }
+                else if (GridInventory_IsReagentGraphic(entry.Graphic))
+                {
+                    rowAccent = ThemePalette::EmeraldAccent;
+                }
+                else if (entry.IsContainer)
+                {
+                    rowAccent = ThemePalette::FiligreeGold;
+                }
 
-                // Hued thumbnail
+                DrawOrnateSlotWell(dl, pMin, pMax, rowAccent, hovered, active, false, 3.5f);
+
+                // Dedicated recessed thumbnail well
+                const ImVec2 wellMin(pMin.x + 4.0f, pMin.y + 4.0f);
+                const ImVec2 wellMax(wellMin.x + wellSize, wellMin.y + wellSize);
+                DrawOrnateSlotWell(dl, wellMin, wellMax, rowAccent, hovered, false, false, 3.0f);
+
                 const ImTextureRef thumb = AssetGrid_AcquireThumbHued(
                     AssetTextureKind::Static,
                     entry.Graphic,
                     entry.Hue,
                     entry.PartialHue,
                     32);
-                const ImVec2 imgMin(pMin.x + 4.0f, pMin.y + 3.0f);
+                const float iconPad = (wellSize - iconSize) * 0.5f;
+                const ImVec2 imgMin(wellMin.x + iconPad, wellMin.y + iconPad);
                 const ImVec2 imgMax(imgMin.x + iconSize, imgMin.y + iconSize);
                 if (AssetTextureCache_IsReady(thumb))
                 {
                     dl->AddImage(thumb, imgMin, imgMax);
                 }
 
-                // Item name + count
-                const float textX = imgMax.x + 8.0f;
-                const float textY = pMin.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
-                dl->PushClipRect(ImVec2(textX, pMin.y), ImVec2(pMax.x - 48.0f, pMax.y), true);
-                dl->AddText(ImVec2(textX, textY), ThemePalette::ParchmentText, entry.Name.c_str());
+                // Shadowed item name + ornate right-aligned count pill
+                const float textX = wellMax.x + 10.0f;
+                const float textY = std::floor(pMin.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f);
+                const float clipRight = (entry.Count > 1u) ? (pMax.x - 56.0f) : (pMax.x - 8.0f);
+                dl->PushClipRect(ImVec2(textX, pMin.y), ImVec2(std::max(textX + 20.0f, clipRight), pMax.y), true);
+                dl->AddText(ImVec2(textX + 1.0f, textY + 1.0f), ThemePalette::TextShadow, entry.Name.c_str());
+                dl->AddText(
+                    ImVec2(textX, textY),
+                    hovered ? ThemePalette::IvoryTitle : ThemePalette::ParchmentText,
+                    entry.Name.c_str());
                 dl->PopClipRect();
 
                 if (entry.Count > 1u)
                 {
                     char cntBuf[20] = {};
                     GridInventory_FormatStackCount(entry.Count, cntBuf, sizeof(cntBuf));
-                    const ImVec2 cntSize = ImGui::CalcTextSize(cntBuf);
-                    dl->AddText(
-                        ImVec2(pMax.x - cntSize.x - 8.0f, textY),
+                    const ImVec2 pillSz = CalcOrnateBadgeSize(cntBuf, 6.0f, 1.5f);
+                    const ImVec2 pillPos(
+                        pMax.x - pillSz.x - 6.0f,
+                        std::floor(pMin.y + (rowH - pillSz.y) * 0.5f));
+                    DrawOrnateBadge(
+                        dl,
+                        pillPos,
+                        cntBuf,
+                        rowAccent != 0u ? rowAccent : ThemePalette::FiligreeGold,
                         ThemePalette::BrightGold,
-                        cntBuf);
+                        6.0f,
+                        1.5f);
                 }
 
                 if (active && !g_ObjectInHand.Enabled && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f))
@@ -597,7 +632,14 @@ void CorpseLootHud_Draw()
                 if (hovered)
                 {
                     ImGui::BeginTooltip();
-                    ImGui::TextUnformatted(entry.Name.c_str());
+                    DrawOrnateTooltipPopupChrome(
+                        ImGui::GetWindowDrawList(),
+                        rowAccent != 0u ? rowAccent : ThemePalette::BurnishedBrass);
+                    ImGui::TextColored(
+                        ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
+                        "%s",
+                        entry.Name.c_str());
+                    OrnateSeparator(ThemePalette::AgedBronzeDim, 3.0f);
                     ImGui::TextDisabled(
                         entry.IsContainer ? "Click to open container" : "Click to loot  |  Drag to pick up");
                     ImGui::EndTooltip();

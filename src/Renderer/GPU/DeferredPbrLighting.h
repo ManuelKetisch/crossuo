@@ -9,6 +9,7 @@
 #include <glm/glm.hpp>
 
 #include "DioramaGBuffer.h"
+#include "DioramaAoGiPass.h"
 #include "FroxelVolumetricFog.h"
 #include "MotionVectorPass.h"
 #include "ShadowMapPass.h"
@@ -38,11 +39,11 @@
 
 struct DioramaDeferredLightingParams
 {
-    glm::vec3 sunColor = glm::vec3(1.0f, 0.95f, 0.86f);
-    float sunIntensity = 2.6f;
-    glm::vec3 skyAmbientColor = glm::vec3(0.24f, 0.30f, 0.42f);
-    glm::vec3 groundAmbientColor = glm::vec3(0.10f, 0.09f, 0.08f);
-    float ambientIntensity = 0.85f;
+    glm::vec3 sunColor = glm::vec3(1.00f, 0.92f, 0.78f);
+    float sunIntensity = 4.65f;
+    glm::vec3 skyAmbientColor = glm::vec3(0.28f, 0.42f, 0.66f);
+    glm::vec3 groundAmbientColor = glm::vec3(0.25f, 0.21f, 0.17f);
+    float ambientIntensity = 0.62f;
     float emissiveIntensity = 1.0f;
     float specularAaVarianceScale = 0.25f;
     float specularAaMaxVariance = 0.18f;
@@ -124,8 +125,9 @@ public:
     bool UploadStagedPointLights(SDL_GPUDevice *device, SDL_GPUCopyPass *copyPass);
 
     // Executes the fullscreen triangle deferred PBR lighting pass into outputColorTex.
-    // Automatically hoists pending light uploads into a copy pass strictly before
-    // beginning the render pass.
+    // When sceneAlbedoOverride is non-null, samples the real textured UO scene color
+    // (gamma-encoded RGBA16F with HDR emissives) as the PBR albedo instead of G-Buffer's
+    // flat vertex color, while consuming full 3D G-Buffer normals/ORM/depth, shadows & fog.
     bool Execute(
         SDL_GPUDevice *device,
         SDL_GPUCommandBuffer *cmdBuf,
@@ -136,7 +138,10 @@ public:
         const DioramaDeferredLightingParams &params,
         SDL_GPUTexture *outputColorTex,
         uint32_t outputWidth,
-        uint32_t outputHeight);
+        uint32_t outputHeight,
+        SDL_GPUTexture *sceneAlbedoOverride = nullptr,
+        const DioramaAoGiPass *aoGiPass = nullptr,
+        float worldDepthRef = 0.0f);
 
 private:
     SDL_GPUShader *m_vs;
@@ -156,4 +161,5 @@ private:
     std::vector<DioramaPointLight> m_stagedLights;
     uint32_t m_uploadedLightCount;
     bool m_lightUploadDirty;
+    bool m_everUploadedLights;
 };

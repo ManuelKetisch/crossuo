@@ -39,6 +39,10 @@ static constexpr uint32_t kGpuParticleFlag_VelocityStreak = 1u << 0;
 static constexpr uint32_t kGpuParticleFlag_AdditiveBlend = 1u << 1;
 static constexpr uint32_t kGpuParticleFlag_DepthBounce = 1u << 2;
 static constexpr uint32_t kGpuParticleFlag_Turbulence = 1u << 3;
+static constexpr uint32_t kGpuParticleFlag_OrbitalMoth = 1u << 4;
+static constexpr uint32_t kGpuParticleFlag_ThermalCool = 1u << 5;
+static constexpr uint32_t kGpuParticleFlag_SoftSmoke = 1u << 6;
+static constexpr uint32_t kGpuParticleFlag_ArcaneDiamond = 1u << 7;
 
 enum class GpuParticlePreset : uint8_t
 {
@@ -50,7 +54,51 @@ enum class GpuParticlePreset : uint8_t
     TorchBrazierSparks = 5,
     WeatherRain = 6,
     WeatherSnow = 7,
-    Count = 8,
+    LanternMoths = 8,
+    HeatSmokeWisps = 9,
+    CandleWickMotes = 10,
+    ArcaneMoongateWisps = 11,
+    Count = 12,
+};
+
+enum class WorldFixtureArchetype : uint8_t
+{
+    None = 0,
+    EnclosedLantern = 1,
+    OpenFire = 2,
+    Candle = 3,
+    ArcanePortal = 4,
+};
+
+struct WorldFixtureAnchor
+{
+    WorldFixtureArchetype archetype = WorldFixtureArchetype::None;
+    float offsetX = 0.0f;               // Logical 1x UO px offset from DrawX
+    float offsetY = 0.0f;               // Logical 1x UO px offset from DrawY (negative = UP)
+    float elevationAboveBasePx = 0.0f;  // True vertical height above sprite base (logical px)
+    float spawnRadiusX = 4.0f;          // Horizontal emission radius (logical px)
+    float spawnRadiusY = 3.0f;          // Vertical emission radius (logical px)
+    float emitRateScale = 1.0f;         // Relative steady-state emission rate multiplier
+    bool isCompactFixture = false;      // True for smaller hanging lanterns / hand torches / small candles
+};
+
+struct GpuWorldFixtureLightInput
+{
+    float screenX = 0.0f;
+    float screenY = 0.0f;
+    int16_t worldX = 0;
+    int16_t worldY = 0;
+    int8_t worldZ = 0;
+    uint8_t lightId = 0;
+    uint16_t graphic = 0;
+    uint32_t serial = 0;
+    float r = 1.0f;
+    float g = 0.65f;
+    float b = 0.25f;
+    float intensity = 1.0f;
+    uint8_t lightKind = 0; // 0 == HD2DLightKind_World
+    float spriteWidthPx = 0.0f;
+    float spriteHeightPx = 0.0f;
 };
 
 // 64-byte GPU particle record shared byte-for-byte with particles_sim.metal & particles_render.metal.
@@ -126,8 +174,17 @@ GpuParticleRecord GpuParticle_MakeRecord(const GpuParticleSpawnParams &params);
 float GpuParticle_WorldZToDepthZO(float worldZ, float nearZ = -1024.0f, float farZ = 1024.0f);
 float GpuParticle_DepthZOToWorldZ(float depthZO, float nearZ = -1024.0f, float farZ = 1024.0f);
 
-// Pure C++14 physics step mirroring particles_sim.metal (gravity, drag, orthographic D32F
-// surface bounce with restitution & tangential friction, and lifetime expiry).
+// Pure C++14 world-fixture classifier & logical 1x sprite anchor resolver
+// matching CrossUO DrawStaticArt anchor convention: drawTop = DrawY - (H - 20).
+WorldFixtureAnchor GpuParticle_ResolveWorldFixtureAnchor(
+    uint16_t graphic,
+    uint8_t lightId,
+    uint8_t lightKind,
+    float spriteWidthPx = 0.0f,
+    float spriteHeightPx = 0.0f);
+
+// Pure C++14 physics step mirroring particles_sim.metal (gravity, drag, harmonic orbital moths,
+// orthographic D32F surface bounce with restitution & tangential friction, and lifetime expiry).
 GpuParticlePhysicsStepResult GpuParticle_StepPhysicsWithDepthBounce(
     GpuParticleRecord &particle,
     float dt,
@@ -184,6 +241,15 @@ public:
         float worldZ,
         uint32_t count,
         bool emitLight = true);
+
+    // Zero-allocation world-fixture ambient VFX emitter for Tier B Metal (lamppost moths,
+    // velocity-stretched fire embers, silky rising heat wisps, candle micro-motes, moongate wisps).
+    uint32_t EmitWorldFixtureParticles(
+        const GpuWorldFixtureLightInput *lights,
+        uint32_t lightCount,
+        const DioramaOrthoCameraState &cam,
+        float worldDepthRef,
+        float dtSec);
 
     // Localized PBR point-light pool API (zero heap alloc per tick).
     bool EmitPointLight(
@@ -278,6 +344,8 @@ private:
 
     uint32_t m_rngState;
     float m_simTimeSeconds;
+    float m_worldFixtureAccum[5];
+    uint32_t m_worldFixtureTick;
 
     // Pre-allocated fixed-capacity CPU staging ring & light pool (zero per-tick heap allocations).
     GpuParticleRecord m_pendingSpawns[kMaxGpuSpawnsPerFrame];

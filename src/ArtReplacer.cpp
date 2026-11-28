@@ -4,9 +4,17 @@
 #include "ArtReplacer.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -42,6 +50,59 @@ std::mutex s_mutex; // double-buffered draw threads share the manifest lookup ta
 ArtPackManifest s_manifest;
 ArtReplacerEvictCallback s_evictCb = nullptr;
 void *s_evictUserData = nullptr;
+
+// Lock-free O(1) read-mostly lookup tables synchronized whenever s_manifest rebuilds.
+// Eliminates per-frame/per-mobile mutex locks and unordered_map lookups on hot draw paths.
+constexpr int kFlatKindCount = int(ArtAssetKind_Anim); // Gump, Art, Land, Texmap, Light (uint16_t IDs)
+constexpr size_t kBitsetWords = 65536u / 64u;          // 1024 words = 8 KB per kind (80 KB total)
+
+std::atomic<uint64_t> s_manifestGeneration{ 0u };
+std::atomic<uint32_t> s_kindMask{ 0u };
+std::atomic<uint64_t> s_hasBits[kFlatKindCount][kBitsetWords];
+std::atomic<uint64_t> s_hdBits[kFlatKindCount][kBitsetWords];
+
+void SyncFastLookupTablesLocked()
+{
+    uint32_t kindMask = 0u;
+    for (int k = 0; k < kFlatKindCount; ++k)
+    {
+        uint64_t hasWords[kBitsetWords];
+        uint64_t hdWords[kBitsetWords];
+        memset(hasWords, 0, sizeof(hasWords));
+        memset(hdWords, 0, sizeof(hdWords));
+
+        const ArtAssetKind kind = ArtAssetKind(k);
+        if (s_manifest.HasAnyOfKind(kind))
+        {
+            kindMask |= (1u << uint32_t(k));
+            for (uint32_t id = 0u; id < 65536u; ++id)
+            {
+                const ArtPackEntry *e = s_manifest.Find(kind, id);
+                if (e != nullptr)
+                {
+                    const size_t word = size_t(id >> 6u);
+                    const uint64_t bit = 1ULL << (id & 63u);
+                    hasWords[word] |= bit;
+                    if (e->IsHD())
+                    {
+                        hdWords[word] |= bit;
+                    }
+                }
+            }
+        }
+        for (size_t w = 0u; w < kBitsetWords; ++w)
+        {
+            s_hasBits[k][w].store(hasWords[w], std::memory_order_release);
+            s_hdBits[k][w].store(hdWords[w], std::memory_order_release);
+        }
+    }
+    if (s_manifest.HasAnyOfKind(ArtAssetKind_Anim))
+    {
+        kindMask |= (1u << uint32_t(ArtAssetKind_Anim));
+    }
+    s_kindMask.store(kindMask, std::memory_order_release);
+    s_manifestGeneration.store(s_manifest.Generation(), std::memory_order_release);
+}
 
 struct TargetFormatChoice
 {
@@ -101,8 +162,116 @@ TargetFormatChoice SelectBackendTargetFormats(bool wantCompressed, bool albedoIs
     return choice;
 }
 
+std::string ParentDirStr(const std::string &pathStr)
+{
+    std::string p = pathStr;
+    while (p.size() > 1u && (p.back() == '/' || p.back() == '\\'))
+    {
+        p.pop_back();
+    }
+    const size_t slash = p.find_last_of("/\\");
+    if (slash == std::string::npos)
+    {
+        return std::string();
+    }
+    if (slash == 0u)
+    {
+        return p.substr(0u, 1u);
+    }
+    return p.substr(0u, slash);
+}
+
+std::string CurrentExecutableDirStr()
+{
+#if defined(__APPLE__)
+    uint32_t bufSize = 0u;
+    _NSGetExecutablePath(nullptr, &bufSize);
+    if (bufSize == 0u || bufSize > 65536u)
+    {
+        return std::string();
+    }
+    std::vector<char> buf(size_t(bufSize) + 1u, '\0');
+    if (_NSGetExecutablePath(buf.data(), &bufSize) != 0)
+    {
+        return std::string();
+    }
+    return ParentDirStr(std::string(buf.data()));
+#elif !defined(_WIN32)
+    char buf[4096];
+    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
+    if (len <= 0)
+    {
+        return std::string();
+    }
+    buf[size_t(len)] = '\0';
+    return ParentDirStr(std::string(buf));
+#else
+    return std::string();
+#endif
+}
+
+fs_path FindHdPackCandidate(const std::string &baseDir)
+{
+    if (baseDir.empty())
+    {
+        return fs_path();
+    }
+    const std::string sep = (baseDir.back() == '/' || baseDir.back() == '\\') ? "" : "/";
+    const fs_path direct = fs_path_from(baseDir + sep + "ExternalImages-HD2D");
+    if (fs_path_exists(direct))
+    {
+        return direct;
+    }
+    const fs_path inRuntime = fs_path_from(baseDir + sep + "runtime/ExternalImages-HD2D");
+    if (fs_path_exists(inRuntime))
+    {
+        return inRuntime;
+    }
+    return fs_path();
+}
+
 fs_path FindImagesRoot(const fs_path &install_dir)
 {
+    if (const char *envRoot = getenv("XUO_EXTERNAL_IMAGES"))
+    {
+        if (envRoot[0] != '\0')
+        {
+            const fs_path overridePath = fs_path_from(envRoot);
+            if (fs_path_exists(overridePath))
+            {
+                return overridePath;
+            }
+        }
+    }
+    // Auto-discover sibling HD-2D pack (e.g. runtime/ExternalImages-HD2D beside
+    // runtime/Scale-Lined-Plate-Profile or relative to CrossUO Dev.app / build binary)
+    // strictly read-only, without requiring manual shell env vars or touching install_dir.
+    if (!fs_path_empty(install_dir))
+    {
+        const std::string parentDir = ParentDirStr(fs_path_str(install_dir));
+        const fs_path siblingHd = FindHdPackCandidate(parentDir);
+        if (!fs_path_empty(siblingHd))
+        {
+            return siblingHd;
+        }
+    }
+    {
+        std::string curDir = CurrentExecutableDirStr();
+        for (int depth = 0; depth < 6 && !curDir.empty(); ++depth)
+        {
+            const fs_path exeHd = FindHdPackCandidate(curDir);
+            if (!fs_path_empty(exeHd))
+            {
+                return exeHd;
+            }
+            const std::string nextDir = ParentDirStr(curDir);
+            if (nextDir == curDir)
+            {
+                break;
+            }
+            curDir = nextDir;
+        }
+    }
     static const char *const names[] = { "ExternalImages", "externalimages" };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
     {
@@ -579,12 +748,17 @@ void art_replacer_init(const fs_path &install_dir)
         {
             LOG_INFO("art replacer: images root %s", fs_path_ascii(s_root));
             s_manifest.Rebuild(fs_path_str(s_root));
+            SyncFastLookupTablesLocked();
             const ArtPackManifestStats stats = s_manifest.Stats();
             LOG_INFO(
                 "art replacer: indexed %llu entries (+%llu anim frames) in %llu stat calls",
                 (unsigned long long)stats.entryCount,
                 (unsigned long long)stats.animFrameCount,
                 (unsigned long long)stats.statCallsDuringBuild);
+        }
+        else
+        {
+            SyncFastLookupTablesLocked();
         }
     }
 }
@@ -607,6 +781,7 @@ void art_replacer_update_root()
         }
         LOG_INFO("art replacer: images root discovered %s", fs_path_ascii(s_root));
         const ArtPackRebuildResult res = s_manifest.Rebuild(fs_path_str(s_root));
+        SyncFastLookupTablesLocked();
         changes = res.changes;
         cb = s_evictCb;
         userData = s_evictUserData;
@@ -631,6 +806,7 @@ void art_replacer_rebuild_manifest()
         }
         const std::string rootStr = fs_path_empty(s_root) ? std::string() : fs_path_str(s_root);
         const ArtPackRebuildResult res = s_manifest.Rebuild(rootStr);
+        SyncFastLookupTablesLocked();
         changes = res.changes;
         cb = s_evictCb;
         userData = s_evictUserData;
@@ -672,6 +848,7 @@ bool art_replacer_check_mtime()
                 return false;
             }
             const ArtPackRebuildResult res = s_manifest.Rebuild(fs_path_str(s_root));
+            SyncFastLookupTablesLocked();
             changes = res.changes;
             rebuilt = true;
         }
@@ -681,6 +858,7 @@ bool art_replacer_check_mtime()
             rebuilt = s_manifest.CheckMtimeAndRebuild(nullptr, nullptr, &res);
             if (rebuilt)
             {
+                SyncFastLookupTablesLocked();
                 changes = res.changes;
             }
         }
@@ -696,8 +874,7 @@ bool art_replacer_check_mtime()
 
 uint64_t art_replacer_manifest_generation()
 {
-    std::lock_guard<std::mutex> lock(s_mutex);
-    return s_manifest.Generation();
+    return s_manifestGeneration.load(std::memory_order_acquire);
 }
 
 void art_replacer_set_evict_callback(ArtReplacerEvictCallback cb, void *userData)
@@ -787,17 +964,17 @@ bool art_replacer_decode_image32(
 
 bool art_replacer_has(int kind, uint16_t id)
 {
-    // Strictly O(1) in-memory manifest check: ZERO stat() syscalls on cache miss!
-    if (kind < 0 || kind >= ART_REPLACER_COUNT)
+    // Lock-free O(1) flat-bitset lookup: 0 mutex locks, 0 hashes, 0 stat() syscalls!
+    if (kind < 0 || kind >= kFlatKindCount)
     {
         return false;
     }
-    std::lock_guard<std::mutex> lock(s_mutex);
-    if (!s_initialized)
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(kind))) == 0u)
     {
         return false;
     }
-    return s_manifest.Has(ArtAssetKind(kind), id);
+    const uint64_t word = s_hasBits[kind][size_t(id >> 6u)].load(std::memory_order_acquire);
+    return (word & (1ULL << (id & 63u))) != 0ULL;
 }
 
 bool art_replacer_has_any_kind(int kind)
@@ -806,33 +983,28 @@ bool art_replacer_has_any_kind(int kind)
     {
         return false;
     }
-    std::lock_guard<std::mutex> lock(s_mutex);
-    if (!s_initialized)
-    {
-        return false;
-    }
-    return s_manifest.HasAnyOfKind(ArtAssetKind(kind));
+    return (s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(kind))) != 0u;
 }
 
 bool art_replacer_is_hd_asset(int kind, uint16_t id)
 {
-    if (kind < 0 || kind >= ART_REPLACER_COUNT)
+    // Lock-free O(1) flat-bitset lookup: 0 mutex locks, 0 hashes, 0 stat() syscalls!
+    if (kind < 0 || kind >= kFlatKindCount)
     {
         return false;
     }
-    std::lock_guard<std::mutex> lock(s_mutex);
-    if (!s_initialized)
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(kind))) == 0u)
     {
         return false;
     }
-    const ArtPackEntry *entry = s_manifest.Find(ArtAssetKind(kind), id);
-    return entry != nullptr && entry->IsHD();
+    const uint64_t word = s_hdBits[kind][size_t(id >> 6u)].load(std::memory_order_acquire);
+    return (word & (1ULL << (id & 63u))) != 0ULL;
 }
 
 bool art_replacer_pixels(
     int kind, uint16_t id, std::vector<uint16_t> &pixels, short &width, short &height)
 {
-    if (kind < 0 || kind >= ART_REPLACER_COUNT)
+    if (!art_replacer_has(kind, id))
     {
         return false;
     }
@@ -856,6 +1028,10 @@ bool art_replacer_pixels(
 bool art_replacer_has_anim_frame(
     uint16_t graphic, uint8_t group, uint8_t direction, uint8_t frame)
 {
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(ArtAssetKind_Anim))) == 0u)
+    {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(s_mutex);
     if (!s_initialized || !s_manifest.HasAnyOfKind(ArtAssetKind_Anim))
     {
@@ -867,6 +1043,10 @@ bool art_replacer_has_anim_frame(
 bool art_replacer_is_anim_hd_asset(
     uint16_t graphic, uint8_t group, uint8_t direction, uint8_t frame)
 {
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(ArtAssetKind_Anim))) == 0u)
+    {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(s_mutex);
     if (!s_initialized || !s_manifest.HasAnyOfKind(ArtAssetKind_Anim))
     {
@@ -885,6 +1065,10 @@ bool art_replacer_anim_pixels(
     short &width,
     short &height)
 {
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(ArtAssetKind_Anim))) == 0u)
+    {
+        return false;
+    }
     std::string albedoPath;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -910,7 +1094,7 @@ bool art_replacer_decode_hd_asset(
     bool needHitMapRgba,
     ArtReplacerHDAsset &outAsset)
 {
-    if (kind < 0 || kind >= ART_REPLACER_COUNT)
+    if (!art_replacer_has(kind, id))
     {
         return false;
     }
@@ -942,6 +1126,10 @@ bool art_replacer_decode_anim_hd_asset(
     bool needHitMapRgba,
     ArtReplacerHDAsset &outAsset)
 {
+    if ((s_kindMask.load(std::memory_order_acquire) & (1u << uint32_t(ArtAssetKind_Anim))) == 0u)
+    {
+        return false;
+    }
     ArtPackEntry entryCopy;
     {
         std::lock_guard<std::mutex> lock(s_mutex);

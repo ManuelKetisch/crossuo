@@ -78,6 +78,7 @@ private:
     static CPacketInfo m_Packets[0x100];
     std::unordered_map<uint32_t, GumpCoords> m_GumpsCoordsCache;
     std::vector<uint32_t> m_MegaClilocRequests;
+    uint32_t m_LastOpenedContainerSerial = 0u;
 
     bool AutoLoginNameExists(const astr_t &name) const;
     void AddHTMLGumps(class CGump *gump, std::vector<HTMLGumpDataInfo> &list);

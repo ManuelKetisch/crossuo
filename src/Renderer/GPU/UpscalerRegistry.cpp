@@ -446,7 +446,8 @@ void Fsr1_EvaluateRcasSample(
     if (lobeRGB[2] > maxLobe) maxLobe = lobeRGB[2];
     const float negLobe = (maxLobe < 0.0f) ? maxLobe : 0.0f;
     const float clampedLobe = (negLobe > -kFsr1RcasMaxLobeLimit) ? negLobe : -kFsr1RcasMaxLobeLimit;
-    const float lobe = clampedLobe * clampedSharp * noiseDamp;
+    const float effSharp = isHdrLinear ? clampedSharp : ClampF(clampedSharp * 1.85f, 0.0f, 0.92f);
+    const float lobe = clampedLobe * effSharp * noiseDamp;
 
     const float denom = (4.0f * lobe + 1.0f > 1e-4f) ? (4.0f * lobe + 1.0f) : 1e-4f;
     const float rcpL = 1.0f / denom;

@@ -9,6 +9,8 @@
 #include "bandageheal_rules.h"
 #include "dressagent.h"
 #include "inventoryagent.h"
+#include "itemcounters_rules.h"
+#include "playerinventory.h"
 #include "shopagent.h"
 #include "world.h"
 #include "Config.h"
@@ -233,15 +235,38 @@ CGameCharacter *find_patient()
 
 CGameItem *find_bandage()
 {
-    auto *pack = g_Player->FindLayer(OL_BACKPACK);
-    if (pack == nullptr)
+    if (PlayerInventory_GetBackpack() == nullptr)
     {
         return nullptr;
     }
-    const uint16_t graphic = s_Settings.SpecifiedBandage ? s_Settings.Graphic : DefaultBandage;
-    const uint16_t hue = s_Settings.SpecifiedBandage ? s_Settings.Hue : AnyHue;
-    auto *item = pack->FindItem(graphic, hue);
-    return item != nullptr && item->Count > 0 && !item->Dragged ? item : nullptr;
+    const uint16_t graphic = static_cast<uint16_t>(s_Settings.SpecifiedBandage ? s_Settings.Graphic : DefaultBandage);
+    const uint16_t hue = static_cast<uint16_t>(s_Settings.SpecifiedBandage ? s_Settings.Hue : AnyHue);
+    CGameItem *best = nullptr;
+    uint16_t bestColor = 0xFFFFu;
+    PlayerInventory_ForEachItem(
+        [&](const CGameItem *item, uint8_t) -> bool {
+            if (item->Graphic != graphic || item->Count == 0u || item->Dragged)
+            {
+                return true;
+            }
+            if (!ItemCounters_HueMatches(hue, item->Color))
+            {
+                return true;
+            }
+            if (hue == AnyHue)
+            {
+                if (best == nullptr || item->Color < bestColor)
+                {
+                    best = const_cast<CGameItem *>(item);
+                    bestColor = item->Color;
+                }
+                return true;
+            }
+            best = const_cast<CGameItem *>(item);
+            return false;
+        },
+        /*recurseProtected=*/false);
+    return best;
 }
 
 void cancel_selection()
@@ -456,7 +481,9 @@ void BandageHeal_Tick()
     const auto *bandage = find_bandage();
     if (bandage == nullptr)
     {
-        s_Status = "No matching bandages in loaded backpack bags.";
+        s_Status = PlayerInventory_HasSilentSync()
+            ? "No matching bandages in backpack or nested bags."
+            : "No matching bandages in loaded backpack bags.";
         return;
     }
     s_AttemptDelay = s_Settings.AutomaticDelay ? BandageEstimatedInterval(g_Player->Dex, self, !patient->IsHuman()) :

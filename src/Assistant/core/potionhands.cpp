@@ -10,6 +10,7 @@
 #include "dressagent.h"
 #include "gameplayfilters.h"
 #include "inventoryagent.h"
+#include "playerinventory.h"
 #include "shopagent.h"
 #include "world.h"
 #include "Config.h"
@@ -344,7 +345,8 @@ bool visible_pack_container(uint32_t serial, uint32_t pack)
     for (int depth = 0; serial != 0 && serial != 0xFFFFFFFF && depth < 16; ++depth)
     {
         const auto *object = g_World->FindWorldItem(serial);
-        if (object == nullptr || object->Dragged || !object->Opened)
+        if (object == nullptr || object->Dragged || object->IsCorpse() ||
+            object->Layer == OL_BANK || !PlayerInventory_IsContainerSynced(object))
         {
             return false;
         }

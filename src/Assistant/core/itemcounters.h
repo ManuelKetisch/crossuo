@@ -65,6 +65,7 @@ struct SuppliesSnapshot
     SuppliesCoverage Coverage = SuppliesCoverage::Unknown;
     bool Recounting = false;
     bool CanRecount = false;
+    bool SilentSync = false;
     int TotalSupplyWeightStones = 0;
     bool HasSupplyWeight = false;
     bool TotalSupplyWeightEstimated = false;
@@ -85,6 +86,7 @@ struct SuppliesSnapshot
     {
         return Coverage == other.Coverage && Recounting == other.Recounting &&
                CanRecount == other.CanRecount &&
+               SilentSync == other.SilentSync &&
                TotalSupplyWeightStones == other.TotalSupplyWeightStones &&
                HasSupplyWeight == other.HasSupplyWeight &&
                TotalSupplyWeightEstimated == other.TotalSupplyWeightEstimated &&

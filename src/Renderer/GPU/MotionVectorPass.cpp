@@ -424,11 +424,11 @@ bool MotionVectorPass::Execute(
     rwBindings[0].texture = motionTex;
     rwBindings[0].mip_level = 0u;
     rwBindings[0].layer = 0u;
-    rwBindings[0].cycle = false;
+    rwBindings[0].cycle = true;
     rwBindings[1].texture = reactiveTex;
     rwBindings[1].mip_level = 0u;
     rwBindings[1].layer = 0u;
-    rwBindings[1].cycle = false;
+    rwBindings[1].cycle = clearReactiveMask;
 
     SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(cmdBuf, rwBindings, 2u, nullptr, 0u);
     if (pass == nullptr)

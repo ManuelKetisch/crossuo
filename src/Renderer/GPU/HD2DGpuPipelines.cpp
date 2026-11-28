@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "HD2DGpuPipelines.h"
+#include "DioramaAoGiPass.h"
 #include "RenderGPUDevice.h"
 #include "../HD2DLighting.h"
 #include "../HD2DShadows.h"
@@ -57,7 +58,7 @@ struct WorldMaterialUniforms
 {
     float uDomLightDir[4];   // xyz = dominant local point-light dir, w = weight [0..1]
     float uDomLightColor[4]; // rgb = dominant light color, a = specular relief intensity
-    float uMaterialFlags[4]; // x = normalIsDxt5nm, y = emissiveScale, z = active, w = reserved
+    float uMaterialFlags[4]; // x = normalIsDxt5nm, y = emissiveScale, z = active, w = tierBActive
 };
 
 struct Pass1bProjUniforms
@@ -365,9 +366,18 @@ struct HD2DGpuState
     DioramaWorldPass dioramaWorldPass;
     ShadowMapPass shadowMapPass;
     FroxelVolumetricFog froxelFog;
+    DioramaAoGiPass dioramaAoGi;
     DeferredPbrLighting deferredPbr;
     GpuParticleCompute gpuParticles;
     std::unique_ptr<IUpscaler> tierBHdrUpscaler;
+    std::unique_ptr<IUpscaler> tierBPostFsrUpscaler;
+    uint32_t lastCompositeSrcW = 0u;
+    uint32_t lastCompositeSrcH = 0u;
+    uint32_t lastCompositeDstW = 0u;
+    uint32_t lastCompositeDstH = 0u;
+    const char *lastCompositeUpscalerLabel = nullptr;
+    int lastLoggedTierBUpscalerMode = -1;
+    const char *lastLoggedTierBUpscalerLabel = nullptr;
     SDL_GPUTexture *tierBLitColorTex = nullptr;
     uint32_t tierBLitW = 0u;
     uint32_t tierBLitH = 0u;
@@ -389,6 +399,14 @@ struct HD2DGpuState
     bool tierBWorldPassLogged = false;
     bool tierBFullPipelineLogged = false;
     bool tierBDeferredCompositeActive = false;
+    bool tierBPrePassesReady = false;
+    bool tierBShadowsOk = false;
+    bool tierBFroxelOk = false;
+    bool tierBParticlesSimOk = false;
+    uint32_t tierBFrameWidth = 0u;
+    uint32_t tierBFrameHeight = 0u;
+    DioramaOrthoCameraState tierBFrameCam;
+    DioramaDeferredLightingParams tierBFramePbrCfg;
 
     HD2DTierBPreWorldHookFn tierBPreWorldHook = nullptr;
     void *tierBPreWorldUserData = nullptr;
@@ -1207,14 +1225,16 @@ static void PushWorldMaterialUniforms(SDL_GPUCommandBuffer *cmdBuf)
         HD2DLighting_GetDominantLightUniforms(matU.uDomLightDir, matU.uDomLightColor);
     }
 
-    // ASTC 4x4 (Apple Silicon Metal) & RGBA8 fallback store unswizzled RGB/RG normals;
-    // BC3-only GPU targets use DXT5nm only when a DXT5nm tiered array was uploaded.
-    const bool useDxt5nm =
-        !RenderGPUDevice_SupportsASTC4x4() && CRenderTexture::HasAnyDxt5nmArray();
+    // Use DXT5nm normal decoding whenever any DXT5nm-encoded normal array was uploaded
+    // (including BC3_DXT5nm on Metal or GL 4.1); ASTC/RGBA8 RGB arrays report false.
+    const bool useDxt5nm = CRenderTexture::HasAnyDxt5nmArray();
+    const bool tierBActive =
+        hd2dActive && s_hd2d.tierBPrePassesReady &&
+        (HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama);
     matU.uMaterialFlags[0] = useDxt5nm ? 1.0f : 0.0f;
-    matU.uMaterialFlags[1] = 2.25f; // Selective HDR emissive radiance scale (> 1.15 Karis bloom threshold)
+    matU.uMaterialFlags[1] = 2.25f; // Selective HDR emissive radiance scale (> 1.12 Tier B / 1.22 Karis threshold)
     matU.uMaterialFlags[2] = hd2dActive ? 1.0f : 0.0f; // Gate _n/_e shading strictly to HD-2D active frames
-    matU.uMaterialFlags[3] = 0.0f;
+    matU.uMaterialFlags[3] = tierBActive ? 1.0f : 0.0f;
 
     SDL_PushGPUFragmentUniformData(cmdBuf, 1, &matU, sizeof(matU));
 }
@@ -1224,8 +1244,10 @@ static bool HasAnyAllocatedTierBResources()
     return s_hd2d.dioramaGBuffer.IsAllocated() ||
            s_hd2d.dioramaWorldPass.GetTotalCacheBytes() > 0ull ||
            s_hd2d.shadowMapPass.IsAllocated() || s_hd2d.froxelFog.IsAllocated() ||
+           s_hd2d.dioramaAoGi.IsAllocated() ||
            s_hd2d.gpuParticles.IsAllocated() || s_hd2d.tierBLitColorTex != nullptr ||
-           (s_hd2d.tierBHdrUpscaler && s_hd2d.tierBHdrUpscaler->GetAllocatedBytes() > 0ull);
+           (s_hd2d.tierBHdrUpscaler && s_hd2d.tierBHdrUpscaler->GetAllocatedBytes() > 0ull) ||
+           (s_hd2d.tierBPostFsrUpscaler && s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes() > 0ull);
 }
 
 static void OnHD2DWorldPreRender(SDL_GPUCommandBuffer *cmdBuf, void *)
@@ -1400,12 +1422,54 @@ static bool EnsureTierBLitTargetAndBlitPipeline(
     return true;
 }
 
-static void CollectTierBMergedPointLights(
-    float worldDepthRef, uint32_t ticksMs, std::vector<DioramaPointLight> &outLights)
+static float EstimateWorldLightElevationPx(uint8_t lightId, uint16_t graphic)
 {
+    // Street lampposts (0x0B20..0x0B25): lantern glass sits ~74 px above tile base (tall pole).
+    if (graphic >= 0x0B20u && graphic <= 0x0B25u)
+    {
+        return 74.0f;
+    }
+    // Architectural window/door shafts (lightId 3..14) and wall sconces/torches/lanterns.
+    if ((lightId >= 3u && lightId <= 14u) ||
+        (graphic >= 0x09FBu && graphic <= 0x0A25u) || graphic == 0x0F6Bu)
+    {
+        return 34.0f;
+    }
+    // Braziers, campfires, candles, fireplaces, and spell effects elevated above floor plane.
+    return 24.0f;
+}
+
+static void CollectTierBMergedPointLights(
+    const DioramaOrthoCameraState &cam,
+    float worldDepthRef,
+    uint32_t ticksMs,
+    float daylightScale,
+    bool isDungeon,
+    std::vector<DioramaPointLight> &outLights)
+{
+    (void)worldDepthRef;
     outLights.clear();
 
-    // 1. Scene torches / braziers / world lights from HD2DLighting
+    // Viewport-cull off-screen point lights (with generous radius + Z-shear margin for froxel glow)
+    // so dense towns like Britain only shade & inject visible lights into DeferredPbr + FroxelFog.
+    const bool canViewportCull = (cam.viewportWidth > 0 && cam.viewportHeight > 0);
+    const float vpW = canViewportCull ? float(cam.viewportWidth) : 0.0f;
+    const float vpH = canViewportCull ? float(cam.viewportHeight) : 0.0f;
+    const float safeScale = (std::fabs(cam.sceneScale) > 1e-4f) ? std::fabs(cam.sceneScale) : 1.0f;
+    const float spanFactor = std::max(safeScale, 1.0f / safeScale);
+    const float camCenterX = cam.worldOriginPxX + float(cam.viewportX) + vpW * 0.5f;
+    const float camCenterY = cam.worldOriginPxY + float(cam.viewportY) + vpH * 0.5f;
+    const float halfVisW = vpW * 0.5f * spanFactor;
+    const float halfVisH = vpH * 0.5f * spanFactor;
+
+    // Boost warm hearth/lantern/torch pools gracefully at dusk, night, and inside dungeons
+    // while keeping a warm, clearly visible golden pool around lampposts in daytime.
+    const float duskBoost = isDungeon ? 1.48f : (1.15f + (1.0f - ClampF(daylightScale, 0.0f, 1.0f)) * 0.35f);
+    // Attenuate architectural window light shafts (lightId 3..14) in full noon daylight so they
+    // never blow out sunlit exterior plaster walls or steal torch shadow-atlas slots from lampposts.
+    const float windowScale = isDungeon ? 0.65f : (0.78f - ClampF(daylightScale, 0.0f, 1.0f) * 0.66f);
+
+    // 1. Scene torches / braziers / lampposts / world lights from HD2DLighting
     size_t rawLightCount = 0u;
     const HD2DPointLight *rawLights = HD2DLighting_GetLights(&rawLightCount);
     if (rawLights != nullptr && rawLightCount > 0u)
@@ -1417,18 +1481,44 @@ static void CollectTierBMergedPointLights(
             {
                 continue;
             }
+            const bool isWindowShaft =
+                (lt.kind == HD2DLightKind_World) && (lt.lightId >= 3u && lt.lightId <= 14u);
             const float flicker = HD2DLighting_ComputeFlickerMultiplier(
                 lt.flickerPhase, lt.flickerAmp, lt.flickerSpeed, ticksMs);
             DioramaPointLight dl;
+            // True metric-3D world coordinates matching DioramaAoGi_ToMetric3D / deferred_pbr.metal:
+            //   X = (tx - ty) * 22, Y = (tx + ty) * 22 (un-sheared ground footprint),
+            //   Z = 4 * tileZ + lampHeightPx (true vertical elevation in pixels).
             dl.worldX = float((int(lt.worldX) - int(lt.worldY)) * 22);
-            dl.worldY = float((int(lt.worldX) + int(lt.worldY)) * 22 - int(lt.worldZ) * 4);
-            dl.worldZ = float(int(lt.worldX) + int(lt.worldY)) + float(lt.worldZ) * 0.1f -
-                        worldDepthRef;
-            dl.radius = std::max(lt.radius, 48.0f);
-            dl.r = lt.r;
-            dl.g = lt.g;
-            dl.b = lt.b;
-            dl.intensity = ClampF(lt.intensity * flicker, 0.05f, 8.0f);
+            dl.worldY = float((int(lt.worldX) + int(lt.worldY)) * 22);
+            dl.worldZ = float(lt.worldZ) * 4.0f + EstimateWorldLightElevationPx(lt.lightId, lt.graphic);
+            dl.radius = std::max(lt.radius, 64.0f);
+            if (canViewportCull)
+            {
+                const float screenYWorld = dl.worldY - dl.worldZ;
+                if (std::fabs(dl.worldX - camCenterX) > (halfVisW + dl.radius + 160.0f) ||
+                    std::fabs(screenYWorld - camCenterY) > (halfVisH + dl.radius + 220.0f))
+                {
+                    continue;
+                }
+            }
+            if (isWindowShaft)
+            {
+                // Warm candlelit window spill at dusk/night; subtle in noon daylight.
+                dl.r = 1.00f;
+                dl.g = 0.84f;
+                dl.b = 0.58f;
+                dl.intensity = ClampF(lt.intensity * windowScale * 3.14159265f, 0.05f, 4.5f);
+            }
+            else
+            {
+                dl.r = lt.r;
+                dl.g = lt.g;
+                dl.b = lt.b;
+                // Scale by pi to compensate the Lambertian 1/pi BRDF divisor so Tier B lampposts
+                // and torches cast lush warm golden pools onto grass, NPCs, walls, and cobblestones.
+                dl.intensity = ClampF(lt.intensity * flicker * duskBoost * 3.14159265f, 0.25f, 18.0f);
+            }
             outLights.push_back(dl);
         }
     }
@@ -1444,6 +1534,15 @@ static void CollectTierBMergedPointLights(
             if (sl.radius <= 1.0f || sl.intensity <= 0.001f)
             {
                 continue;
+            }
+            if (canViewportCull)
+            {
+                const float screenYWorld = sl.worldY - sl.worldZ;
+                if (std::fabs(sl.worldX - camCenterX) > (halfVisW + sl.radius + 160.0f) ||
+                    std::fabs(screenYWorld - camCenterY) > (halfVisH + sl.radius + 220.0f))
+                {
+                    continue;
+                }
             }
             DioramaPointLight dl;
             dl.worldX = sl.worldX;
@@ -1473,12 +1572,21 @@ static void QueryTierBRuntimeInfoForSettingsHud(
     const UpscalerResolutionResult res = ResolveEffectiveUpscaler(tier, mode, isGpu);
 
     outInfo->isGpuBackend = isGpu;
+    outInfo->hd2dActive = HD2DPassHost_IsActive();
     outInfo->activeRendererTier = tier;
     outInfo->effectiveUpscalerName = res.effectiveName;
     outInfo->upscalerStatusReason = res.statusReason;
+    outInfo->activeUpscalerPassName = s_hd2d.lastCompositeUpscalerLabel;
     outInfo->fellBack = res.fellBack;
     outInfo->tierBActive = HD2DGpuPipelines_IsTierBDioramaWorldActive();
     outInfo->tierBVramBytes = HD2DGpuPipelines_GetTierBTotalVramBytes();
+    outInfo->tierBUpscalerVramBytes =
+        (s_hd2d.tierBHdrUpscaler ? s_hd2d.tierBHdrUpscaler->GetAllocatedBytes() : 0ull) +
+        (s_hd2d.tierBPostFsrUpscaler ? s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes() : 0ull);
+    outInfo->sceneWidth = s_hd2d.lastCompositeSrcW;
+    outInfo->sceneHeight = s_hd2d.lastCompositeSrcH;
+    outInfo->outputWidth = s_hd2d.lastCompositeDstW;
+    outInfo->outputHeight = s_hd2d.lastCompositeDstH;
 }
 #endif
 
@@ -1553,11 +1661,11 @@ bool HD2DGpuPipelines_IsTierBDioramaWorldActive()
 
 bool HD2DGpuPipelines_ShouldSuppress2DTerrainAndWalls()
 {
-    // Suppress 2D Pass 1a terrain/walls ONLY when Tier B G-Buffer + DioramaWorldPass are
-    // actively rendering AND a deferred PBR composite (MOD-041+) is actively writing the
-    // lit diorama world into sceneFb — preventing a black void on unlit or empty frames.
-    return HD2DGpuPipelines_IsTierBDioramaWorldActive() && s_hd2d.tierBDeferredCompositeActive &&
-           s_hd2d.dioramaWorldPass.GetLastFrameDrawCalls() > 0u;
+    // Keep all authentic UO textured terrain, floors, walls, and roofs visible in sceneFb!
+    // Tier B's DioramaWorldPass builds matching 3D G-Buffer geometry + 2048^2 shadow maps
+    // + froxel volumetric fog + 100k depth-colliding GPU particles, and DeferredPbrLighting
+    // shades the real textured UO scene with full Cook-Torrance GGX PBR lighting & shadows.
+    return false;
 }
 
 void HD2DGpuPipelines_SetTierBDeferredCompositeActive(bool active)
@@ -1623,6 +1731,15 @@ bool HD2DGpuPipelines_EnsureTierBResources(uint32_t width, uint32_t height)
         s_hd2d.froxelFog.EnsureAllocated(device, width, height, tier);
     }
 
+    if (!s_hd2d.dioramaAoGi.IsReady())
+    {
+        s_hd2d.dioramaAoGi.Init(device, kDioramaAoGiMetallib, kDioramaAoGiMetallib_size);
+    }
+    if (s_hd2d.dioramaAoGi.IsReady())
+    {
+        s_hd2d.dioramaAoGi.EnsureAllocated(device, width, height, tier);
+    }
+
     if (!s_hd2d.deferredPbr.IsReady())
     {
         s_hd2d.deferredPbr.Init(
@@ -1675,10 +1792,15 @@ void HD2DGpuPipelines_ReleaseTierBResources()
     s_hd2d.dioramaGBuffer.Release(device);
     s_hd2d.shadowMapPass.ReleaseResources(device);
     s_hd2d.froxelFog.ReleaseResources(device);
+    s_hd2d.dioramaAoGi.ReleaseResources(device);
     s_hd2d.gpuParticles.Release(device);
     if (s_hd2d.tierBHdrUpscaler)
     {
         s_hd2d.tierBHdrUpscaler->ReleaseResources(device);
+    }
+    if (s_hd2d.tierBPostFsrUpscaler)
+    {
+        s_hd2d.tierBPostFsrUpscaler->ReleaseResources(device);
     }
     if (device != nullptr && s_hd2d.tierBLitColorTex != nullptr)
     {
@@ -1690,6 +1812,12 @@ void HD2DGpuPipelines_ReleaseTierBResources()
     s_hd2d.tierBActiveCompositeTex = nullptr;
     s_hd2d.tierBOutputReadyThisFrame = false;
     s_hd2d.tierBDeferredCompositeActive = false;
+    s_hd2d.tierBPrePassesReady = false;
+    s_hd2d.tierBShadowsOk = false;
+    s_hd2d.tierBFroxelOk = false;
+    s_hd2d.tierBParticlesSimOk = false;
+    s_hd2d.tierBFrameWidth = 0u;
+    s_hd2d.tierBFrameHeight = 0u;
     s_hd2d.motionPass.RequestHistoryReset();
     s_hd2d.tierBLoggedExec = false;
     s_hd2d.tierBWorldPassLogged = false;
@@ -1753,6 +1881,7 @@ uint64_t HD2DGpuPipelines_GetTierBTotalVramBytes()
                      s_hd2d.dioramaWorldPass.GetGpuCacheBytes() +
                      s_hd2d.shadowMapPass.GetAllocatedBytes() +
                      s_hd2d.froxelFog.GetAllocatedBytes() +
+                     s_hd2d.dioramaAoGi.GetAllocatedBytes() +
                      s_hd2d.gpuParticles.GetAllocatedBytes();
     if (s_hd2d.tierBLitColorTex != nullptr)
     {
@@ -1761,6 +1890,10 @@ uint64_t HD2DGpuPipelines_GetTierBTotalVramBytes()
     if (s_hd2d.tierBHdrUpscaler)
     {
         total += s_hd2d.tierBHdrUpscaler->GetAllocatedBytes();
+    }
+    if (s_hd2d.tierBPostFsrUpscaler)
+    {
+        total += s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes();
     }
     return total;
 }
@@ -1839,6 +1972,10 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
     // resize/init can never leave a stale texture handle or suppress 2D terrain into a black void.
     s_hd2d.tierBOutputReadyThisFrame = false;
     s_hd2d.tierBActiveCompositeTex = nullptr;
+    s_hd2d.tierBPrePassesReady = false;
+    s_hd2d.tierBShadowsOk = false;
+    s_hd2d.tierBFroxelOk = false;
+    s_hd2d.tierBParticlesSimOk = false;
     HD2DGpuPipelines_SetTierBDeferredCompositeActive(false);
 
     if (cmdBuf == nullptr || width == 0u || height == 0u)
@@ -1893,6 +2030,112 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
     s_hd2d.tierBLastTicksMs = nowTicksMs;
     const float timeSeconds = float(nowTicksMs) * 0.001f;
 
+    // Derive motivated sun, sky/ground hemisphere ambient, and froxel fog parameters ahead of
+    // point-light collection so lampposts, torches, and window shafts scale accurately by time-of-day.
+    DioramaSunShadowConfig sunCfg;
+    DioramaFroxelFogSettings fogCfg;
+    DioramaDeferredLightingParams pbrCfg;
+    float daylightScale = 1.0f;
+    bool isDungeonScene = false;
+    if (s_hd2d.hasSceneCtx)
+    {
+        const HD2DGpuSceneContext &sc = s_hd2d.sceneCtx;
+        HD2DShadowContext shCtx;
+        shCtx.visualPreset = sc.frameDesc.visualPreset;
+        shCtx.serverHour = sc.serverHour;
+        shCtx.serverMinute = sc.serverMinute;
+        shCtx.lightLevel = sc.lightLevel;
+        shCtx.personalLightLevel = sc.personalLightLevel;
+        shCtx.mapIndex = sc.mapIndex;
+        shCtx.playerX = sc.playerX;
+        shCtx.playerY = sc.playerY;
+        const HD2DSunAndRimState sunAndRim = HD2DShadows_ComputeSunAndRim(shCtx);
+        // Pass HD2DShadows_ComputeSunAndRim's Y-down aligned North sun vector un-negated so
+        // Tier B 3D PCSS building/tree shadows and Pass 1b mobile shadows cast parallel
+        // forward-diagonally across visible courtyards and roads (not hidden behind roofs).
+        sunCfg.sunDirection = glm::vec3(
+            sunAndRim.sunDir[0],
+            sunAndRim.sunDir[1],
+            std::max(sunAndRim.sunDir[2], 0.44f));
+
+        HD2DLightingContext lCtx;
+        lCtx.visualPreset = sc.frameDesc.visualPreset;
+        lCtx.lightLevel = sc.lightLevel;
+        lCtx.personalLightLevel = sc.personalLightLevel;
+        lCtx.mapIndex = sc.mapIndex;
+        lCtx.darkNights = sc.darkNights;
+        lCtx.playerX = sc.playerX;
+        lCtx.playerY = sc.playerY;
+        const HD2DAmbientColor amb = HD2DLighting_ComputeAmbient(lCtx);
+        isDungeonScene = HD2DLighting_IsDungeonCoord(sc.mapIndex, sc.playerX, sc.playerY);
+        const float ambLuma =
+            ClampF(amb.r * 0.2126f + amb.g * 0.7152f + amb.b * 0.0722f, 0.08f, 1.0f);
+        daylightScale = isDungeonScene ? 0.06f : ClampF((ambLuma - 0.14f) * 1.38f, 0.0f, 1.0f);
+
+        // SOTA HD-2D lighting palette (accounting for 1/pi Lambertian BRDF):
+        //   - Daylight: warm golden key sun (1.00, 0.92, 0.78) at ~4.65x vs luminous cool sapphire
+        //     sky hemisphere (0.28, 0.42, 0.66) + warm bounced earth ground fill (0.25, 0.21, 0.17)
+        //     for genuine 3.5:1-4.5:1 sunlit-vs-shadow contrast.
+        //   - Dusk/Dawn: rich golden-amber sunset transition.
+        //   - Night/Dungeon: silvery cool moonlight & readable slate-indigo ambient so silhouettes stay clear.
+        const glm::vec3 daySky(0.28f, 0.42f, 0.66f);
+        const glm::vec3 nightSky(0.11f, 0.17f, 0.29f);
+        const glm::vec3 dayGround(0.25f, 0.21f, 0.17f);
+        const glm::vec3 nightGround(0.08f, 0.09f, 0.13f);
+        pbrCfg.skyAmbientColor = glm::mix(nightSky, daySky, daylightScale);
+        pbrCfg.groundAmbientColor = glm::mix(nightGround, dayGround, daylightScale);
+        pbrCfg.ambientIntensity = isDungeonScene ? 0.48f : (0.50f + 0.12f * daylightScale);
+
+        if (isDungeonScene)
+        {
+            pbrCfg.sunColor = glm::vec3(0.54f, 0.68f, 0.92f);
+            pbrCfg.sunIntensity = 0.22f;
+        }
+        else if (sunAndRim.isNight || daylightScale < 0.18f)
+        {
+            pbrCfg.sunColor = glm::vec3(0.58f, 0.74f, 1.00f);
+            pbrCfg.sunIntensity = 1.15f;
+        }
+        else
+        {
+            const float duskT = ClampF((daylightScale - 0.18f) / 0.55f, 0.0f, 1.0f);
+            pbrCfg.sunColor = glm::mix(
+                glm::vec3(1.00f, 0.74f, 0.48f), glm::vec3(1.00f, 0.92f, 0.78f), duskT);
+            pbrCfg.sunIntensity = 4.65f * (0.35f + 0.65f * daylightScale);
+        }
+        pbrCfg.fogContribution = isDungeonScene ? 0.85f : 0.60f;
+
+        fogCfg.dungeonMode = isDungeonScene;
+        if (isDungeonScene)
+        {
+            fogCfg.baseDensity = 0.00048f;
+            fogCfg.dungeonHeightDensity = 0.00055f;
+            fogCfg.ambientFogIntensity = 0.050f;
+            fogCfg.sunIntensity = 0.35f;
+            fogCfg.fogAlbedo = glm::vec3(0.50f, 0.58f, 0.72f);
+        }
+        else if (sc.frameDesc.visualPreset == HD2D_VISUAL_PRESET_GOTHIC_CHIAROSCURO)
+        {
+            pbrCfg.skyAmbientColor *= 0.86f;
+            pbrCfg.groundAmbientColor *= 0.84f;
+            pbrCfg.ambientIntensity = 0.50f;
+            pbrCfg.sunIntensity *= 0.88f;
+            fogCfg.baseDensity = 0.00032f;
+            fogCfg.dungeonHeightDensity = 0.00028f;
+            fogCfg.ambientFogIntensity = 0.035f;
+            fogCfg.sunIntensity = 1.35f * std::max(daylightScale, 0.15f);
+            fogCfg.fogAlbedo = glm::vec3(0.56f, 0.64f, 0.78f);
+        }
+        else
+        {
+            // Clear sunlit outdoor atmosphere with subtle volumetric god-rays & torch halos.
+            fogCfg.baseDensity = 0.00018f;
+            fogCfg.dungeonHeightDensity = 0.00012f;
+            fogCfg.ambientFogIntensity = 0.022f;
+            fogCfg.sunIntensity = 1.25f * std::max(daylightScale, 0.15f);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Major #3: Strict Copy-Before-Render Hoisting (BEFORE Stage 1!)
     // Tick localized PBR spell particle lights, merge with scene torches,
@@ -1900,13 +2143,52 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
     // single SDL_GPUCopyPass strictly before any Tier B render/compute pass.
     // -----------------------------------------------------------------------
     s_hd2d.gpuParticles.TickLights(dtSec);
-    CollectTierBMergedPointLights(s_hd2d.tierBWorldDepthRef, nowTicksMs, s_hd2d.tierBPointLights);
+    CollectTierBMergedPointLights(
+        cam, s_hd2d.tierBWorldDepthRef, nowTicksMs, daylightScale, isDungeonScene, s_hd2d.tierBPointLights);
     const DioramaPointLight *mergedLightsPtr =
         s_hd2d.tierBPointLights.empty() ? nullptr : s_hd2d.tierBPointLights.data();
     const uint32_t mergedLightCount = uint32_t(s_hd2d.tierBPointLights.size());
 
     s_hd2d.froxelFog.StagePointLights(mergedLightsPtr, mergedLightCount);
     s_hd2d.deferredPbr.StagePointLights(mergedLightsPtr, mergedLightCount);
+
+    // Emit world-fixture 3D GPU particles (lamppost moths, brazier embers, rising heat wisps,
+    // candle micro-motes, moongate wisps) before the hoisted copy pass uploads pending spawns.
+    if (s_hd2d.warmedUp && s_hd2d.gpuParticles.IsAllocated())
+    {
+        size_t fxLightCount = 0u;
+        const HD2DPointLight *fxLights = HD2DLighting_GetLights(&fxLightCount);
+        if (fxLights != nullptr && fxLightCount > 0u)
+        {
+            GpuWorldFixtureLightInput fxInputs[HD2D_MAX_POINT_LIGHTS];
+            const uint32_t clampedCount =
+                (fxLightCount > size_t(HD2D_MAX_POINT_LIGHTS)) ? uint32_t(HD2D_MAX_POINT_LIGHTS)
+                                                               : uint32_t(fxLightCount);
+            for (uint32_t i = 0u; i < clampedCount; ++i)
+            {
+                const HD2DPointLight &src = fxLights[i];
+                GpuWorldFixtureLightInput &dst = fxInputs[i];
+                dst.screenX = src.screenX;
+                dst.screenY = src.screenY;
+                dst.worldX = src.worldX;
+                dst.worldY = src.worldY;
+                dst.worldZ = src.worldZ;
+                dst.lightId = src.lightId;
+                dst.graphic = src.graphic;
+                dst.serial = src.serial;
+                dst.r = src.r;
+                dst.g = src.g;
+                dst.b = src.b;
+                dst.intensity = src.intensity;
+                dst.lightKind = src.kind;
+                dst.spriteWidthPx = 0.0f;
+                dst.spriteHeightPx = 0.0f;
+            }
+            s_hd2d.gpuParticles.EmitWorldFixtureParticles(
+                fxInputs, clampedCount, cam, s_hd2d.tierBWorldDepthRef, dtSec);
+        }
+    }
+
     const bool needTierBCopy =
         s_hd2d.dioramaWorldPass.HasPendingGpuUploads() ||
         (s_hd2d.gpuParticles.IsAllocated() && s_hd2d.gpuParticles.GetPendingSpawnCount() > 0u) ||
@@ -1993,45 +2275,6 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
             resetFlags);
     }
 
-    // Derive motivated sun & ambient parameters from active HD-2D scene context.
-    DioramaSunShadowConfig sunCfg;
-    DioramaFroxelFogSettings fogCfg;
-    DioramaDeferredLightingParams pbrCfg;
-    if (s_hd2d.hasSceneCtx)
-    {
-        const HD2DGpuSceneContext &sc = s_hd2d.sceneCtx;
-        HD2DShadowContext shCtx;
-        shCtx.visualPreset = sc.frameDesc.visualPreset;
-        shCtx.serverHour = sc.serverHour;
-        shCtx.serverMinute = sc.serverMinute;
-        shCtx.lightLevel = sc.lightLevel;
-        shCtx.personalLightLevel = sc.personalLightLevel;
-        shCtx.mapIndex = sc.mapIndex;
-        shCtx.playerX = sc.playerX;
-        shCtx.playerY = sc.playerY;
-        const HD2DSunAndRimState sunAndRim = HD2DShadows_ComputeSunAndRim(shCtx);
-        sunCfg.sunDirection = glm::vec3(sunAndRim.sunDir[0], sunAndRim.sunDir[1], sunAndRim.sunDir[2]);
-
-        HD2DLightingContext lCtx;
-        lCtx.visualPreset = sc.frameDesc.visualPreset;
-        lCtx.lightLevel = sc.lightLevel;
-        lCtx.personalLightLevel = sc.personalLightLevel;
-        lCtx.mapIndex = sc.mapIndex;
-        lCtx.darkNights = sc.darkNights;
-        lCtx.playerX = sc.playerX;
-        lCtx.playerY = sc.playerY;
-        const HD2DAmbientColor amb = HD2DLighting_ComputeAmbient(lCtx);
-        pbrCfg.skyAmbientColor = glm::vec3(amb.r * 0.65f, amb.g * 0.72f, amb.b * 0.85f);
-        pbrCfg.groundAmbientColor = glm::vec3(amb.r * 0.28f, amb.g * 0.25f, amb.b * 0.24f);
-        fogCfg.dungeonMode = HD2DLighting_IsDungeonCoord(sc.mapIndex, sc.playerX, sc.playerY);
-        if (sc.frameDesc.visualPreset == HD2D_VISUAL_PRESET_GOTHIC_CHIAROSCURO)
-        {
-            pbrCfg.sunIntensity = 2.15f;
-            fogCfg.baseDensity = 0.0018f;
-            fogCfg.fogAlbedo = glm::vec3(0.56f, 0.64f, 0.78f);
-        }
-    }
-
     // Stage 3: 2048^2 Texel-Snapped Ortho Sun Shadow + 2048^2 Local Torch Shadow Atlas
     bool shadowsOk = false;
     if (s_hd2d.tierBShadowPassHook != nullptr)
@@ -2082,11 +2325,77 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
             cam,
             resetFlags,
             fogCfg,
-            timeSeconds);
+            timeSeconds,
+            s_hd2d.tierBWorldDepthRef);
     }
 
-    // Stage 6: Deferred Cook-Torrance GGX PBR + ADR-006 §3 #1 Specular Roughness AA
-    //          + PCF Shadows + Froxel Fog + Merged Torches & Spell Point Lights
+    // Stash Stages 1..5 state so ExecutePostAndComposite can run Stage 6 (DeferredPbrLighting
+    // over the REAL textured UO sceneFb) + Stage 7 (3D GPU particles) right before DoF/Bloom/ACES/FSR!
+    s_hd2d.tierBFrameCam = cam;
+    s_hd2d.tierBFramePbrCfg = pbrCfg;
+    s_hd2d.tierBFrameWidth = width;
+    s_hd2d.tierBFrameHeight = height;
+    s_hd2d.tierBShadowsOk = shadowsOk;
+    s_hd2d.tierBFroxelOk = froxelOk;
+    s_hd2d.tierBParticlesSimOk = particlesSimOk;
+    s_hd2d.tierBPrePassesReady = (s_hd2d.dioramaWorldPass.GetLastFrameDrawCalls() > 0u);
+
+    // During live gameplay (s_hd2d.warmedUp == true), Stages 6 & 7 run in ExecutePostAndComposite
+    // directly over the real textured UO sceneFb (zero untextured grey polygons!).
+    // During startup warm-up self-test (!s_hd2d.warmedUp), also exercise standalone Stage 6..8
+    // to validate every Tier B pipeline & VRAM release under MTL_DEBUG_LAYER=1.
+    if (s_hd2d.warmedUp && sceneColor == nullptr)
+    {
+        if (s_hd2d.tierBHdrUpscaler && s_hd2d.tierBHdrUpscaler->GetAllocatedBytes() > 0ull)
+        {
+            s_hd2d.tierBHdrUpscaler->ReleaseResources(device);
+        }
+        HD2DGpuPipelines_SetTierBDeferredCompositeActive(s_hd2d.tierBPrePassesReady);
+        if (s_hd2d.tierBPrePassesReady && !s_hd2d.tierBFullPipelineLogged)
+        {
+            s_hd2d.tierBFullPipelineLogged = true;
+            const UpscalerResolutionResult upResLive =
+                ResolveEffectiveUpscaler(tier, tbCtx.upscalerMode, true);
+            const uint64_t liveTierBBytes = HD2DGpuPipelines_GetTierBTotalVramBytes();
+            Info(
+                Renderer,
+                "MOD-043 Tier B Textured PBR Pipeline active: %ux%u shadows=%d particlesSim=%d "
+                "froxel=%d upscaler=%s(fallback=%d) liveTierBVram=%.2f MB "
+                "(GBuf=%.2f Chunk=%.2f Shd=%.2f Frx=%.2f Prt=%.2f)",
+                width,
+                height,
+                shadowsOk ? 1 : 0,
+                particlesSimOk ? 1 : 0,
+                froxelOk ? 1 : 0,
+                upResLive.effectiveName,
+                upResLive.fellBack ? 1 : 0,
+                double(liveTierBBytes) / (1000.0 * 1000.0),
+                double(s_hd2d.dioramaGBuffer.GetAllocatedBytes()) / (1000.0 * 1000.0),
+                double(s_hd2d.dioramaWorldPass.GetGpuCacheBytes()) / (1000.0 * 1000.0),
+                double(s_hd2d.shadowMapPass.GetAllocatedBytes()) / (1000.0 * 1000.0),
+                double(s_hd2d.froxelFog.GetAllocatedBytes()) / (1000.0 * 1000.0),
+                double(s_hd2d.gpuParticles.GetAllocatedBytes()) / (1000.0 * 1000.0));
+        }
+        return motionOk;
+    }
+
+    // Stage 6 (warm-up / standalone): Half-res GTAO + 1-Bounce SSGI + Deferred Cook-Torrance
+    //          GGX PBR + Specular Roughness AA + PCSS Soft Shadows + Froxel Fog
+    bool warmAoGiOk = false;
+    if (s_hd2d.dioramaAoGi.IsReady() && s_hd2d.dioramaAoGi.IsAllocated() &&
+        s_hd2d.dioramaGBuffer.GetAlbedo() != nullptr)
+    {
+        DioramaAoGiSettings aoGiCfg;
+        warmAoGiOk = s_hd2d.dioramaAoGi.Execute(
+            device,
+            cmdBuf,
+            s_hd2d.dioramaGBuffer,
+            s_hd2d.dioramaGBuffer.GetAlbedo(),
+            cam,
+            s_hd2d.tierBWorldDepthRef,
+            aoGiCfg);
+    }
+
     bool deferredOk = false;
     if (s_hd2d.deferredPbr.IsReady() && s_hd2d.tierBLitColorTex != nullptr)
     {
@@ -2100,7 +2409,10 @@ bool HD2DGpuPipelines_ExecuteTierBPasses(
             pbrCfg,
             s_hd2d.tierBLitColorTex,
             width,
-            height);
+            height,
+            nullptr,
+            warmAoGiOk ? &s_hd2d.dioramaAoGi : nullptr,
+            s_hd2d.tierBWorldDepthRef);
     }
 
     // Activate deferred composite suppression ONLY when DioramaWorldPass actively rendered
@@ -2376,6 +2688,7 @@ void HD2DGpuPipelines_Shutdown()
     s_hd2d.motionPass.Shutdown(device);
     s_hd2d.shadowMapPass.Shutdown(device);
     s_hd2d.froxelFog.Shutdown(device);
+    s_hd2d.dioramaAoGi.Shutdown(device);
     s_hd2d.deferredPbr.Shutdown(device);
     s_hd2d.gpuParticles.Shutdown(device);
     if (s_hd2d.tierBHdrUpscaler)
@@ -2383,6 +2696,18 @@ void HD2DGpuPipelines_Shutdown()
         s_hd2d.tierBHdrUpscaler->Shutdown(device);
         s_hd2d.tierBHdrUpscaler.reset();
     }
+    if (s_hd2d.tierBPostFsrUpscaler)
+    {
+        s_hd2d.tierBPostFsrUpscaler->Shutdown(device);
+        s_hd2d.tierBPostFsrUpscaler.reset();
+    }
+    s_hd2d.lastCompositeSrcW = 0u;
+    s_hd2d.lastCompositeSrcH = 0u;
+    s_hd2d.lastCompositeDstW = 0u;
+    s_hd2d.lastCompositeDstH = 0u;
+    s_hd2d.lastCompositeUpscalerLabel = nullptr;
+    s_hd2d.lastLoggedTierBUpscalerMode = -1;
+    s_hd2d.lastLoggedTierBUpscalerLabel = nullptr;
     if (device != nullptr)
     {
         if (s_hd2d.pipTierBBlit != nullptr)
@@ -2864,7 +3189,8 @@ void HD2DGpuPipelines_WarmUpIfNeeded()
                 // Verify worst-case 4K Tier B unified-memory budget (ADR-006 §3 #4 <= 2.0 GB).
                 const uint64_t worstShadowFroxel =
                     ShadowMapPass_ComputeVramBytes(true) +
-                    FroxelVolumetricFog_ComputeVramBytes(2560u, 1440u, true);
+                    FroxelVolumetricFog_ComputeVramBytes(2560u, 1440u, true) +
+                    DioramaAoGi_ComputeVramBytes(2560u, 1440u, true);
                 const uint64_t worstUpscaler =
                     UpscalerFSR_ComputeVramBytes(2560u, 1440u, 3840u, 2160u, 8u, true, true) +
                     (40ull * 1000ull * 1000ull); // Swapchain + ImGui overhead
@@ -2894,6 +3220,13 @@ void HD2DGpuPipelines_WarmUpIfNeeded()
         }
 
         HD2DGpuPipelines_ResetFrameStaging();
+        s_hd2d.lastCompositeSrcW = 0u;
+        s_hd2d.lastCompositeSrcH = 0u;
+        s_hd2d.lastCompositeDstW = 0u;
+        s_hd2d.lastCompositeDstH = 0u;
+        s_hd2d.lastCompositeUpscalerLabel = nullptr;
+        s_hd2d.lastLoggedTierBUpscalerMode = -1;
+        s_hd2d.lastLoggedTierBUpscalerLabel = nullptr;
         RenderGPUDevice_ClearActiveFrameState();
     }
 
@@ -3185,6 +3518,8 @@ void HD2DGpuPipelines_StagePass1b(float camFracX, float camFracY)
         shCtx.viewportWidth = desc.viewportWidth;
         shCtx.viewportHeight = desc.viewportHeight;
         shCtx.sceneScale = (desc.sceneScale != 0.0f) ? desc.sceneScale : 1.0f;
+        shCtx.tierBActive =
+            (HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama);
 
         const HD2DSunAndRimState sunState = HD2DShadows_ComputeSunAndRim(shCtx);
         s_hd2d.shadowDirVerts.resize(HD2D_MAX_SHADOW_VERTICES);
@@ -3228,6 +3563,17 @@ void HD2DGpuPipelines_StageLightPass()
     const HD2DGpuSceneContext &sc = s_hd2d.sceneCtx;
     const HD2DFrameDesc &desc = sc.frameDesc;
     if (desc.visualPreset == 0 || desc.viewportWidth <= 0 || desc.viewportHeight <= 0)
+    {
+        return;
+    }
+
+    // Live Tier B gameplay shades sceneFb via Stage 6 DeferredPbrLighting (hasLightmap = false),
+    // so skip staging & drawing the unused half-res 2D lightmap (keep active for warm-up, Tier A,
+    // and ghost/death fallback).
+    if (s_hd2d.warmedUp && !desc.ghostTint && !desc.deathScreen &&
+        HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama &&
+        s_hd2d.tierBPrePassesReady && s_hd2d.deferredPbr.IsReady() &&
+        s_hd2d.tierBLitColorTex != nullptr)
     {
         return;
     }
@@ -3419,8 +3765,12 @@ void HD2DGpuPipelines_ExecutePass1b(SDL_GPUCommandBuffer *cmdBuf, framebuffer_ha
     // so run it once beforehand and pre-compensate Tier B HDR radiance against uLightmapTex
     // in RGBA16F so fs_dof_lit_haze's `lin *= lm` restores exact 1:1 PBR diorama brightness
     // while Pass 1a & Pass 1c upright 2D sprites receive normal 1x 2D lightmap lighting!
-    if (s_hd2d.tierBDeferredCompositeActive && s_hd2d.tierBOutputReadyThisFrame &&
-        s_hd2d.tierBActiveCompositeTex != nullptr && s_hd2d.pipTierBBlit != nullptr)
+    // Standalone warm-up background blit validation only (!s_hd2d.warmedUp).
+    // During live Tier B gameplay, real textured UO terrain/walls stay in sceneFb and Stage 6
+    // DeferredPbrLighting shades sceneFb cleanly at the start of ExecutePostAndComposite.
+    if (!s_hd2d.warmedUp && s_hd2d.tierBDeferredCompositeActive &&
+        s_hd2d.tierBOutputReadyThisFrame && s_hd2d.tierBActiveCompositeTex != nullptr &&
+        s_hd2d.pipTierBBlit != nullptr)
     {
         if (s_hd2d.lightPassStaged && !s_hd2d.lightmapExecutedThisFrame)
         {
@@ -3621,6 +3971,15 @@ void HD2DGpuPipelines_ExecuteLightPass(SDL_GPUCommandBuffer *cmdBuf)
         return;
     }
 
+    if (s_hd2d.warmedUp && s_hd2d.hasSceneCtx &&
+        !s_hd2d.sceneCtx.frameDesc.ghostTint && !s_hd2d.sceneCtx.frameDesc.deathScreen &&
+        HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama &&
+        s_hd2d.tierBPrePassesReady && s_hd2d.deferredPbr.IsReady() &&
+        s_hd2d.tierBLitColorTex != nullptr)
+    {
+        return;
+    }
+
     SDL_GPUColorTargetInfo colorTarget = {};
     colorTarget.texture = s_hd2d.lightmapTex;
     colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
@@ -3754,7 +4113,91 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
     bool hasLightmap = s_hd2d.lightmapExecutedThisFrame && (s_hd2d.lightmapTex != nullptr);
     SDL_GPUTexture *lmTex = hasLightmap ? s_hd2d.lightmapTex : whiteTex;
     bool isLinearLit = false;
+    bool tierBPbrLit = false;
     SDL_GPUTexture *postInputTex = fbInfo.colorTexture;
+
+    // -----------------------------------------------------------------------
+    // 0. Tier B Stage 6 + Stage 7: Deferred Cook-Torrance GGX PBR Lighting
+    //    (3D G-Buffer Normals/ORM/Depth + 2048^2 Sun & Torch Shadows + Froxel
+    //    Volumetric Fog + Merged Torches/Spell Lights) over the REAL textured
+    //    UO sceneFb, followed by depth-tested 3D GPU particles!
+    // -----------------------------------------------------------------------
+    if (s_hd2d.warmedUp && !ghostOrDeath &&
+        HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama &&
+        s_hd2d.tierBPrePassesReady && s_hd2d.deferredPbr.IsReady() &&
+        s_hd2d.tierBLitColorTex != nullptr && s_hd2d.tierBLitW == sceneW &&
+        s_hd2d.tierBLitH == sceneH)
+    {
+        SDL_GPUDevice *tbDevice = RenderGPUDevice_GetDevice();
+        bool aoGiOk = false;
+        if (tbDevice != nullptr && s_hd2d.dioramaAoGi.IsReady() &&
+            s_hd2d.dioramaAoGi.IsAllocated())
+        {
+            DioramaAoGiSettings aoGiCfg;
+            // Slightly gentler AO in Gothic preset where ambient is already dark;
+            // vibrant bounce + crisp corner occlusion in sunlit Diorama preset.
+            if (desc.visualPreset == HD2D_VISUAL_PRESET_GOTHIC_CHIAROSCURO)
+            {
+                aoGiCfg.aoStrength = 0.72f;
+                aoGiCfg.giStrength = 0.85f;
+            }
+            aoGiOk = s_hd2d.dioramaAoGi.Execute(
+                tbDevice,
+                cmdBuf,
+                s_hd2d.dioramaGBuffer,
+                fbInfo.colorTexture,
+                s_hd2d.tierBFrameCam,
+                s_hd2d.tierBWorldDepthRef,
+                aoGiCfg);
+        }
+        if (tbDevice != nullptr &&
+            s_hd2d.deferredPbr.Execute(
+                tbDevice,
+                cmdBuf,
+                s_hd2d.dioramaGBuffer,
+                s_hd2d.tierBShadowsOk ? &s_hd2d.shadowMapPass : nullptr,
+                s_hd2d.tierBFroxelOk ? &s_hd2d.froxelFog : nullptr,
+                s_hd2d.tierBFrameCam,
+                s_hd2d.tierBFramePbrCfg,
+                s_hd2d.tierBLitColorTex,
+                sceneW,
+                sceneH,
+                fbInfo.colorTexture,
+                aoGiOk ? &s_hd2d.dioramaAoGi : nullptr,
+                s_hd2d.tierBWorldDepthRef))
+        {
+            if (s_hd2d.tierBParticlesSimOk && s_hd2d.gpuParticles.IsAllocated() &&
+                s_hd2d.dioramaGBuffer.GetDepth() != nullptr)
+            {
+                SDL_GPUColorTargetInfo pColor = {};
+                pColor.texture = s_hd2d.tierBLitColorTex;
+                pColor.load_op = SDL_GPU_LOADOP_LOAD;
+                pColor.store_op = SDL_GPU_STOREOP_STORE;
+                pColor.cycle = false;
+
+                SDL_GPUDepthStencilTargetInfo pDepth =
+                    s_hd2d.dioramaGBuffer.MakeDepthTarget(false);
+                SDL_GPURenderPass *pPass = SDL_BeginGPURenderPass(cmdBuf, &pColor, 1u, &pDepth);
+                if (pPass != nullptr)
+                {
+                    const SDL_GPUViewport pVp = { 0.0f, 0.0f, float(sceneW), float(sceneH), 0.0f,
+                                                  1.0f };
+                    const SDL_Rect pSc = { 0, 0, int(sceneW), int(sceneH) };
+                    SDL_SetGPUViewport(pPass, &pVp);
+                    SDL_SetGPUScissor(pPass, &pSc);
+                    s_hd2d.gpuParticles.Render(
+                        pPass, cmdBuf, s_hd2d.tierBFrameCam, sceneW, sceneH, nullptr, nullptr);
+                    SDL_EndGPURenderPass(pPass);
+                }
+            }
+
+            postInputTex = s_hd2d.tierBLitColorTex;
+            isLinearLit = true;
+            tierBPbrLit = true;
+            hasLightmap = false;
+            lmTex = whiteTex;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 1. MOD-011 + MOD-028: DoF / Atmospheric Depth Haze / Dynamic Horizon Fog
@@ -3789,11 +4232,11 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
             (fogEndTiles > 4.5f) ? (fogEndTiles - 4.5f) : (fogEndTiles * 0.75f);
         dofParams.focus_y = focusV;
         dofParams.has_lightmap = hasLightmap ? 1 : 0;
-        dofParams.scene_is_linear = 0;
+        dofParams.scene_is_linear = isLinearLit ? 1 : 0;
 
         DofLitHazeUniforms dhU = {};
         dhU.uFlags[0] = hasLightmap ? 1.0f : 0.0f;
-        dhU.uFlags[1] = 0.0f;
+        dhU.uFlags[1] = isLinearLit ? 1.0f : 0.0f;
         dhU.uFlags[2] = dofParams.focus_y;
         dhU.uFlags[3] = dofParams.haze_strength;
         dhU.uViewportTiles[0] = orthoSpanX;
@@ -3914,8 +4357,25 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
     // -----------------------------------------------------------------------
     // 2. MOD-009: 5-Level Karis/Jimenez Downsample + 3x3 Tent Additive Upsample
     // -----------------------------------------------------------------------
-    const hd2d_tonemap_params_t tmParams = hd2d_tonemap_default_params(
+    hd2d_tonemap_params_t tmParams = hd2d_tonemap_default_params(
         desc.visualPreset, ghostAmount, hasLightmap ? 1 : 0, ghostOrDeath ? 1 : 0);
+    if (tierBPbrLit && !ghostOrDeath)
+    {
+        // Calibrate Tier B linear PBR exposure & Karis bloom threshold so sunlit highlights
+        // sparkle cleanly, cool shadows stay legible, and ONLY genuine HDR emissives bloom.
+        tmParams.bloom_threshold = 1.22f;
+        tmParams.bloom_soft_knee = 0.22f;
+        if (desc.visualPreset == HD2D_VISUAL_PRESET_GOTHIC_CHIAROSCURO)
+        {
+            tmParams.exposure = 0.86f;
+            tmParams.bloom_intensity = 0.20f;
+        }
+        else
+        {
+            tmParams.exposure = 0.94f;
+            tmParams.bloom_intensity = 0.24f;
+        }
+    }
     const bool runBloom = (!ghostOrDeath && tmParams.bloom_intensity > 0.0001f && s_hd2d.bloomMipCount > 0);
     SDL_GPUTexture *bloomTex = whiteTex;
 
@@ -4055,6 +4515,17 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
         !hd2d_upscale_is_passthrough(int(sceneW), int(sceneH), dstW, dstH) &&
         (s_hd2d.upscaleSrcTex != nullptr);
 
+    s_hd2d.lastCompositeSrcW = sceneW;
+    s_hd2d.lastCompositeSrcH = sceneH;
+    s_hd2d.lastCompositeDstW = uint32_t(dstW);
+    s_hd2d.lastCompositeDstH = uint32_t(dstH);
+
+    const int activeTier = HD2DGpuPipelines_GetActiveRendererTier();
+    const int activeUpMode = HD2DGpuPipelines_GetActiveUpscalerMode();
+    const UpscalerResolutionResult upRes =
+        ResolveEffectiveUpscaler(activeTier, activeUpMode, true);
+    SDL_GPUDevice *device = RenderGPUDevice_GetDevice();
+
     if (needsUpscale)
     {
         // Tonemap into RGBA8 upscale source at logical scene resolution
@@ -4075,17 +4546,11 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
             sizeof(tmU));
 
         // Optional Phase 6 Tier B custom upscaler hook seam.
-        // Note (ADR-006 §2.3 / RSK-12 / Minor #1): Tier B's built-in pure-SDL_GPU Compute
-        // FSR 1.0 (Pre-EASU AA + EASU + Conservative RCAS) runs strictly in Stage 8 on the
-        // HDR 3D PBR diorama background BEFORE un-jittered upright 2D sprites are composited.
-        // Final swapchain presentation preserves razor-sharp upright 2D sprites via the crisp
-        // pixel-art upscaler (Sharp-Bilinear / MMpx / Nearest) without running a second FXAA+FSR
-        // pass over upright sprites.
         bool handledByTierB = false;
         if (s_hd2d.tierBUpscalerHook != nullptr)
         {
             HD2DTierBFrameContext tbCtx = {};
-            tbCtx.device = RenderGPUDevice_GetDevice();
+            tbCtx.device = device;
             tbCtx.cmdBuf = cmdBuf;
             tbCtx.sceneColor = fbInfo.colorTexture;
             tbCtx.sceneDepthStencil = fbInfo.depthStencilTexture;
@@ -4102,8 +4567,8 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
             tbCtx.particleCompute = &s_hd2d.gpuParticles;
             tbCtx.upscaler = s_hd2d.tierBHdrUpscaler.get();
             tbCtx.litDioramaColor = s_hd2d.tierBActiveCompositeTex;
-            tbCtx.rendererTier = HD2DGpuPipelines_GetActiveRendererTier();
-            tbCtx.upscalerMode = HD2DGpuPipelines_GetActiveUpscalerMode();
+            tbCtx.rendererTier = activeTier;
+            tbCtx.upscalerMode = activeUpMode;
             tbCtx.historyResetFlags = s_hd2d.motionPass.GetHistoryResetFlags();
             handledByTierB = s_hd2d.tierBUpscalerHook(
                 tbCtx,
@@ -4116,28 +4581,120 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
                 uint32_t(dstW),
                 uint32_t(dstH),
                 s_hd2d.tierBUpscalerUserData);
+            if (handledByTierB)
+            {
+                s_hd2d.lastCompositeUpscalerLabel = "Tier B Custom Hook";
+            }
+        }
+
+        // Built-in Tier B spatial Compute FSR 1.0 (Pre-EASU AA + 12-tap directional EASU +
+        // conservative RCAS) when upscaling logical 1x scene -> physical HiDPI output (e.g. 2x Retina).
+        if (!handledByTierB && activeTier == kDioramaRendererTierB_Diorama &&
+            upRes.usesTierBComputeUpscaler && device != nullptr)
+        {
+            if (!s_hd2d.tierBPostFsrUpscaler)
+            {
+                s_hd2d.tierBPostFsrUpscaler = CreateUpscaler(UpscalerBackendKind::FSR1);
+                if (s_hd2d.tierBPostFsrUpscaler)
+                {
+                    s_hd2d.tierBPostFsrUpscaler->Init(device);
+                }
+            }
+            if (s_hd2d.tierBPostFsrUpscaler)
+            {
+                UpscalerDispatchDesc postFsrDesc;
+                postFsrDesc.inputColor = s_hd2d.upscaleSrcTex;
+                postFsrDesc.outputColor = nullptr;
+                postFsrDesc.inputWidth = sceneW;
+                postFsrDesc.inputHeight = sceneH;
+                postFsrDesc.outputWidth = uint32_t(dstW);
+                postFsrDesc.outputHeight = uint32_t(dstH);
+                postFsrDesc.sharpness = kFsr1MaxConservativeRcasSharpness;
+                postFsrDesc.enablePreEasuAA = true; // ADR-006 §3 #1 pre-EASU spatial AA
+                postFsrDesc.enableRcas = true;
+                postFsrDesc.inputIsHdrLinear = false;
+                postFsrDesc.unJitteredPostUpscaleSprites = true;
+
+                if (s_hd2d.tierBPostFsrUpscaler->Execute(device, cmdBuf, postFsrDesc) &&
+                    s_hd2d.tierBPostFsrUpscaler->GetOutputTexture() != nullptr)
+                {
+                    UpscaleUniforms copyU = {};
+                    copyU.uSrcAndEq[0] = float(dstW);
+                    copyU.uSrcAndEq[1] = float(dstH);
+                    copyU.uSrcAndEq[2] = 0.0f;
+                    copyU.uDstRect[0] = float(dstX);
+                    copyU.uDstRect[1] = float(dstY);
+                    copyU.uDstRect[2] = float(dstW);
+                    copyU.uDstRect[3] = float(dstH);
+
+                    const SDL_GPUTextureSamplerBinding fsrBinding = {
+                        s_hd2d.tierBPostFsrUpscaler->GetOutputTexture(),
+                        nearestSampler,
+                    };
+                    RunFullscreenPass(
+                        cmdBuf,
+                        swapchainTex,
+                        swapchainDS,
+                        clearSwapchainNow,
+                        !clearSwapchainNow,
+                        uint32_t(dstX),
+                        uint32_t(dstY),
+                        uint32_t(dstW),
+                        uint32_t(dstH),
+                        s_hd2d.pipUpscaleNearest,
+                        &fsrBinding,
+                        1,
+                        &copyU,
+                        sizeof(copyU));
+                    handledByTierB = true;
+                    s_hd2d.lastCompositeUpscalerLabel = "FSR 1.0 (Pre-AA + EASU + RCAS)";
+                }
+            }
+        }
+        else if (s_hd2d.tierBPostFsrUpscaler &&
+                 s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes() > 0ull && device != nullptr)
+        {
+            s_hd2d.tierBPostFsrUpscaler->ReleaseResources(device);
         }
 
         if (!handledByTierB)
         {
-            const int filter = hd2d_upscale_sanitize_filter(ctx.upscaleFilter);
+            int filter = hd2d_upscale_sanitize_filter(ctx.upscaleFilter);
+            if (activeTier == kDioramaRendererTierB_Diorama)
+            {
+                if (activeUpMode == kUpscalerConfigMode_Off)
+                {
+                    filter = HD2D_UPSCALE_NEAREST;
+                }
+                else if (activeUpMode == kUpscalerConfigMode_MMpx)
+                {
+                    filter = HD2D_UPSCALE_MMPX;
+                }
+            }
+
             SDL_GPUGraphicsPipeline *upPip = s_hd2d.pipUpscaleSharpBilinear;
             SDL_GPUSampler *upSamp = linearSampler;
+            s_hd2d.lastCompositeUpscalerLabel = "Sharp-Bilinear";
             if (filter == HD2D_UPSCALE_NEAREST)
             {
                 upPip = s_hd2d.pipUpscaleNearest;
                 upSamp = nearestSampler;
+                s_hd2d.lastCompositeUpscalerLabel =
+                    (activeTier == kDioramaRendererTierB_Diorama) ? "Off (Nearest 2x)" : "Classic (Nearest)";
             }
             else if (filter == HD2D_UPSCALE_MMPX)
             {
                 upPip = s_hd2d.pipUpscaleMmpx;
                 upSamp = nearestSampler;
+                s_hd2d.lastCompositeUpscalerLabel = "MMpx (Pixel-Art Edge)";
             }
 
             UpscaleUniforms upU = {};
             upU.uSrcAndEq[0] = float(sceneW);
             upU.uSrcAndEq[1] = float(sceneH);
-            upU.uSrcAndEq[2] = 0.015f; // MMpx equality tolerance
+            // Perceptual sRGB tolerance (~11.5/255) so MMpx diagonal edge reconstruction fires
+            // cleanly on shaded UO art + post-tonemap lighting/haze/vignette gradients.
+            upU.uSrcAndEq[2] = 0.045f;
             upU.uDstRect[0] = float(dstX);
             upU.uDstRect[1] = float(dstY);
             upU.uDstRect[2] = float(dstW);
@@ -4163,22 +4720,139 @@ void HD2DGpuPipelines_ExecutePostAndComposite(
     }
     else
     {
-        // 1:1 passthrough: tonemap directly into swapchain
-        RunFullscreenPass(
-            cmdBuf,
-            swapchainTex,
-            swapchainDS,
-            clearSwapchainNow,
-            !clearSwapchainNow,
-            uint32_t(dstX),
-            uint32_t(dstY),
+        bool handled1to1Fsr = false;
+        if (activeTier == kDioramaRendererTierB_Diorama && upRes.usesTierBComputeUpscaler &&
+            s_hd2d.upscaleSrcTex != nullptr && device != nullptr)
+        {
+            // Tonemap to RGBA8 at 1:1 logical resolution and apply FSR 1.0 Native AA + RCAS fast path.
+            RunFullscreenPass(
+                cmdBuf,
+                s_hd2d.upscaleSrcTex,
+                nullptr,
+                false,
+                false,
+                0,
+                0,
+                sceneW,
+                sceneH,
+                s_hd2d.pipTonemapToLdr,
+                tmSamplers,
+                3,
+                &tmU,
+                sizeof(tmU));
+
+            if (!s_hd2d.tierBPostFsrUpscaler)
+            {
+                s_hd2d.tierBPostFsrUpscaler = CreateUpscaler(UpscalerBackendKind::FSR1);
+                if (s_hd2d.tierBPostFsrUpscaler)
+                {
+                    s_hd2d.tierBPostFsrUpscaler->Init(device);
+                }
+            }
+            if (s_hd2d.tierBPostFsrUpscaler)
+            {
+                UpscalerDispatchDesc postFsrDesc;
+                postFsrDesc.inputColor = s_hd2d.upscaleSrcTex;
+                postFsrDesc.outputColor = nullptr;
+                postFsrDesc.inputWidth = sceneW;
+                postFsrDesc.inputHeight = sceneH;
+                postFsrDesc.outputWidth = sceneW;
+                postFsrDesc.outputHeight = sceneH;
+                postFsrDesc.sharpness = kFsr1MaxConservativeRcasSharpness;
+                postFsrDesc.enablePreEasuAA = true;
+                postFsrDesc.enableRcas = true;
+                postFsrDesc.inputIsHdrLinear = false;
+                postFsrDesc.unJitteredPostUpscaleSprites = true;
+
+                if (s_hd2d.tierBPostFsrUpscaler->Execute(device, cmdBuf, postFsrDesc) &&
+                    s_hd2d.tierBPostFsrUpscaler->GetOutputTexture() != nullptr)
+                {
+                    UpscaleUniforms copyU = {};
+                    copyU.uSrcAndEq[0] = float(sceneW);
+                    copyU.uSrcAndEq[1] = float(sceneH);
+                    copyU.uSrcAndEq[2] = 0.0f;
+                    copyU.uDstRect[0] = float(dstX);
+                    copyU.uDstRect[1] = float(dstY);
+                    copyU.uDstRect[2] = float(dstW);
+                    copyU.uDstRect[3] = float(dstH);
+
+                    const SDL_GPUTextureSamplerBinding fsrBinding = {
+                        s_hd2d.tierBPostFsrUpscaler->GetOutputTexture(),
+                        nearestSampler,
+                    };
+                    RunFullscreenPass(
+                        cmdBuf,
+                        swapchainTex,
+                        swapchainDS,
+                        clearSwapchainNow,
+                        !clearSwapchainNow,
+                        uint32_t(dstX),
+                        uint32_t(dstY),
+                        uint32_t(dstW),
+                        uint32_t(dstH),
+                        s_hd2d.pipUpscaleNearest,
+                        &fsrBinding,
+                        1,
+                        &copyU,
+                        sizeof(copyU));
+                    handled1to1Fsr = true;
+                    s_hd2d.lastCompositeUpscalerLabel = "FSR 1.0 (Native AA + RCAS)";
+                }
+            }
+        }
+
+        if (!handled1to1Fsr)
+        {
+            if (s_hd2d.tierBPostFsrUpscaler &&
+                s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes() > 0ull && device != nullptr)
+            {
+                s_hd2d.tierBPostFsrUpscaler->ReleaseResources(device);
+            }
+            s_hd2d.lastCompositeUpscalerLabel =
+                (activeTier == kDioramaRendererTierB_Diorama &&
+                 activeUpMode == kUpscalerConfigMode_Off)
+                    ? "Off (1:1 Native)"
+                    : "1:1 Native (No Upscale)";
+
+            // 1:1 passthrough: tonemap directly into swapchain
+            RunFullscreenPass(
+                cmdBuf,
+                swapchainTex,
+                swapchainDS,
+                clearSwapchainNow,
+                !clearSwapchainNow,
+                uint32_t(dstX),
+                uint32_t(dstY),
+                uint32_t(dstW),
+                uint32_t(dstH),
+                s_hd2d.pipTonemapToSwapchain,
+                tmSamplers,
+                3,
+                &tmU,
+                sizeof(tmU));
+        }
+    }
+
+    if (s_hd2d.warmedUp && activeTier == kDioramaRendererTierB_Diorama &&
+        (s_hd2d.lastLoggedTierBUpscalerMode != activeUpMode ||
+         s_hd2d.lastLoggedTierBUpscalerLabel != s_hd2d.lastCompositeUpscalerLabel))
+    {
+        s_hd2d.lastLoggedTierBUpscalerMode = activeUpMode;
+        s_hd2d.lastLoggedTierBUpscalerLabel = s_hd2d.lastCompositeUpscalerLabel;
+        const uint64_t fsrBytes =
+            (s_hd2d.tierBHdrUpscaler ? s_hd2d.tierBHdrUpscaler->GetAllocatedBytes() : 0ull) +
+            (s_hd2d.tierBPostFsrUpscaler ? s_hd2d.tierBPostFsrUpscaler->GetAllocatedBytes() : 0ull);
+        Info(
+            Renderer,
+            "MOD-043 Tier B Upscaler active: mode=%d (%s) pass=%s %ux%u->%ux%u fsrVram=%.2f MB",
+            activeUpMode,
+            upRes.effectiveName,
+            s_hd2d.lastCompositeUpscalerLabel ? s_hd2d.lastCompositeUpscalerLabel : "unknown",
+            sceneW,
+            sceneH,
             uint32_t(dstW),
             uint32_t(dstH),
-            s_hd2d.pipTonemapToSwapchain,
-            tmSamplers,
-            3,
-            &tmU,
-            sizeof(tmU));
+            double(fsrBytes) / (1000.0 * 1000.0));
     }
 
     if (clearSwapchainNow)

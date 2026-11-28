@@ -432,11 +432,11 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
         lastChange = change;
     });
 
-    // 1. Hello requesting Cap_DynamicViewRange (0x1FF) + 26 tiles -> Welcome grants 26 tiles.
+    // 1. Hello requesting Cap_ClientDynamicMask (0x3FF) + 26 tiles -> Welcome grants 26 tiles.
     EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDynamicMask, 26u));
     const uint8_t expectedHello[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x01u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0xFFu, 0x1Au
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x1Au
     };
     EXPECT_TRUE(sentFrames.size() == 1u);
     EXPECT_TRUE(BytesEqual(sentFrames[0], expectedHello, sizeof(expectedHello)));
@@ -444,21 +444,23 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
     // Oversized server Welcome (40 tiles) clamps cleanly to MaxDynamicViewRange (28).
     const uint8_t welcomeOversized[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0xFFu, 0x28u
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x28u
     };
     EXPECT_TRUE(proto.HandlePacket(welcomeOversized, sizeof(welcomeOversized)));
     EXPECT_TRUE(proto.IsNegotiated());
     EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
+    EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
     EXPECT_TRUE(proto.MaxViewRange() == ModernProtocol::MaxDynamicViewRange);
     EXPECT_TRUE(capsChangedCount == 0);
 
     // 2. Mid-session revocation of Cap_DynamicViewRange clamps MaxViewRange back to 18 and notifies listeners.
     const uint8_t revokeDynamic[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x1Cu
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x1Cu
     };
     EXPECT_TRUE(proto.HandlePacket(revokeDynamic, sizeof(revokeDynamic)));
     EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
+    EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
     EXPECT_TRUE(proto.MaxViewRange() == ModernProtocol::DefaultViewRange);
     EXPECT_TRUE(capsChangedCount == 1);
     EXPECT_TRUE(lastChange.RevokedCapFlags == ModernProtocol::Cap_DynamicViewRange);
@@ -473,20 +475,93 @@ void TestDynamicViewRangeWelcomeClampRevocationAndReset()
     EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDynamicMask, 26u));
     const uint8_t welcome26[16] = {
         0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
-        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0xFFu, 0x1Au
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x1Au
     };
     EXPECT_TRUE(proto.HandlePacket(welcome26, sizeof(welcome26)));
     EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
+    EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
     EXPECT_TRUE(proto.MaxViewRange() == 26u);
 
     proto.Reset();
     EXPECT_TRUE(!proto.IsNegotiated());
     EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
+    EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
     EXPECT_TRUE(proto.MaxViewRange() == ModernProtocol::DefaultViewRange);
     EXPECT_TRUE(capsChangedCount == 3);
     EXPECT_TRUE(lastChange.PreviousCapFlags == ModernProtocol::Cap_ClientDynamicMask);
     EXPECT_TRUE(lastChange.EnabledCapFlags == 0ULL);
     EXPECT_TRUE(lastChange.MaxViewRange == ModernProtocol::DefaultViewRange);
+}
+
+void TestSilentInventorySyncNegotiationAndWireFrames()
+{
+    ModernProtocol::Dispatcher proto;
+    std::vector<std::vector<uint8_t>> sentFrames;
+    proto.SetSendCallback([&sentFrames](const uint8_t *data, size_t len) -> bool {
+        sentFrames.emplace_back(data, data + len);
+        return true;
+    });
+
+    // Constant bitmask and opcode parity with ModernUO (#456).
+    EXPECT_TRUE(ModernProtocol::Cap_SilentInventorySync == (1ULL << 9));
+    EXPECT_TRUE(ModernProtocol::Cap_SilentInventorySync == 0x0000000000000200ULL);
+    EXPECT_TRUE(ModernProtocol::Cap_ClientDefaultMask == 0x00000000000002FFULL);
+    EXPECT_TRUE(ModernProtocol::Cap_KnownMask == 0x00000000000003FFULL);
+    EXPECT_TRUE(ModernProtocol::Cap_ClientDynamicMask == 0x00000000000003FFULL);
+    EXPECT_TRUE(ModernProtocol::Op_InventorySync == 0x0Bu);
+    EXPECT_TRUE(ModernProtocol::InventorySyncPayloadBytes == 4u);
+
+    // Must NOT transmit before negotiation (100% vanilla-server safe).
+    EXPECT_TRUE(!proto.SendInventorySyncRequest(0u));
+    EXPECT_TRUE(sentFrames.empty());
+
+    // Hello with default mask advertises bit 9 (0x02FF) without bit 8.
+    EXPECT_TRUE(proto.SendHello(ModernProtocol::Cap_ClientDefaultMask, 18u));
+    const uint8_t expectedHello[16] = {
+        0xF0u, 0x00u, 0x10u, 0xB0u, 0x01u, 0x00u, 0x01u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x12u
+    };
+    EXPECT_TRUE(sentFrames.size() == 1u);
+    EXPECT_TRUE(BytesEqual(sentFrames[0], expectedHello, sizeof(expectedHello)));
+
+    // Still blocked before Welcome arrives.
+    EXPECT_TRUE(!proto.SendInventorySyncRequest(0u));
+    EXPECT_TRUE(sentFrames.size() == 1u);
+
+    // Server Welcome grants Cap_SilentInventorySync (0x02FF).
+    const uint8_t welcomeWithSync[16] = {
+        0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x12u
+    };
+    EXPECT_TRUE(proto.HandlePacket(welcomeWithSync, sizeof(welcomeWithSync)));
+    EXPECT_TRUE(proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
+    EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_DynamicViewRange));
+
+    // Exact 9-byte C -> S frame for full backpack sync (containerSerial == 0).
+    EXPECT_TRUE(proto.SendInventorySyncRequest());
+    EXPECT_TRUE(sentFrames.size() == 2u);
+    const uint8_t expectedFullSync[9] = {
+        0xF0u, 0x00u, 0x09u, 0xB0u, 0x0Bu, 0x00u, 0x00u, 0x00u, 0x00u
+    };
+    EXPECT_TRUE(BytesEqual(sentFrames[1], expectedFullSync, sizeof(expectedFullSync)));
+
+    // Exact 9-byte C -> S frame for targeted sub-bag sync (containerSerial == 0x40001234).
+    EXPECT_TRUE(proto.SendInventorySyncRequest(0x40001234u));
+    EXPECT_TRUE(sentFrames.size() == 3u);
+    const uint8_t expectedSubBagSync[9] = {
+        0xF0u, 0x00u, 0x09u, 0xB0u, 0x0Bu, 0x40u, 0x00u, 0x12u, 0x34u
+    };
+    EXPECT_TRUE(BytesEqual(sentFrames[2], expectedSubBagSync, sizeof(expectedSubBagSync)));
+
+    // Revoking Cap_SilentInventorySync mid-session immediately blocks further requests.
+    const uint8_t revokeSync[16] = {
+        0xF0u, 0x00u, 0x10u, 0xB0u, 0x02u, 0x00u, 0x01u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x12u
+    };
+    EXPECT_TRUE(proto.HandlePacket(revokeSync, sizeof(revokeSync)));
+    EXPECT_TRUE(!proto.HasCap(ModernProtocol::Cap_SilentInventorySync));
+    EXPECT_TRUE(!proto.SendInventorySyncRequest(0u));
+    EXPECT_TRUE(sentFrames.size() == 3u);
 }
 
 } // namespace
@@ -503,6 +578,7 @@ int main()
     TestWelcomeIntersectsRequestedCaps();
     TestReentrantUnregisterAndResetDuringDispatch();
     TestDynamicViewRangeWelcomeClampRevocationAndReset();
+    TestSilentInventorySyncNegotiationAndWireFrames();
 
     if (g_Failures != 0)
     {

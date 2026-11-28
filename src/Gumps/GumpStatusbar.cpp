@@ -378,13 +378,22 @@ void CGumpStatusbar::InitToolTip()
     }
     if (id == ID_GSB_SUPPLIES_RECOUNT)
     {
-        g_ToolTip.Set(
-            m_Supplies.Recounting
-                ? L"Stop opening backpack bags."
-                : (m_Supplies.SkipPouches
-                      ? L"Open unopened backpack bags to sync counts. Pouches are skipped for safety."
-                      : L"Open unopened backpack bags to sync counts."),
-            190);
+        if (m_Supplies.SilentSync)
+        {
+            g_ToolTip.Set(
+                L"Silently refresh supply counts across your backpack and all nested bags without opening bag windows.",
+                200);
+        }
+        else
+        {
+            g_ToolTip.Set(
+                m_Supplies.Recounting
+                    ? L"Stop opening backpack bags."
+                    : (m_Supplies.SkipPouches
+                          ? L"Open unopened backpack bags to sync counts. Pouches are skipped for safety."
+                          : L"Open unopened backpack bags to sync counts."),
+                190);
+        }
         return;
     }
     if (id == ID_GSB_SUPPLIES_COVERAGE)
@@ -400,22 +409,35 @@ void CGumpStatusbar::InitToolTip()
         else if (m_Supplies.Coverage == xuoassist::SuppliesCoverage::Complete)
         {
             g_ToolTip.Set(
-                m_Supplies.AutoRecount
-                    ? L"Counts stay in sync automatically across your backpack and opened bags."
-                    : L"Counts include your backpack and opened bags.",
-                190);
+                (m_Supplies.SilentSync || m_Supplies.AutoRecount)
+                    ? L"Counts stay in sync automatically across your backpack and all nested bags."
+                    : L"Counts include your backpack and all synced bags.",
+                200);
         }
         else if (m_Supplies.Coverage == xuoassist::SuppliesCoverage::Partial)
         {
-            g_ToolTip.Set(
-                m_Supplies.SkipPouches
-                    ? L"Some unopened bags are not counted yet (pouches are skipped for safety). Use Recount to check safe bags."
-                    : L"Some unopened bags are not counted yet. Use Recount to check them.",
-                190);
+            if (m_Supplies.SilentSync)
+            {
+                g_ToolTip.Set(
+                    L"Some nested containers are not synced yet (locked or trapped containers are skipped for safety). Use Resync to refresh.",
+                    200);
+            }
+            else
+            {
+                g_ToolTip.Set(
+                    m_Supplies.SkipPouches
+                        ? L"Some unopened bags are not counted yet (pouches are skipped for safety). Use Recount to check safe bags."
+                        : L"Some unopened bags are not counted yet. Use Recount to check them.",
+                    190);
+            }
         }
         else
         {
-            g_ToolTip.Set(L"Open your backpack or use Recount to sync supply counts.", 190);
+            g_ToolTip.Set(
+                m_Supplies.SilentSync
+                    ? L"Waiting for silent backpack sync. Click Resync to refresh supply counts."
+                    : L"Open your backpack or use Recount to sync supply counts.",
+                190);
         }
         return;
     }
@@ -1076,14 +1098,16 @@ void CGumpStatusbar::AddSupplies(int x, int y, int width)
     const int coverageLeft = Padding + ToggleWidth + 6;
     const int coverageWidth = countersLeft - coverageLeft - 4;
 
-    const char *coverage = m_Supplies.AutoRecount ? "Backpack (auto)" : "Backpack";
+    const char *coverage = m_Supplies.SilentSync
+        ? "Backpack (live)"
+        : (m_Supplies.AutoRecount ? "Backpack (auto)" : "Backpack");
     if (m_Supplies.Recounting)
     {
         coverage = m_Supplies.AutoRecount ? "Auto-syncing..." : "Recounting...";
     }
     else if (m_Supplies.Coverage == xuoassist::SuppliesCoverage::Unknown)
     {
-        coverage = "Counts unknown";
+        coverage = m_Supplies.SilentSync ? "Syncing..." : "Counts unknown";
     }
     else if (m_Supplies.Coverage == xuoassist::SuppliesCoverage::Partial)
     {
@@ -1102,7 +1126,9 @@ void CGumpStatusbar::AddSupplies(int x, int y, int width)
         y + 7,
         countersWidth);
 
-    const char *recount = m_Supplies.Recounting ? "Cancel" : "Recount";
+    const char *recount = m_Supplies.SilentSync
+        ? (compactHeader ? "Sync" : "Resync")
+        : (m_Supplies.Recounting ? "Cancel" : "Recount");
     if (m_Supplies.CanRecount || m_Supplies.Recounting)
     {
         addControl(ID_GSB_SUPPLIES_RECOUNT, recount, recountLeft, y + 7, recountWidth);

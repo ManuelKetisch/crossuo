@@ -32,6 +32,15 @@ static inline float3 sanitize_ldr(float3 c)
         sanitize_comp(c.z, 0.0f, 1.0f));
 }
 
+// Decode sceneFb values where LDR [0, 1] is sRGB-encoded and values > 1.0 carry already-linear
+// HDR emissive radiance, avoiding pow(>1.0, 2.2) nuclear blowouts in Tier A.
+static inline float3 decode_scene_hdr(float3 raw)
+{
+    float3 ldr = pow(min(raw, float3(1.0f)), float3(2.2f));
+    float3 hdrExcess = max(raw - float3(1.0f), float3(0.0f));
+    return ldr + hdrExcess;
+}
+
 // ===========================================================================
 // Shared Fullscreen Triangle Vertex Shader (Metal top-left UV=(0,0) at NDC (-1,+1))
 // ===========================================================================
@@ -72,7 +81,7 @@ fragment float4 fs_dof_lit_haze(
     sampler sLightmap [[sampler(1)]])
 {
     float3 raw = sanitize_hdr(uSceneTex.sample(sScene, in.uv).rgb);
-    float3 lin = (u.uFlags.y > 0.5f) ? raw : pow(min(raw, float3(256.0f)), float3(2.2f));
+    float3 lin = (u.uFlags.y > 0.5f) ? raw : decode_scene_hdr(raw);
     if (u.uFlags.x > 0.5f)
     {
         float3 lm = clamp(sanitize_hdr(uLightmapTex.sample(sLightmap, in.uv).rgb), float3(0.0f), float3(64.0f));
@@ -175,7 +184,7 @@ static inline float3 sample_lit_hdr(
     float hasLightmap)
 {
     float3 raw = sanitize_hdr(uSceneTex.sample(sScene, uv).rgb);
-    float3 lin = (sceneIsLinear > 0.5f) ? raw : pow(min(raw, float3(256.0f)), float3(2.2f));
+    float3 lin = (sceneIsLinear > 0.5f) ? raw : decode_scene_hdr(raw);
     if (hasLightmap > 0.5f)
     {
         float3 lm = clamp(sanitize_hdr(uLightmapTex.sample(sLightmap, uv).rgb), float3(0.0f), float3(64.0f));
@@ -325,7 +334,7 @@ fragment float4 fs_tonemap_composite(
     sampler sBloom [[sampler(2)]])
 {
     float3 raw = sanitize_hdr(uSceneTex.sample(sScene, in.uv).rgb);
-    float3 linearLit = (u.uCompositeFlags.w > 0.5f) ? raw : pow(min(raw, float3(256.0f)), float3(2.2f));
+    float3 linearLit = (u.uCompositeFlags.w > 0.5f) ? raw : decode_scene_hdr(raw);
     if (u.uCompositeFlags.x > 0.5f)
     {
         float3 lm = clamp(sanitize_hdr(uLightmapTex.sample(sLightmap, in.uv).rgb), float3(0.0f), float3(64.0f));
@@ -363,10 +372,10 @@ fragment float4 fs_tonemap_composite(
         // HD2D_Diorama (Octopath Traveler II / Final Fantasy Resonance)
         float luma = dot(mapped, float3(0.2126f, 0.7152f, 0.0722f));
         graded = mix(float3(luma), mapped, u.uGradeParams.y);
-        float hiMask = smoothstep(0.30f, 0.92f, luma);
-        float shMask = smoothstep(0.002f, 0.03f, luma) * (1.0f - smoothstep(0.05f, 0.35f, luma));
+        float hiMask = smoothstep(0.32f, 0.92f, luma);
+        float shMask = smoothstep(0.002f, 0.03f, luma) * (1.0f - smoothstep(0.06f, 0.36f, luma));
         float3 warmGain = mix(float3(1.0f), float3(1.06f, 1.01f, 0.93f), hiMask);
-        graded = graded * warmGain + float3(0.003f, 0.005f, 0.012f) * shMask;
+        graded = graded * warmGain + float3(0.004f, 0.007f, 0.016f) * shMask;
     }
 
     float2 centered = in.uv * 2.0f - 1.0f;
@@ -417,11 +426,15 @@ fragment float4 fs_upscale_sharp_bilinear(
     float2 safeSrc = max(u.uSrcAndEq.xy, float2(1.0f));
     float2 safeDst = max(u.uDstRect.zw, float2(1.0f));
     float2 scale = max(safeDst / safeSrc, float2(1.0f));
+    // Soften the texel-edge transition width slightly (0.70x) so exact 2x Retina
+    // gains gentle anti-aliased pixel borders instead of collapsing identically to Nearest,
+    // while keeping crisp pixel interiors and shimmer-free fractional zoom.
+    float2 sharpScale = max(scale * 0.70f, float2(1.0f));
     float2 texelPos = in.uv * safeSrc;
     float2 p = texelPos - float2(0.5f);
     float2 base = floor(p);
     float2 f = p - base;
-    float2 w = clamp((f - float2(0.5f)) * scale + float2(0.5f), float2(0.0f), float2(1.0f));
+    float2 w = clamp((f - float2(0.5f)) * sharpScale + float2(0.5f), float2(0.0f), float2(1.0f));
     float2 halfTexel = float2(0.5f) / safeSrc;
     float2 uv = clamp((base + float2(0.5f) + w) / safeSrc, halfTexel, float2(1.0f) - halfTexel);
     float3 col = sanitize_ldr(uSrcTex.sample(sSrc, uv).rgb);
@@ -475,6 +488,26 @@ static inline bool mmpx_none_eq4(float3 v, float3 a, float3 b, float3 c, float3 
     return !mmpx_eq(v, a, eps) && !mmpx_eq(v, b, eps) && !mmpx_eq(v, c, eps) && !mmpx_eq(v, d, eps);
 }
 
+static inline float mmpx_pbr_dist(float3 a, float3 b)
+{
+    float3 d = a - b;
+    float dl = dot(d, float3(0.299f, 0.587f, 0.114f));
+    return sqrt(dl * dl * 4.0f + dot(d, d));
+}
+
+static inline float3 mmpx_pbr_corner(float3 E, float3 X, float3 Y, float3 Opp1, float3 Opp2)
+{
+    float dXY = mmpx_pbr_dist(X, Y);
+    float dE = min(mmpx_pbr_dist(E, X), mmpx_pbr_dist(E, Y));
+    float dOpp = min(mmpx_pbr_dist(X, Opp1), mmpx_pbr_dist(Y, Opp2));
+    float denom = max(dE, 0.012f);
+    float dom = clamp((dE - dXY * 1.15f) / denom, 0.0f, 1.0f);
+    float opp = clamp((dOpp - dXY * 0.90f) / denom, 0.0f, 1.0f);
+    float w = dom * opp;
+    w = w * w * (3.0f - 2.0f * w);
+    return mix(E, 0.5f * (X + Y), w);
+}
+
 fragment float4 fs_upscale_mmpx(
     FullscreenVSOut in [[stage_in]],
     constant UpscaleUniforms &u [[buffer(0)]],
@@ -497,10 +530,11 @@ fragment float4 fs_upscale_mmpx(
     float3 F = mmpx_fetch(uSrcTex, c + int2( 1,  0), maxCoord);
     float3 H = mmpx_fetch(uSrcTex, c + int2( 0,  1), maxCoord);
 
-    float3 J = E;
-    float3 K = E;
-    float3 L = E;
-    float3 M = E;
+    // PBR-aware perceptual diagonal corner bevel reconstruction before classic exact MMpx rules.
+    float3 J = mmpx_pbr_corner(E, D, B, H, F);
+    float3 K = mmpx_pbr_corner(E, B, F, D, H);
+    float3 L = mmpx_pbr_corner(E, H, D, F, B);
+    float3 M = mmpx_pbr_corner(E, F, H, B, D);
 
     if (!(mmpx_eq(B, E, eps) && mmpx_eq(D, E, eps) && mmpx_eq(F, E, eps) && mmpx_eq(H, E, eps)))
     {

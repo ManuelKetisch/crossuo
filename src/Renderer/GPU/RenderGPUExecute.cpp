@@ -449,7 +449,24 @@ struct GPUDrawBatch
     uint32_t firstVertex = 0;
     uint32_t vertexCount = 0;
     uint32_t mergedQuads = 0;
+
+    // Fast-path merge & submission dedup generation tags
+    uint32_t vpVersion = 0;
+    uint32_t scissorVersion = 0;
+    uint32_t projVersion = 0;
+    uint32_t fragBaseVersion = 0;
+    uint32_t paletteVersion = 0;
+    uint32_t vUniformId = 0;
+    uint32_t fUniformId = 0;
+    bool isIdentityModel = true;
+    bool hasMaterialArrays = false;
 };
+
+static inline bool DrawModeUsesPalette(int drawMode)
+{
+    const int baseMode = (drawMode >= 100) ? (drawMode - 100) : drawMode;
+    return (baseMode == 1 || baseMode == 2 || baseMode == 3 || baseMode == 4 || baseMode == 7);
+}
 
 enum class GPUPassAction : uint8_t
 {
@@ -661,11 +678,39 @@ struct ReplayCursor
     bool scissorEnabled = false;
     SDL_Rect scissor = { 0, 0, 1, 1 };
 
+    // MOD-018: SmoothCamera sub-pixel offset staged via MOD018_Pass1bCamFrac for Pass 1b.
+    float pass1bCamFracX = 0.0f;
+    float pass1bCamFracY = 0.0f;
+
     // Cached palette in float4[32] form
     float palette4[32][4] = {};
 
     // Current open pass index (-1 if none)
     int currentPassIdx = -1;
+
+    // Monotonic state versions & caches so hot-path AppendDraw merges with pure
+    // integer compares instead of 736-byte memcpy+memcmp per sprite draw.
+    uint32_t vpVersion = 1u;
+    uint32_t scissorVersion = 1u;
+    uint32_t projVersion = 1u;
+    uint32_t fragBaseVersion = 1u;
+    uint32_t paletteVersion = 1u;
+    uint32_t nextUniformId = 1u;
+    uint32_t lastVUniformId = 0u;
+    uint32_t lastVProjVersion = 0u;
+    bool lastVIsIdentity = false;
+    uint32_t lastFUniformId = 0u;
+    uint32_t lastFFragBaseVersion = 0u;
+    uint32_t lastFPaletteVersion = 0u;
+    bool lastFHasMaterialArrays = false;
+
+    float cachedSun[3] = { -1.0f, -1.0f, 0.5f };
+    float cachedRim[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    bool sunRimDirty = true;
+
+    texture_handle_t cachedMatTexArray = RENDER_TEXTUREHANDLE_INVALID;
+    bool cachedMatHasArrays = false;
+    bool cachedMatValid = false;
 
     void RefreshTargetInfo()
     {
@@ -776,10 +821,14 @@ struct ReplayCursor
 
         state.viewportUniform[0] = viewport.x;
         state.viewportUniform[1] = viewport.y;
+        projVersion++;
+        vpVersion++;
+        fragBaseVersion++;
     }
 
     void UpdateScissor(bool enabled, int x, int y, uint32_t w, uint32_t h)
     {
+        scissorVersion++;
         scissorEnabled = enabled;
         state.scissor.enabled = enabled;
         state.scissor.x = x;
@@ -855,10 +904,13 @@ struct ReplayCursor
         return k;
     }
 
-    GPUFragmentUniforms BuildFragmentUniforms(bool hasMaterialArrays) const
+    void FillFragmentUniforms(
+        GPUFragmentUniforms &fu, bool hasMaterialArrays, bool usesPalette)
     {
-        GPUFragmentUniforms fu = {};
-        memcpy(fu.colors, palette4, sizeof(fu.colors));
+        if (usesPalette)
+        {
+            memcpy(fu.colors, palette4, sizeof(fu.colors));
+        }
         fu.viewport[0] = state.viewportUniform[0];
         fu.viewport[1] = state.viewportUniform[1];
         fu.alphaRef = state.alphaTest.alphaRef;
@@ -868,19 +920,41 @@ struct ReplayCursor
         fu.circleTransAndMode[2] = state.circleTrans[2];
         fu.circleTransAndMode[3] = float(state.currentDrawMode);
 
-        float sun[3] = { -1.0f, -1.0f, 0.5f };
-        float rim[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const bool inSceneFbo = (activeFb != RENDER_FRAMEBUFFER_INVALID && activeFb != 0u);
-        HD2DShadows_GetActiveDefaultUniforms(state.depth.enabled, inSceneFbo, sun, rim);
-        fu.sunDir[0] = sun[0];
-        fu.sunDir[1] = sun[1];
-        fu.sunDir[2] = sun[2];
+        if (sunRimDirty)
+        {
+            const bool inSceneFbo = (activeFb != RENDER_FRAMEBUFFER_INVALID && activeFb != 0u);
+            HD2DShadows_GetActiveDefaultUniforms(
+                state.depth.enabled, inSceneFbo, cachedSun, cachedRim);
+            sunRimDirty = false;
+        }
+        fu.sunDir[0] = cachedSun[0];
+        fu.sunDir[1] = cachedSun[1];
+        fu.sunDir[2] = cachedSun[2];
         fu.sunDir[3] = hasMaterialArrays ? 1.0f : 0.0f;
-        fu.rimLight[0] = rim[0];
-        fu.rimLight[1] = rim[1];
-        fu.rimLight[2] = rim[2];
-        fu.rimLight[3] = rim[3];
-        return fu;
+        fu.rimLight[0] = cachedRim[0];
+        fu.rimLight[1] = cachedRim[1];
+        fu.rimLight[2] = cachedRim[2];
+        fu.rimLight[3] = cachedRim[3];
+    }
+
+    bool CheckHasMaterialArrays(texture_handle_t texArray)
+    {
+        if (s_exec.worldSamplerCount < 4u)
+        {
+            return false;
+        }
+        if (cachedMatValid && cachedMatTexArray == texArray)
+        {
+            return cachedMatHasArrays;
+        }
+        texture_handle_t normArr = RENDER_TEXTUREHANDLE_INVALID;
+        texture_handle_t emisArr = RENDER_TEXTUREHANDLE_INVALID;
+        RenderGPUDevice_GetPairedMaterialArrays(texArray, normArr, emisArr);
+        cachedMatTexArray = texArray;
+        cachedMatHasArrays = (normArr != RENDER_TEXTUREHANDLE_INVALID &&
+                              emisArr != RENDER_TEXTUREHANDLE_INVALID);
+        cachedMatValid = true;
+        return cachedMatHasArrays;
     }
 
     void AppendDraw(
@@ -891,7 +965,8 @@ struct ReplayCursor
         const glm::mat4 &model,
         const GenericVertex *verts,
         uint32_t vertCount,
-        bool isQuad)
+        bool isQuad,
+        bool isIdentityModel = true)
     {
         if (vertCount == 0u)
         {
@@ -907,26 +982,20 @@ struct ReplayCursor
 
         const PipelineKey pKey = BuildPipelineKey(primType);
         const uint8_t stRef = uint8_t(state.stencil.ref & 0xFFu);
-
-        GPUVertexUniforms vu = {};
-        memcpy(vu.projectionView, glm::value_ptr(projection), sizeof(vu.projectionView));
-        memcpy(vu.model, glm::value_ptr(model), sizeof(vu.model));
-
-        bool hasMaterialArrays = false;
-        if (useArray && s_exec.worldSamplerCount >= 4u)
-        {
-            texture_handle_t normArr = RENDER_TEXTUREHANDLE_INVALID;
-            texture_handle_t emisArr = RENDER_TEXTUREHANDLE_INVALID;
-            RenderGPUDevice_GetPairedMaterialArrays(texArray, normArr, emisArr);
-            hasMaterialArrays = (normArr != RENDER_TEXTUREHANDLE_INVALID &&
-                                 emisArr != RENDER_TEXTUREHANDLE_INVALID);
-        }
-        const GPUFragmentUniforms fu = BuildFragmentUniforms(hasMaterialArrays);
+        const bool hasMaterialArrays = useArray ? CheckHasMaterialArrays(texArray) : false;
+        const bool usesPalette = DrawModeUsesPalette(state.currentDrawMode);
+        const uint32_t effPaletteVer = usesPalette ? paletteVersion : 0u;
 
         const uint32_t firstVertex = uint32_t(s_exec.vertices.size());
-        s_exec.vertices.insert(s_exec.vertices.end(), verts, verts + vertCount);
+        const size_t oldVertCount = s_exec.vertices.size();
+        s_exec.vertices.resize(oldVertCount + size_t(vertCount));
+        memcpy(
+            s_exec.vertices.data() + oldVertCount,
+            verts,
+            size_t(vertCount) * sizeof(GenericVertex));
 
-        // Merge with previous batch in the same pass if all state matches identically!
+        // Fast-path merge with previous batch in the same pass via generation tags!
+        // Avoids 608 B palette/fragment memcpy + 128 B matrix memcpy + 736 B memcmp per sprite.
         if (passRec.batchCount > 0u)
         {
             GPUDrawBatch &prev = s_exec.batches.back();
@@ -935,10 +1004,16 @@ struct ReplayCursor
                 (useArray ? (prev.texArray == texArray) : (prev.tex2D == tex2D));
             if (sameTex && prev.pipelineKey == pKey && prev.stencilRef == stRef &&
                 prev.scissorEnabled == scissorEnabled &&
-                memcmp(&prev.viewport, &viewport, sizeof(viewport)) == 0 &&
-                (!scissorEnabled || memcmp(&prev.scissor, &scissor, sizeof(scissor)) == 0) &&
-                memcmp(&prev.vUniforms, &vu, sizeof(vu)) == 0 &&
-                memcmp(&prev.fUniforms, &fu, sizeof(fu)) == 0)
+                prev.vpVersion == vpVersion &&
+                (!scissorEnabled || prev.scissorVersion == scissorVersion) &&
+                prev.projVersion == projVersion &&
+                prev.fragBaseVersion == fragBaseVersion &&
+                prev.paletteVersion == effPaletteVer &&
+                prev.hasMaterialArrays == hasMaterialArrays &&
+                ((isIdentityModel && prev.isIdentityModel) ||
+                 (!isIdentityModel && !prev.isIdentityModel &&
+                  memcmp(prev.vUniforms.model, glm::value_ptr(model), sizeof(prev.vUniforms.model)) ==
+                      0)))
             {
                 prev.vertexCount += vertCount;
                 if (isQuad)
@@ -949,7 +1024,15 @@ struct ReplayCursor
             }
         }
 
-        GPUDrawBatch batch = {};
+        static const float kIdentityMat4[16] = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f,
+            0.f, 0.f, 0.f, 1.f,
+        };
+
+        s_exec.batches.emplace_back();
+        GPUDrawBatch &batch = s_exec.batches.back();
         batch.pipelineKey = pKey;
         batch.tex2D = tex2D;
         batch.texArray = texArray;
@@ -958,12 +1041,56 @@ struct ReplayCursor
         batch.viewport = viewport;
         batch.scissorEnabled = scissorEnabled;
         batch.scissor = scissor;
-        batch.vUniforms = vu;
-        batch.fUniforms = fu;
+        batch.vpVersion = vpVersion;
+        batch.scissorVersion = scissorVersion;
+        batch.projVersion = projVersion;
+        batch.fragBaseVersion = fragBaseVersion;
+        batch.paletteVersion = effPaletteVer;
+        batch.isIdentityModel = isIdentityModel;
+        batch.hasMaterialArrays = hasMaterialArrays;
+
+        memcpy(batch.vUniforms.projectionView, glm::value_ptr(projection), sizeof(batch.vUniforms.projectionView));
+        if (isIdentityModel)
+        {
+            memcpy(batch.vUniforms.model, kIdentityMat4, sizeof(batch.vUniforms.model));
+            if (lastVIsIdentity && lastVProjVersion == projVersion && lastVUniformId != 0u)
+            {
+                batch.vUniformId = lastVUniformId;
+            }
+            else
+            {
+                batch.vUniformId = nextUniformId++;
+                lastVUniformId = batch.vUniformId;
+                lastVProjVersion = projVersion;
+                lastVIsIdentity = true;
+            }
+        }
+        else
+        {
+            memcpy(batch.vUniforms.model, glm::value_ptr(model), sizeof(batch.vUniforms.model));
+            batch.vUniformId = nextUniformId++;
+            lastVIsIdentity = false;
+        }
+
+        FillFragmentUniforms(batch.fUniforms, hasMaterialArrays, usesPalette);
+        if (lastFUniformId != 0u && lastFFragBaseVersion == fragBaseVersion &&
+            lastFPaletteVersion == effPaletteVer &&
+            lastFHasMaterialArrays == hasMaterialArrays)
+        {
+            batch.fUniformId = lastFUniformId;
+        }
+        else
+        {
+            batch.fUniformId = nextUniformId++;
+            lastFUniformId = batch.fUniformId;
+            lastFFragBaseVersion = fragBaseVersion;
+            lastFPaletteVersion = effPaletteVer;
+            lastFHasMaterialArrays = hasMaterialArrays;
+        }
+
         batch.firstVertex = firstVertex;
         batch.vertexCount = vertCount;
         batch.mergedQuads = isQuad ? 1u : 0u;
-        s_exec.batches.push_back(batch);
         passRec.batchCount++;
     }
 
@@ -974,7 +1101,8 @@ struct ReplayCursor
         const glm::mat4 &model,
         const GenericVertex *stripVerts,
         int stripCount,
-        bool isQuad)
+        bool isQuad,
+        bool isIdentityModel = true)
     {
         if (stripCount < 3)
         {
@@ -1005,7 +1133,8 @@ struct ReplayCursor
             model,
             triBuf,
             uint32_t(triCount),
-            isQuad);
+            isQuad,
+            isIdentityModel);
     }
 };
 
@@ -1179,7 +1308,8 @@ static void EmitRotatedQuad(ReplayCursor &cur, const DrawRotatedQuadCmd &cmd)
     model = glm::translate(model, glm::vec3(float(cmd.x), float(cmd.y), 0.0f));
     model = glm::rotate(model, glm::radians(cmd.angle), glm::vec3(0.0f, 0.0f, 1.0f));
 
-    cur.AppendStripAsTriangles(cmd.texture, RENDER_TEXTUREHANDLE_INVALID, false, model, strip, 4, false);
+    cur.AppendStripAsTriangles(
+        cmd.texture, RENDER_TEXTUREHANDLE_INVALID, false, model, strip, 4, false, false);
 }
 
 static void EmitCharacterSitting(ReplayCursor &cur, const DrawCharacterSittingCmd &cmd)
@@ -1413,6 +1543,14 @@ static void EmitLine(ReplayCursor &cur, const DrawLineCmd &cmd)
 static void ParseCommandList(
     RenderCmdList *cmdList, uint32_t swapchainW, uint32_t swapchainH)
 {
+    if (s_exec.vertices.capacity() < 65536u)
+    {
+        s_exec.vertices.reserve(65536u);
+    }
+    if (s_exec.batches.capacity() < 1024u)
+    {
+        s_exec.batches.reserve(1024u);
+    }
     s_exec.vertices.clear();
     s_exec.batches.clear();
     s_exec.passes.clear();
@@ -1521,7 +1659,11 @@ static void ParseCommandList(
             {
                 cmd += sizeof(FlushStateCmd);
                 cur.state.modelTranslation = { 0.f, 0.f, 0.f };
-                cur.state.currentDrawMode = 0;
+                if (cur.state.currentDrawMode != 0)
+                {
+                    cur.state.currentDrawMode = 0;
+                    cur.fragBaseVersion++;
+                }
                 break;
             }
             case RenderCommandType::Cmd_SetTexture:
@@ -1537,10 +1679,17 @@ static void ParseCommandList(
                 const auto &c = *reinterpret_cast<const SetFrameBufferCmd *>(cmd);
                 cmd += sizeof(c);
                 cur.state.framebuffer = c.frameBuffer;
-                cur.activeFb = (c.frameBuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
-                                c.frameBuffer.handle != 0u)
-                                   ? c.frameBuffer.handle
-                                   : RENDER_FRAMEBUFFER_INVALID;
+                const framebuffer_handle_t nextFb =
+                    (c.frameBuffer.handle != RENDER_FRAMEBUFFER_INVALID &&
+                     c.frameBuffer.handle != 0u)
+                        ? c.frameBuffer.handle
+                        : RENDER_FRAMEBUFFER_INVALID;
+                if (nextFb != cur.activeFb)
+                {
+                    cur.activeFb = nextFb;
+                    cur.fragBaseVersion++;
+                    cur.sunRimDirty = true;
+                }
                 cur.RefreshTargetInfo();
                 if (cur.scissorEnabled)
                 {
@@ -1557,6 +1706,10 @@ static void ParseCommandList(
             {
                 const auto &c = *reinterpret_cast<const AlphaTestCmd *>(cmd);
                 cmd += sizeof(c);
+                if (!cur.state.alphaTest.enabled || cur.state.alphaTest.alphaRef != c.ref)
+                {
+                    cur.fragBaseVersion++;
+                }
                 cur.state.alphaTest.enabled = true;
                 cur.state.alphaTest.func = c.func;
                 cur.state.alphaTest.alphaRef = c.ref;
@@ -1565,14 +1718,22 @@ static void ParseCommandList(
             case RenderCommandType::Cmd_DisableAlphaTest:
             {
                 cmd += sizeof(DisableAlphaTestCmd);
-                cur.state.alphaTest.enabled = false;
+                if (cur.state.alphaTest.enabled)
+                {
+                    cur.state.alphaTest.enabled = false;
+                    cur.fragBaseVersion++;
+                }
                 break;
             }
             case RenderCommandType::Cmd_SetDrawMode:
             {
                 const auto &c = *reinterpret_cast<const SetDrawModeCmd *>(cmd);
                 cmd += sizeof(c);
-                cur.state.currentDrawMode = c.drawMode;
+                if (cur.state.currentDrawMode != c.drawMode)
+                {
+                    cur.state.currentDrawMode = c.drawMode;
+                    cur.fragBaseVersion++;
+                }
                 break;
             }
             case RenderCommandType::Cmd_BlendState:
@@ -1620,20 +1781,35 @@ static void ParseCommandList(
             {
                 const auto &c = *reinterpret_cast<const DepthStateCmd *>(cmd);
                 cmd += sizeof(c);
-                cur.state.depth.enabled = true;
+                if (!cur.state.depth.enabled)
+                {
+                    cur.state.depth.enabled = true;
+                    cur.fragBaseVersion++;
+                    cur.sunRimDirty = true;
+                }
                 cur.state.depth.func = c.func;
                 break;
             }
             case RenderCommandType::Cmd_DisableDepthState:
             {
                 cmd += sizeof(DisableDepthStateCmd);
-                cur.state.depth.enabled = false;
+                if (cur.state.depth.enabled)
+                {
+                    cur.state.depth.enabled = false;
+                    cur.fragBaseVersion++;
+                    cur.sunRimDirty = true;
+                }
                 break;
             }
             case RenderCommandType::Cmd_EnableDepthState:
             {
                 cmd += sizeof(EnableDepthStateCmd);
-                cur.state.depth.enabled = true;
+                if (!cur.state.depth.enabled)
+                {
+                    cur.state.depth.enabled = true;
+                    cur.fragBaseVersion++;
+                    cur.sunRimDirty = true;
+                }
                 break;
             }
             case RenderCommandType::Cmd_DepthMask:
@@ -1677,6 +1853,7 @@ static void ParseCommandList(
                     cur.palette4[i][3] = 1.0f;
                 }
                 cur.state.paletteVersion++;
+                cur.paletteVersion++;
                 break;
             }
             case RenderCommandType::Cmd_SetCircleTrans:
@@ -1685,9 +1862,17 @@ static void ParseCommandList(
                 cmd += sizeof(c);
                 const float scale = (cur.state.viewport.scale != 0.0f) ? cur.state.viewport.scale : 1.0f;
                 const float ps = hd2d_pixel_scale_clamp(cur.state.pixelScale);
-                cur.state.circleTrans[0] = (c.x - float(cur.state.viewport.left)) * scale * ps;
-                cur.state.circleTrans[1] = (c.y - float(cur.state.viewport.top)) * scale * ps;
-                cur.state.circleTrans[2] = c.radius * ps;
+                const float nx = (c.x - float(cur.state.viewport.left)) * scale * ps;
+                const float ny = (c.y - float(cur.state.viewport.top)) * scale * ps;
+                const float nr = c.radius * ps;
+                if (cur.state.circleTrans[0] != nx || cur.state.circleTrans[1] != ny ||
+                    cur.state.circleTrans[2] != nr)
+                {
+                    cur.state.circleTrans[0] = nx;
+                    cur.state.circleTrans[1] = ny;
+                    cur.state.circleTrans[2] = nr;
+                    cur.fragBaseVersion++;
+                }
                 break;
             }
             case RenderCommandType::Cmd_SetViewParams:
@@ -1804,14 +1989,26 @@ static void ParseCommandList(
                             cur.viewport.max_depth = 1.0f;
                             cur.state.viewportUniform[0] = 0.0f;
                             cur.state.viewportUniform[1] = 0.0f;
+                            cur.projVersion++;
+                            cur.vpVersion++;
+                            cur.fragBaseVersion++;
                         }
+                        cur.pass1bCamFracX = 0.0f;
+                        cur.pass1bCamFracY = 0.0f;
+                    }
+                    else if (strcmp(c.label, "MOD018_Pass1bCamFrac") == 0 && c.userData != nullptr)
+                    {
+                        const float *frac = static_cast<const float *>(c.userData);
+                        cur.pass1bCamFracX = frac[0];
+                        cur.pass1bCamFracY = frac[1];
                     }
                     else if (strcmp(c.label, "HD2D_Pass1b_GPU") == 0 && c.userData != nullptr)
                     {
                         const auto *sc = static_cast<const HD2DGpuSceneContext *>(c.userData);
                         HD2DGpuPipelines_SetSceneContext(*sc);
                         HD2DGpuPipelines_StagePass1b(
-                            cur.state.modelTranslation[0], cur.state.modelTranslation[1]);
+                            cur.state.modelTranslation[0] + cur.pass1bCamFracX,
+                            cur.state.modelTranslation[1] + cur.pass1bCamFracY);
 
                         GPUPassRecord rec = {};
                         rec.action = GPUPassAction::HD2D_Pass1b;
@@ -1819,6 +2016,8 @@ static void ParseCommandList(
                         s_exec.passes.push_back(rec);
                         cur.currentPassIdx = -1;
                         HD2DShadows_SetPass1cRimActive(true);
+                        cur.fragBaseVersion++;
+                        cur.sunRimDirty = true;
                     }
                     else if (strcmp(c.label, "HD2D_LightPass_GPU") == 0 && c.userData != nullptr)
                     {
@@ -1847,6 +2046,8 @@ static void ParseCommandList(
                     else if (strcmp(c.label, "HD2D_Composite_GPU") == 0 && c.userData != nullptr)
                     {
                         HD2DShadows_SetPass1cRimActive(false);
+                        cur.fragBaseVersion++;
+                        cur.sunRimDirty = true;
                         const auto *args =
                             static_cast<const HD2DGpuCompositeDispatchArgs *>(c.userData);
                         if (args->sceneCtx != nullptr)
@@ -2231,10 +2432,11 @@ static bool SubmitPendingFrame()
             SDL_GPUViewport boundVp = {};
             bool hasScissor = false;
             SDL_Rect boundScissor = {};
-            bool hasVUniforms = false;
-            GPUVertexUniforms boundVU = {};
-            bool hasFUniforms = false;
-            GPUFragmentUniforms boundFU = {};
+            uint32_t boundVUniformId = 0u;
+            uint32_t boundFUniformId = 0u;
+            bool hasLastTexResolve = false;
+            bool lastResolveUseArray = false;
+            texture_handle_t lastResolveHandle = RENDER_TEXTUREHANDLE_INVALID;
             int boundStencilRef = -1;
 
             const SDL_Rect fullTargetScissor = { 0, 0, int(targetW), int(targetH) };
@@ -2301,97 +2503,105 @@ static bool SubmitPendingFrame()
                     boundStencilRef = int(batch.stencilRef);
                 }
 
-                // Resolve texture bindings (0=2D, 1=2D_ARRAY, 2=NormalArray, 3=EmissiveArray)
-                SDL_GPUTexture *tex0 = whiteTex2D;
-                SDL_GPUSampler *samp0 = nearestSampler;
-                SDL_GPUTexture *tex1 = dummyTexArr;
-                SDL_GPUSampler *samp1 = nearestSampler;
-                SDL_GPUTexture *tex2 = dummyTexArr;
-                SDL_GPUTexture *tex3 = dummyTexArr;
+                // Resolve texture bindings (skip redundant lookups when handle unchanged)
+                const texture_handle_t batchTexHandle =
+                    batch.useArray ? batch.texArray : batch.tex2D;
+                if (!hasLastTexResolve || lastResolveUseArray != batch.useArray ||
+                    lastResolveHandle != batchTexHandle)
+                {
+                    SDL_GPUTexture *tex0 = whiteTex2D;
+                    SDL_GPUSampler *samp0 = nearestSampler;
+                    SDL_GPUTexture *tex1 = dummyTexArr;
+                    SDL_GPUSampler *samp1 = nearestSampler;
+                    SDL_GPUTexture *tex2 = dummyTexArr;
+                    SDL_GPUTexture *tex3 = dummyTexArr;
 
-                if (batch.useArray)
-                {
-                    RenderGPUTextureInfo arrInfo = {};
-                    if (RenderGPUDevice_GetTextureInfo(batch.texArray, &arrInfo) &&
-                        arrInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
-                        arrInfo.texture != nullptr)
+                    if (batch.useArray)
                     {
-                        tex1 = arrInfo.texture;
-                        samp1 = arrInfo.linearFilter ? linearSampler : nearestSampler;
-                    }
-                    if (s_exec.worldSamplerCount >= 4u)
-                    {
-                        texture_handle_t normH = RENDER_TEXTUREHANDLE_INVALID;
-                        texture_handle_t emisH = RENDER_TEXTUREHANDLE_INVALID;
-                        RenderGPUDevice_GetPairedMaterialArrays(batch.texArray, normH, emisH);
-                        RenderGPUTextureInfo nInfo = {};
-                        RenderGPUTextureInfo eInfo = {};
-                        if (RenderGPUDevice_GetTextureInfo(normH, &nInfo) &&
-                            nInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
-                            nInfo.texture != nullptr)
+                        RenderGPUTextureInfo arrInfo = {};
+                        if (RenderGPUDevice_GetTextureInfo(batch.texArray, &arrInfo) &&
+                            arrInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+                            arrInfo.texture != nullptr)
                         {
-                            tex2 = nInfo.texture;
+                            tex1 = arrInfo.texture;
+                            samp1 = arrInfo.linearFilter ? linearSampler : nearestSampler;
                         }
-                        if (RenderGPUDevice_GetTextureInfo(emisH, &eInfo) &&
-                            eInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
-                            eInfo.texture != nullptr)
+                        if (s_exec.worldSamplerCount >= 4u)
                         {
-                            tex3 = eInfo.texture;
+                            texture_handle_t normH = RENDER_TEXTUREHANDLE_INVALID;
+                            texture_handle_t emisH = RENDER_TEXTUREHANDLE_INVALID;
+                            RenderGPUDevice_GetPairedMaterialArrays(batch.texArray, normH, emisH);
+                            RenderGPUTextureInfo nInfo = {};
+                            RenderGPUTextureInfo eInfo = {};
+                            if (RenderGPUDevice_GetTextureInfo(normH, &nInfo) &&
+                                nInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+                                nInfo.texture != nullptr)
+                            {
+                                tex2 = nInfo.texture;
+                            }
+                            if (RenderGPUDevice_GetTextureInfo(emisH, &eInfo) &&
+                                eInfo.type == SDL_GPU_TEXTURETYPE_2D_ARRAY &&
+                                eInfo.texture != nullptr)
+                            {
+                                tex3 = eInfo.texture;
+                            }
                         }
-                    }
-                }
-                else
-                {
-                    RenderGPUTextureInfo tInfo = {};
-                    if (RenderGPUDevice_GetTextureInfo(batch.tex2D, &tInfo) &&
-                        tInfo.type == SDL_GPU_TEXTURETYPE_2D && tInfo.texture != nullptr)
-                    {
-                        tex0 = tInfo.texture;
-                        samp0 = tInfo.linearFilter ? linearSampler : nearestSampler;
                     }
                     else
                     {
-                        tex0 = defaultTex2D;
-                        samp0 = nearestSampler;
+                        RenderGPUTextureInfo tInfo = {};
+                        if (RenderGPUDevice_GetTextureInfo(batch.tex2D, &tInfo) &&
+                            tInfo.type == SDL_GPU_TEXTURETYPE_2D && tInfo.texture != nullptr)
+                        {
+                            tex0 = tInfo.texture;
+                            samp0 = tInfo.linearFilter ? linearSampler : nearestSampler;
+                        }
+                        else
+                        {
+                            tex0 = defaultTex2D;
+                            samp0 = nearestSampler;
+                        }
+                    }
+
+                    hasLastTexResolve = true;
+                    lastResolveUseArray = batch.useArray;
+                    lastResolveHandle = batchTexHandle;
+
+                    if (tex0 != boundTex0 || samp0 != boundSamp0 || tex1 != boundTex1 ||
+                        samp1 != boundSamp1 || tex2 != boundTex2 || tex3 != boundTex3)
+                    {
+                        SDL_GPUTextureSamplerBinding bindings[4] = {};
+                        bindings[0].texture = tex0;
+                        bindings[0].sampler = samp0;
+                        bindings[1].texture = tex1;
+                        bindings[1].sampler = samp1;
+                        bindings[2].texture = tex2;
+                        bindings[2].sampler = samp1;
+                        bindings[3].texture = tex3;
+                        bindings[3].sampler = samp1;
+                        SDL_BindGPUFragmentSamplers(pass, 0, bindings, s_exec.worldSamplerCount);
+                        boundTex0 = tex0;
+                        boundSamp0 = samp0;
+                        boundTex1 = tex1;
+                        boundSamp1 = samp1;
+                        boundTex2 = tex2;
+                        boundTex3 = tex3;
+                        g_frameStats.textureBinds++;
                     }
                 }
 
-                if (tex0 != boundTex0 || samp0 != boundSamp0 || tex1 != boundTex1 ||
-                    samp1 != boundSamp1 || tex2 != boundTex2 || tex3 != boundTex3)
-                {
-                    SDL_GPUTextureSamplerBinding bindings[4] = {};
-                    bindings[0].texture = tex0;
-                    bindings[0].sampler = samp0;
-                    bindings[1].texture = tex1;
-                    bindings[1].sampler = samp1;
-                    bindings[2].texture = tex2;
-                    bindings[2].sampler = samp1;
-                    bindings[3].texture = tex3;
-                    bindings[3].sampler = samp1;
-                    SDL_BindGPUFragmentSamplers(pass, 0, bindings, s_exec.worldSamplerCount);
-                    boundTex0 = tex0;
-                    boundSamp0 = samp0;
-                    boundTex1 = tex1;
-                    boundSamp1 = samp1;
-                    boundTex2 = tex2;
-                    boundTex3 = tex3;
-                    g_frameStats.textureBinds++;
-                }
-
-                if (!hasVUniforms || memcmp(&boundVU, &batch.vUniforms, sizeof(boundVU)) != 0)
+                if (boundVUniformId == 0u || boundVUniformId != batch.vUniformId)
                 {
                     SDL_PushGPUVertexUniformData(
                         cmdBuf, 0, &batch.vUniforms, sizeof(batch.vUniforms));
-                    boundVU = batch.vUniforms;
-                    hasVUniforms = true;
+                    boundVUniformId = batch.vUniformId;
                 }
 
-                if (!hasFUniforms || memcmp(&boundFU, &batch.fUniforms, sizeof(boundFU)) != 0)
+                if (boundFUniformId == 0u || boundFUniformId != batch.fUniformId)
                 {
                     SDL_PushGPUFragmentUniformData(
                         cmdBuf, 0, &batch.fUniforms, sizeof(batch.fUniforms));
-                    boundFU = batch.fUniforms;
-                    hasFUniforms = true;
+                    boundFUniformId = batch.fUniformId;
                 }
 
                 SDL_DrawGPUPrimitives(pass, batch.vertexCount, 1, batch.firstVertex, 0);

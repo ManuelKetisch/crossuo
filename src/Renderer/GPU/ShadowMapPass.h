@@ -57,16 +57,18 @@ static_assert(sizeof(DioramaPointLight) == 32u, "DioramaPointLight must stay 32 
 
 struct DioramaSunShadowConfig
 {
-    // Unit direction pointing TOWARD the sun in diorama world space.
-    glm::vec3 sunDirection = glm::vec3(-0.42f, -0.52f, 0.74f);
+    // Unit direction pointing TOWARD the sun in diorama metric-3D space (+X East, +Y South, +Z Up).
+    // Negative Y puts the sun in the Northern sky so buildings, roofs, and trees cast clean
+    // diagonal shadows forward into visible courtyards, streets, and grass.
+    glm::vec3 sunDirection = glm::vec3(-0.56f, -0.44f, 0.70f);
     // Half-width/height of the orthographic shadow frustum in logical UO pixels.
     float orthoHalfExtentPx = 1152.0f;
     // Half-depth of the orthographic shadow frustum along the light view axis.
-    float orthoDepthRangePx = 1536.0f;
+    float orthoDepthRangePx = 1280.0f;
     // Slope/normal shadow receiver bias parameters for FroxelVolumetricFog & DeferredPbrLighting.
-    float normalBiasPx = 1.5f;
-    float depthBias = 0.0012f;
-    float pcfRadiusTexels = 1.25f;
+    float normalBiasPx = 1.25f;
+    float depthBias = 0.0008f;
+    float pcfRadiusTexels = 1.50f;
     bool castProxyShadows = true;
 };
 
@@ -201,11 +203,25 @@ public:
     uint32_t GetLastTorchDrawCalls() const { return m_lastTorchDrawCalls; }
 
 private:
+    struct CachedTorchSlotState
+    {
+        bool valid = false;
+        int32_t qWorldX = 0;
+        int32_t qWorldY = 0;
+        int32_t qWorldZ = 0;
+        int32_t qRadius = 0;
+        uint64_t chunksHash = 0ull;
+        bool castProxy = true;
+        uint64_t lastUsedFrame = 0ull;
+    };
+
     SDL_GPUShader *m_sunVs;
+    SDL_GPUShader *m_depthClearVs;
     SDL_GPUShader *m_depthFs;
     SDL_GPUShader *m_torchVs;
     SDL_GPUShader *m_torchFs;
     SDL_GPUGraphicsPipeline *m_sunPipeline;
+    SDL_GPUGraphicsPipeline *m_depthClearPipeline;
     SDL_GPUGraphicsPipeline *m_torchPipeline;
     SDL_GPUTexture *m_sunShadowTex;
     SDL_GPUTexture *m_torchAtlasTex;
@@ -218,4 +234,13 @@ private:
     uint32_t m_activeTorchCount;
     uint32_t m_lastSunDrawCalls;
     uint32_t m_lastTorchDrawCalls;
+
+    bool m_sunShadowValid;
+    glm::mat4 m_cachedSunViewProj;
+    uint64_t m_cachedSunChunksHash;
+    bool m_cachedSunCastProxy;
+
+    CachedTorchSlotState m_cachedTorchSlots[kDioramaMaxShadowTorches];
+    bool m_torchAtlasInitialized;
+    uint64_t m_shadowFrameCounter;
 };

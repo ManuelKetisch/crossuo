@@ -9,6 +9,7 @@
 
 #include "assist.h"
 #include "dressagent.h"
+#include "playerinventory.h"
 #include "shopagent.h"
 #include "world.h"
 #include "../config/assistantconfig.h"
@@ -133,11 +134,16 @@ bool CanReach(CGameObject *object)
 CGameItem *OpenContainer(uint32_t serial)
 {
     auto *container = g_World->FindWorldItem(serial);
-    return container != nullptr && container->GetStaticData() != nullptr && container->IsContainer() &&
-            !container->IsCorpse() &&
-            container->Opened && CanReach(container)
-        ? container
-        : nullptr;
+    if (container == nullptr || container->GetStaticData() == nullptr ||
+        !container->IsContainer() || container->IsCorpse() || !CanReach(container))
+    {
+        return nullptr;
+    }
+    if (PlayerInventory_IsOwnedContainer(container))
+    {
+        return PlayerInventory_IsContainerSynced(container) ? container : nullptr;
+    }
+    return container->Opened ? container : nullptr;
 }
 
 InventoryAgentStack Snapshot(const CGameItem &item)
@@ -170,7 +176,10 @@ void CollectContents(
         {
             out.push_back(Snapshot(*item));
         }
-        if (recurse && item->GetStaticData() != nullptr && item->IsContainer() && item->Opened)
+        const bool subAccessible = PlayerInventory_IsOwnedContainer(item)
+            ? (PlayerInventory_IsContainerSynced(item) && !PlayerInventory_IsProtectedSubContainer(item))
+            : item->Opened;
+        if (recurse && item->GetStaticData() != nullptr && item->IsContainer() && subAccessible)
         {
             CollectContents(item, out, true, excluded, depth + 1);
         }
@@ -479,7 +488,12 @@ void PlanBagMove(const InventoryAgentProfile &profile)
     auto *destination = OpenContainer(destinationSerial);
     if (source == nullptr || destination == nullptr)
     {
-        Fail("Open both bags within reach before running this agent.");
+        const bool bothOwned =
+            PlayerInventory_IsOwnedContainerSerial(sourceSerial) &&
+            PlayerInventory_IsOwnedContainerSerial(destinationSerial);
+        Fail((bothOwned && PlayerInventory_HasSilentSync())
+                 ? "Wait for your backpack bags to sync within reach before running this agent."
+                 : "Open both bags within reach before running this agent.");
         return;
     }
 
@@ -754,7 +768,9 @@ void ScanCorpses(const InventoryAgentProfile &profile)
     if (!HasAnyOpenLootDestination(profile, backpack))
     {
         ClearPropertyChecks();
-        const char *notice = "Open your backpack or the selected loot bag inside it.";
+        const char *notice = PlayerInventory_HasSilentSync()
+            ? "Your backpack or selected loot bag is not synced yet."
+            : "Open your backpack or the selected loot bag inside it.";
         if (s_AutoLootOnce)
         {
             Fail(notice);

@@ -16,6 +16,7 @@
 using namespace metal;
 
 constant uint kDioramaFlag_CastsShadow = 1u << 4;
+constant uint kDioramaFlag_Emissive    = 1u << 8;
 
 struct ShadowVSIn
 {
@@ -58,8 +59,19 @@ vertex SunShadowVSOut vs_diorama_sun_shadow(
         return out;
     }
 
-    const float3 worldPos = float3(in.inPos.x, in.inPos.y, in.inPos.z - u.uDepthParams.x);
-    out.position = u.uLightViewProj * float4(worldPos, 1.0f);
+    // Transform isometric painter coordinates into true metric 3D elevation (H_px = 4*tileZ).
+    // worldDepthRef cancels out algebraically, avoiding large-coordinate float32 cancellation.
+    const float hPx = (in.inPos.z * 22.0f - in.inPos.y - 27.94f) * 0.9478673f;
+    const float3 shadowPos = float3(in.inPos.x, in.inPos.y + hPx, hPx);
+    out.position = u.uLightViewProj * float4(shadowPos, 1.0f);
+    return out;
+}
+
+vertex SunShadowVSOut vs_diorama_depth_clear(uint vid [[vertex_id]])
+{
+    SunShadowVSOut out;
+    const float2 uv = float2((vid == 1u) ? 2.0f : 0.0f, (vid == 2u) ? 2.0f : 0.0f);
+    out.position = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f, 1.0f);
     return out;
 }
 
@@ -73,15 +85,19 @@ vertex TorchShadowVSOut vs_diorama_torch_shadow(
     constant DioramaTorchShadowUniforms &u [[buffer(0)]])
 {
     TorchShadowVSOut out;
-    if ((in.inMaterialFlags & kDioramaFlag_CastsShadow) == 0u)
+    // Skip non-shadow-casters and emissive fixtures (lampposts/braziers/torches) so a light
+    // source never self-occludes its own dual-paraboloid shadow hemisphere.
+    if ((in.inMaterialFlags & kDioramaFlag_CastsShadow) == 0u ||
+        (in.inMaterialFlags & kDioramaFlag_Emissive) != 0u)
     {
         out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
         out.hemiZ = -1.0f;
         return out;
     }
 
-    const float3 worldPos = float3(in.inPos.x, in.inPos.y, in.inPos.z - u.uDepthAndHemi.x);
-    const float3 rel = worldPos - u.uLightPosAndRadius.xyz;
+    const float hPx = (in.inPos.z * 22.0f - in.inPos.y - 27.94f) * 0.9478673f;
+    const float3 metricPos = float3(in.inPos.x, in.inPos.y + hPx, hPx);
+    const float3 rel = metricPos - u.uLightPosAndRadius.xyz;
     const float radius = max(u.uLightPosAndRadius.w, 1.0f);
     const float dist = length(rel);
 

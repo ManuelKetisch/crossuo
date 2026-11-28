@@ -153,7 +153,9 @@ const int CHANGE_MACRO_DELAY = 100;
 
 const int CHANGE_MACRO_LIST_DELAY = 500;
 
-const int SEND_TIMEOUT_DELAY = 55000;
+// ModernUO's NetState.NextActivityCheck disconnects idle clients after 30 s;
+// send keepalive 0x73 ping every 15 s so standing idle never drops the session.
+const int SEND_TIMEOUT_DELAY = 15000;
 
 const int GUMP_MENU_PIXEL_STEP = 5;
 

@@ -4,6 +4,10 @@
 
 #if defined(XUO_ASSISTANT)
 
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <cmath>
 #include <cstdio>
 
 #include <external/gfx/imgui/imgui.h>
@@ -665,9 +669,14 @@ void BossBarHud_Draw()
         (activeCast != nullptr && castProgress >= 0.0f &&
          (!snap.Dead || BossBar_IsCastInterruptFlashing(*activeCast, g_Ticks)));
 
-    const float barWidth = 360.0f;
-    const float winWidth = barWidth + 24.0f;
-    const float winHeight = showEnemyCast ? 78.0f : 56.0f;
+    const float barWidth = 388.0f;
+    const float padX = 14.0f;
+    const float winWidth = barWidth + padX * 2.0f;
+    const float headerBannerH = 34.0f;
+    const float hpBarH = 22.0f;
+    const float castBarH = 19.0f;
+    const float winHeight = showEnemyCast ? (headerBannerH + 8.0f + hpBarH + 6.0f + castBarH + 12.0f)
+                                          : (headerBannerH + 8.0f + hpBarH + 12.0f);
 
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::SetNextWindowPos(
@@ -682,60 +691,122 @@ void BossBarHud_Draw()
                                    ImGuiWindowFlags_NoMove |
                                    ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoTitleBar;
+                                   ImGuiWindowFlags_NoTitleBar |
+                                   ImGuiWindowFlags_NoBackground;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, 8.0f));
     if (ImGui::Begin("##ModernHudBossBar", nullptr, flags))
     {
         ImDrawList *dl = ImGui::GetWindowDrawList();
         const ImVec2 winPos = ImGui::GetWindowPos();
         const ImVec2 winSize = ImGui::GetWindowSize();
+        const ImVec2 winMax(winPos.x + winSize.x, winPos.y + winSize.y);
         const ImU32 notoCol = NotorietyColor(snap.Notoriety);
+        const ImU32 bannerTint = NotorietyBannerTint(snap.Notoriety);
+        const ImU32 frameCol = BlendColor(ThemePalette::BurnishedBrass, notoCol, 0.50f);
+        const ImU32 filigreeCol = BlendColor(ThemePalette::FiligreeGold, notoCol, 0.35f);
 
-        DrawBeveledFrame(
+        // 1) Sculpted obsidian stonework frame + soft drop shadow + tinted nameplate banner
+        DrawOrnatePanel(dl, winPos, winMax, notoCol, 5.0f, true, false, false);
+        DrawOrnateHeaderBanner(
             dl,
-            winPos,
-            ImVec2(winPos.x + winSize.x, winPos.y + winSize.y),
-            ThemePalette::ObsidianBg,
-            ThemePalette::AgedBronze,
-            4.0f,
-            1.5f);
+            ImVec2(winPos.x + 2.0f, winPos.y + 2.0f),
+            ImVec2(winMax.x - 2.0f, winPos.y + headerBannerH),
+            bannerTint);
+        dl->AddRect(winPos, winMax, frameCol, 5.0f, 1.6f);
+        DrawCornerFiligree(dl, winPos, winMax, filigreeCol, ThemePalette::WroughtIron, 12.0f, true);
 
-        // Header row: notoriety ring emblem + target name + status tags
-        const ImVec2 headerPos = ImGui::GetCursorScreenPos();
-        const ImVec2 ringCenter(headerPos.x + 7.0f, headerPos.y + 8.0f);
-        dl->AddCircleFilled(ringCenter, 5.5f, notoCol, 16);
-        dl->AddCircle(ringCenter, 6.5f, ThemePalette::AgedBronze, 16, 1.2f);
+        // 2) Nameplate row: heraldic notoriety medallion + shadowed title + right-aligned status pills
+        const float innerLeft = winPos.x + padX;
+        const float innerRight = winMax.x - padX;
+        const float headerCenterY = winPos.y + 2.0f + (headerBannerH - 2.0f) * 0.5f;
 
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 18.0f);
-        ImGui::TextUnformatted(snap.Name);
+        const ImVec2 medCenter(innerLeft + 10.0f, headerCenterY);
+        DrawOrnateMedallion(dl, medCenter, 8.5f, notoCol, filigreeCol, true);
+
+        // Right-aligned ornate status pill badges (laid out right-to-left to avoid any overlap)
+        struct BossBadgeEntry
+        {
+            char Text[24];
+            ImU32 Accent;
+        };
+        BossBadgeEntry badges[4] = {};
+        int badgeCount = 0;
+
+        auto pushBadge = [&](const char *raw, ImU32 accent) {
+            if (raw == nullptr || raw[0] == '\0' || badgeCount >= 4)
+            {
+                return;
+            }
+            size_t j = 0;
+            for (; raw[j] != '\0' && j + 1u < sizeof(badges[badgeCount].Text); ++j)
+            {
+                badges[badgeCount].Text[j] =
+                    static_cast<char>(std::toupper(static_cast<unsigned char>(raw[j])));
+            }
+            badges[badgeCount].Text[j] = '\0';
+            badges[badgeCount].Accent = accent;
+            ++badgeCount;
+        };
 
         const char *notoLabel = NotorietyLabel(snap.Notoriety);
         if (notoLabel[0] != '\0')
         {
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(notoCol), "[%s]", notoLabel);
+            pushBadge(notoLabel, notoCol);
         }
         if (snap.Dead)
         {
-            ImGui::SameLine(0.0f, 6.0f);
-            ImGui::TextDisabled("Dead");
+            pushBadge("Slain", ThemePalette::CrimsonAccent);
         }
         else
         {
             if (snap.Poisoned)
             {
-                ImGui::SameLine(0.0f, 6.0f);
-                ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "Poisoned");
+                pushBadge("Poisoned", ThemePalette::EmeraldAccent);
             }
             if (snap.Mortal)
             {
-                ImGui::SameLine(0.0f, 6.0f);
-                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f), "Mortal");
+                pushBadge("Mortal", ThemePalette::WarmAmberAccent);
             }
         }
 
-        // Target HP bar
+        float badgeCursorRight = innerRight;
+        for (int b = badgeCount - 1; b >= 0; --b)
+        {
+            const ImVec2 bSz = CalcOrnateBadgeSize(badges[b].Text, 6.5f, 2.0f);
+            const float bx = badgeCursorRight - bSz.x;
+            const float by = std::floor(headerCenterY - bSz.y * 0.5f);
+            DrawOrnateBadge(dl, ImVec2(bx, by), badges[b].Text, badges[b].Accent, 0u, 6.5f, 2.0f);
+            badgeCursorRight = bx - 5.0f;
+        }
+
+        // Clipped shadowed target name with crisp typography scale
+        const float nameX = innerLeft + 26.0f;
+        const float nameMaxX = std::max(nameX + 48.0f, badgeCursorRight - 6.0f);
+        ImFont *font = ImGui::GetFont();
+        const float nameFontSize = ImGui::GetFontSize() * 1.12f;
+        const ImVec2 nameSz =
+            (font != nullptr) ? font->CalcTextSizeA(nameFontSize, FLT_MAX, 0.0f, snap.Name)
+                              : ImGui::CalcTextSize(snap.Name);
+        const ImVec2 namePos(std::floor(nameX), std::floor(headerCenterY - nameSz.y * 0.5f));
+        dl->PushClipRect(
+            ImVec2(nameX - 1.0f, winPos.y + 3.0f),
+            ImVec2(nameMaxX, winPos.y + headerBannerH - 1.0f),
+            true);
+        if (font != nullptr)
+        {
+            dl->AddText(font, nameFontSize, ImVec2(namePos.x + 1.0f, namePos.y + 1.0f), ThemePalette::TextShadow, snap.Name);
+            dl->AddText(font, nameFontSize, namePos, ThemePalette::IvoryTitle, snap.Name);
+        }
+        else
+        {
+            dl->AddText(ImVec2(namePos.x + 1.0f, namePos.y + 1.0f), ThemePalette::TextShadow, snap.Name);
+            dl->AddText(namePos, ThemePalette::IvoryTitle, snap.Name);
+        }
+        dl->PopClipRect();
+
+        // 3) Sculpted jewel-gradient Target HP bar with quartile ticks & brass end-caps
         const float hpFrac = BossBar_ComputeHpFraction(snap);
         const int hpPct = BossBar_ComputeHpPercent(snap);
         ImU32 fillBottom = ThemePalette::HealthBottom;
@@ -771,12 +842,12 @@ void BossBarHud_Draw()
             snprintf(hpLabel, sizeof(hpLabel), "%d%%", hpPct);
         }
 
-        const ImVec2 barMin = ImGui::GetCursorScreenPos();
-        const ImVec2 barMax(barMin.x + barWidth, barMin.y + 18.0f);
-        DrawVitalBar(dl, barMin, barMax, hpFrac, fillBottom, fillTop, notoCol, hpLabel);
-        ImGui::Dummy(ImVec2(barWidth, 18.0f));
+        const ImVec2 barMin(innerLeft, winPos.y + headerBannerH + 8.0f);
+        const ImVec2 barMax(barMin.x + barWidth, barMin.y + hpBarH);
+        const ImU32 barFrameCol = BlendColor(ThemePalette::BurnishedBrass, notoCol, 0.55f);
+        DrawOrnateBar(dl, barMin, barMax, hpFrac, fillBottom, fillTop, barFrameCol, hpLabel, true, true);
 
-        // Enemy castbar slot (populated by MOD-022 0x03 cast telemetry)
+        // 4) Enemy castbar slot (populated by MOD-022 0x03 cast telemetry)
         if (showEnemyCast)
         {
             const bool interrupted = BossBar_IsCastInterruptFlashing(*activeCast, g_Ticks);
@@ -802,14 +873,14 @@ void BossBarHud_Draw()
             const ImU32 castTop = interrupted ? ThemePalette::HealthTop : ThemePalette::EnemyCastTop;
             const ImU32 castBorder =
                 interrupted
-                    ? IM_COL32(240, 72, 72, 255)
+                    ? ThemePalette::CrimsonAccent
                     : (((activeCast->Flags & kWireFlagInterruptible) != 0u)
-                           ? ThemePalette::BrightGold
-                           : ThemePalette::AgedBronzeDim);
+                           ? ThemePalette::HighlightGild
+                           : ThemePalette::BurnishedBrass);
 
-            const ImVec2 cMin = ImGui::GetCursorScreenPos();
-            const ImVec2 cMax(cMin.x + barWidth, cMin.y + 16.0f);
-            DrawVitalBar(
+            const ImVec2 cMin(innerLeft, barMax.y + 6.0f);
+            const ImVec2 cMax(cMin.x + barWidth, cMin.y + castBarH);
+            DrawOrnateBar(
                 dl,
                 cMin,
                 cMax,
@@ -817,12 +888,13 @@ void BossBarHud_Draw()
                 castBottom,
                 castTop,
                 castBorder,
-                castLabel);
-            ImGui::Dummy(ImVec2(barWidth, 16.0f));
+                castLabel,
+                false,
+                true);
         }
     }
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 }
 
 } // namespace hud

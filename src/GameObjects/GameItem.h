@@ -16,6 +16,7 @@ public:
     uint16_t AnimID = 0;
     uint8_t UsedLayer = 0;
     bool Opened = false;
+    bool ContentsSynced = false;
     bool Dragged = false;
     bool MultiBody = false;
     bool WantUpdateMulti = true;

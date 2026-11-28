@@ -445,45 +445,45 @@ static bool EnsureWaterGpuResourcesReady()
         "        return;\n"
         "    }\n"
         "    // Pass 1: Continuous world-space multi-octave wave field & analytic normal\n"
-        "    float p1 = wp.x * 3.10 + wp.y * 2.35 - t * 1.65;\n"
-        "    float p2 = wp.x * -2.20 + wp.y * 4.15 + t * 1.25;\n"
-        "    float p3 = wp.x * 6.40 - wp.y * 5.30 - t * 2.40;\n"
+        "    float p1 = wp.x * 0.85 + wp.y * 0.62 - t * 1.15;\n"
+        "    float p2 = wp.x * -1.37 + wp.y * 1.93 + t * 0.92;\n"
+        "    float p3 = wp.x * 3.41 - wp.y * 2.87 - t * 1.68;\n"
         "    float w1 = sin(p1);\n"
         "    float w2 = sin(p2);\n"
         "    float w3 = sin(p3);\n"
-        "    float waveH = w1 * 0.50 + w2 * 0.32 + w3 * 0.18;\n"
-        "    float dHdx = cos(p1) * (3.10 * 0.50) + cos(p2) * (-2.20 * 0.32) + cos(p3) * (6.40 * 0.18);\n"
-        "    float dHdy = cos(p1) * (2.35 * 0.50) + cos(p2) * (4.15 * 0.32) + cos(p3) * (-5.30 * 0.18);\n"
+        "    float waveH = w1 * 0.52 + w2 * 0.30 + w3 * 0.18;\n"
+        "    float dHdx = cos(p1) * (0.85 * 0.52) + cos(p2) * (-1.37 * 0.30) + cos(p3) * (3.41 * 0.18);\n"
+        "    float dHdy = cos(p1) * (0.62 * 0.52) + cos(p2) * (1.93 * 0.30) + cos(p3) * (-2.87 * 0.18);\n"
         "    float waveScale = max(vParams.w, 0.25);\n"
-        "    vec3 N = normalize(vec3(-dHdx * 0.14 * waveScale, -dHdy * 0.14 * waveScale, 1.0));\n"
+        "    vec3 N = normalize(vec3(-dHdx * 0.18 * waveScale, -dHdy * 0.18 * waveScale, 1.0));\n"
         "    vec3 V = normalize(vec3(0.0, 0.58, 0.81));\n"
         "    float ndotv = clamp(dot(N, V), 0.0, 1.0);\n"
         "    float oneMinus = 1.0 - ndotv;\n"
         "    float fresnelPow = oneMinus * oneMinus * oneMinus * oneMinus * oneMinus;\n"
         "    float fresnel = clamp(uFresnelParams.x + uFresnelParams.y * fresnelPow, 0.0, 1.0);\n"
         "    // Subtle animated underwater caustic web\n"
-        "    float causticA = sin(wp.x * 5.2 + wp.y * 4.8 + t * 1.8) * sin(wp.x * 4.1 - wp.y * 5.6 - t * 1.4);\n"
-        "    float caustic = pow(clamp(causticA * 0.5 + 0.5, 0.0, 1.0), 3.0) * 0.22;\n"
+        "    float causticA = sin(wp.x * 1.73 + wp.y * 1.49 + t * 1.10) * sin(wp.x * 1.31 - wp.y * 1.87 - t * 0.95);\n"
+        "    float caustic = pow(clamp(causticA * 0.5 + 0.5, 0.0, 1.0), 4.0) * 0.08;\n"
         "    // Shoreline proximity & lapping foam/ripple rings (N=v==0, E=u==1, S=v==1, W=u==0)\n"
         "    float dN = (vShoreEdges.x > 0.5) ? vLocalUV.y : 1.0;\n"
         "    float dE = (vShoreEdges.y > 0.5) ? (1.0 - vLocalUV.x) : 1.0;\n"
         "    float dS = (vShoreEdges.z > 0.5) ? (1.0 - vLocalUV.y) : 1.0;\n"
         "    float dW = (vShoreEdges.w > 0.5) ? vLocalUV.x : 1.0;\n"
         "    float edgeDist = min(min(dN, dE), min(dS, dW));\n"
-        "    float edgeProx = clamp(1.0 - edgeDist * 2.2, 0.0, 1.0);\n"
-        "    float shoreProx = clamp(max(edgeProx, vParams.x * 0.72), 0.0, 1.0);\n"
-        "    float rippleWave = sin(edgeDist * 22.0 - t * 3.1 + waveH * 1.8) * 0.5 + 0.5;\n"
-        "    float shoreBand = smoothstep(0.32, 0.92, shoreProx);\n"
-        "    float rippleRings = smoothstep(0.10, 0.85, shoreProx) * pow(rippleWave, 2.4) * 0.65;\n"
-        "    float foamMask = clamp((shoreBand * (0.55 + 0.45 * rippleWave) + rippleRings) * uFoamColor.a, 0.0, 0.85);\n"
-        "    // Sun / moon directional Fresnel specular glints (HDR peaks > 1.15 for Karis bloom)\n"
+        "    float edgeProx = clamp(1.0 - edgeDist * 3.8, 0.0, 1.0);\n"
+        "    float shoreProx = clamp(max(edgeProx, vParams.x * 0.52), 0.0, 1.0);\n"
+        "    float rippleWave = sin(edgeDist * 18.0 - t * 2.4 + waveH * 1.4) * 0.5 + 0.5;\n"
+        "    float shoreBand = smoothstep(0.48, 0.96, shoreProx);\n"
+        "    float rippleRings = smoothstep(0.24, 0.88, shoreProx) * pow(rippleWave, 3.2) * 0.38;\n"
+        "    float foamMask = clamp((shoreBand * (0.45 + 0.55 * rippleWave) + rippleRings) * uFoamColor.a, 0.0, 0.55);\n"
+        "    // Pinpoint sun / moon specular glints\n"
         "    vec3 L = normalize(vec3(uSunDir.x, uSunDir.y, max(uSunDir.z, 0.25)));\n"
         "    vec3 H = normalize(L + V);\n"
         "    float ndoth = clamp(dot(N, H), 0.0, 1.0);\n"
-        "    float specTight = pow(ndoth, 36.0);\n"
-        "    float specBroad = pow(ndoth, 8.0) * 0.24;\n"
-        "    float crestSparkle = smoothstep(0.28, 0.92, waveH * 0.5 + 0.5);\n"
-        "    float sunGlint = (specTight * (0.65 + 1.35 * crestSparkle) + specBroad) * (0.35 + 0.65 * fresnel) * uSunGlintColor.a;\n"
+        "    float specTight = pow(ndoth, 96.0);\n"
+        "    float specBroad = pow(ndoth, 24.0) * 0.04;\n"
+        "    float crestSparkle = smoothstep(0.55, 0.96, waveH * 0.5 + 0.5);\n"
+        "    float sunGlint = (specTight * (0.40 + 1.10 * crestSparkle) + specBroad) * (0.25 + 0.75 * fresnel) * uSunGlintColor.a;\n"
         "    vec3 addRgb = uSunGlintColor.rgb * sunGlint;\n"
         "    // Nearby HDR point-light lantern/torch/spell reflections & specular glints\n"
         "    vec3 lightRefl = vec3(0.0);\n"
@@ -505,19 +505,19 @@ static bool EnsureWaterGpuResourcesReady()
         "        radialFalloff = radialFalloff * radialFalloff;\n"
         "        float streakWidth = exp(-(across * across) / max(0.35, rad * 0.22));\n"
         "        float streakLen = (alongDown > -0.6) ? exp(-max(alongDown, 0.0) / max(1.2, rad * 0.75)) : exp(alongDown * 2.2);\n"
-        "        float shimmer = 0.55 + 0.45 * sin(wp.y * 11.0 + wp.x * 7.0 - t * 3.8 + float(i));\n"
-        "        float reflStrength = (streakWidth * streakLen * (0.65 + 0.55 * fresnel) * shimmer + radialFalloff * 0.35 * (0.5 + 0.5 * crestSparkle)) * lp.w * lc.a;\n"
+        "        float shimmer = 0.55 + 0.45 * sin(wp.y * 6.5 + wp.x * 4.2 - t * 3.2 + float(i));\n"
+        "        float reflStrength = (streakWidth * streakLen * (0.55 + 0.45 * fresnel) * shimmer + radialFalloff * 0.25 * (0.5 + 0.5 * crestSparkle)) * lp.w * lc.a;\n"
         "        lightRefl += lc.rgb * reflStrength;\n"
         "    }\n"
         "    addRgb += lightRefl;\n"
         "    float hdrCap = max(uFresnelParams.z, 0.5);\n"
         "    addRgb = sanitizeVec3(addRgb, hdrCap);\n"
         "    // Base water shimmer + caustic tint + shoreline foam (premultiplied alpha)\n"
-        "    float waveShade = 0.65 + 0.35 * waveH;\n"
-        "    vec3 baseCol = uWaveTint.rgb * (waveShade + caustic) + vec3(0.06, 0.14, 0.18) * fresnel;\n"
-        "    float baseAlpha = clamp(uWaveTint.a * (0.55 + 0.45 * fresnel + caustic * 0.6), 0.0, 0.42);\n"
-        "    float outAlpha = sanitize(clamp(baseAlpha + foamMask * 0.48, 0.0, 0.68), 0.0, 0.68);\n"
-        "    vec3 premulTint = baseCol * baseAlpha + uFoamColor.rgb * (foamMask * 0.48);\n"
+        "    float waveShade = 0.78 + 0.22 * waveH;\n"
+        "    vec3 baseCol = uWaveTint.rgb * (waveShade + caustic) + vec3(0.03, 0.07, 0.10) * fresnel;\n"
+        "    float baseAlpha = clamp(uWaveTint.a * (0.55 + 0.45 * fresnel + caustic * 0.4), 0.0, 0.22);\n"
+        "    float outAlpha = sanitize(clamp(baseAlpha + foamMask * 0.30, 0.0, 0.48), 0.0, 0.48);\n"
+        "    vec3 premulTint = baseCol * baseAlpha + uFoamColor.rgb * (foamMask * 0.30);\n"
         "    vec3 outRgb = sanitizeVec3(premulTint + addRgb, hdrCap);\n"
         "    xuo_fragColor = vec4(outRgb, outAlpha);\n"
         "}\n",
@@ -1422,92 +1422,92 @@ HD2DWaterVisualParams HD2DWater_ComputeVisualParams(const HD2DWaterContext &ctx)
     if (isGothic)
     {
         // Gothic_Chiaroscuro: deep dark-slate moonlit glints & warm ember lantern reflections.
-        out.waveTint[0] = isDungeon ? 0.04f : 0.06f;
-        out.waveTint[1] = isDungeon ? 0.08f : 0.14f;
-        out.waveTint[2] = isDungeon ? 0.12f : 0.22f;
-        out.waveOpacity = isDungeon ? 0.24f : 0.30f;
+        out.waveTint[0] = isDungeon ? 0.03f : 0.04f;
+        out.waveTint[1] = isDungeon ? 0.06f : 0.09f;
+        out.waveTint[2] = isDungeon ? 0.10f : 0.16f;
+        out.waveOpacity = isDungeon ? 0.12f : 0.15f;
 
-        out.foamColor[0] = isNight ? 0.46f : 0.58f;
-        out.foamColor[1] = isNight ? 0.54f : 0.66f;
-        out.foamColor[2] = isNight ? 0.68f : 0.76f;
-        out.foamIntensity = isDungeon ? 0.32f : 0.44f;
+        out.foamColor[0] = isNight ? 0.44f : 0.56f;
+        out.foamColor[1] = isNight ? 0.52f : 0.64f;
+        out.foamColor[2] = isNight ? 0.66f : 0.74f;
+        out.foamIntensity = isDungeon ? 0.20f : 0.28f;
 
         if (isDungeon)
         {
             out.sunGlintColor[0] = 0.42f;
             out.sunGlintColor[1] = 0.52f;
             out.sunGlintColor[2] = 0.68f;
-            out.sunGlintIntensity = 0.35f;
+            out.sunGlintIntensity = 0.22f;
         }
         else if (isNight)
         {
             out.sunGlintColor[0] = 0.62f;
             out.sunGlintColor[1] = 0.74f;
             out.sunGlintColor[2] = 0.96f;
-            out.sunGlintIntensity = 0.95f;
+            out.sunGlintIntensity = 0.42f;
         }
         else
         {
             out.sunGlintColor[0] = 0.84f;
             out.sunGlintColor[1] = 0.82f;
             out.sunGlintColor[2] = 0.78f;
-            out.sunGlintIntensity = 1.10f;
+            out.sunGlintIntensity = 0.46f;
         }
 
-        out.fresnelBias = 0.05f;
-        out.fresnelScale = 0.85f;
+        out.fresnelBias = 0.04f;
+        out.fresnelScale = 0.55f;
         out.reflectionTint[0] = 0.02f;
         out.reflectionTint[1] = 0.03f;
         out.reflectionTint[2] = 0.06f;
-        out.reflectionOpacity = 0.34f;
-        out.hdrGlintCap = 1.42f;
+        out.reflectionOpacity = 0.28f;
+        out.hdrGlintCap = 1.15f;
     }
     else
     {
-        // HD2D_Diorama: warm sunlit cerulean/gold shimmer & crisp shoreline caustics.
+        // HD2D_Diorama: deep cerulean water with crisp pinpoint sparkles & thin shoreline foam.
         const float goldenT = (!isNight && !isDungeon)
                                   ? ClampF((0.65f - sunElevation) / 0.45f, 0.0f, 1.0f)
                                   : 0.0f;
 
-        out.waveTint[0] = isDungeon ? 0.05f : LerpF(0.08f, 0.14f, goldenT);
-        out.waveTint[1] = isDungeon ? 0.14f : LerpF(0.32f, 0.28f, goldenT);
-        out.waveTint[2] = isDungeon ? 0.20f : LerpF(0.54f, 0.44f, goldenT);
-        out.waveOpacity = isDungeon ? 0.22f : 0.28f;
+        out.waveTint[0] = isDungeon ? 0.04f : LerpF(0.04f, 0.08f, goldenT);
+        out.waveTint[1] = isDungeon ? 0.10f : LerpF(0.16f, 0.15f, goldenT);
+        out.waveTint[2] = isDungeon ? 0.16f : LerpF(0.30f, 0.24f, goldenT);
+        out.waveOpacity = isDungeon ? 0.12f : 0.15f;
 
-        out.foamColor[0] = isNight ? 0.58f : LerpF(0.84f, 0.96f, goldenT);
-        out.foamColor[1] = isNight ? 0.70f : LerpF(0.94f, 0.90f, goldenT);
-        out.foamColor[2] = isNight ? 0.86f : LerpF(0.98f, 0.80f, goldenT);
-        out.foamIntensity = isDungeon ? 0.36f : 0.56f;
+        out.foamColor[0] = isNight ? 0.54f : LerpF(0.76f, 0.88f, goldenT);
+        out.foamColor[1] = isNight ? 0.66f : LerpF(0.86f, 0.82f, goldenT);
+        out.foamColor[2] = isNight ? 0.82f : LerpF(0.92f, 0.74f, goldenT);
+        out.foamIntensity = isDungeon ? 0.22f : 0.32f;
 
         if (isDungeon)
         {
             out.sunGlintColor[0] = 0.48f;
             out.sunGlintColor[1] = 0.64f;
             out.sunGlintColor[2] = 0.82f;
-            out.sunGlintIntensity = 0.42f;
+            out.sunGlintIntensity = 0.24f;
         }
         else if (isNight)
         {
             out.sunGlintColor[0] = 0.66f;
             out.sunGlintColor[1] = 0.80f;
             out.sunGlintColor[2] = 1.00f;
-            out.sunGlintIntensity = 1.05f;
+            out.sunGlintIntensity = 0.42f;
         }
         else
         {
             out.sunGlintColor[0] = 1.00f;
             out.sunGlintColor[1] = LerpF(0.95f, 0.76f, goldenT);
             out.sunGlintColor[2] = LerpF(0.76f, 0.42f, goldenT);
-            out.sunGlintIntensity = LerpF(1.28f, 1.38f, goldenT);
+            out.sunGlintIntensity = LerpF(0.48f, 0.56f, goldenT);
         }
 
-        out.fresnelBias = 0.04f;
-        out.fresnelScale = 0.92f;
+        out.fresnelBias = 0.03f;
+        out.fresnelScale = 0.58f;
         out.reflectionTint[0] = 0.04f;
         out.reflectionTint[1] = 0.08f;
         out.reflectionTint[2] = 0.14f;
-        out.reflectionOpacity = 0.28f;
-        out.hdrGlintCap = 1.52f;
+        out.reflectionOpacity = 0.24f;
+        out.hdrGlintCap = 1.22f;
     }
 
     return out;
@@ -1848,6 +1848,18 @@ HD2DWaterBatchCounts HD2DWater_BuildBatches(
 
         const float waterDepth = HD2DWater_ComputeWaterDepth(
             tile.tileX, tile.tileY, ctx.worldDepthRef, tile.priorityZ);
+        // Pass 1a land tiles overlap adjacent SE/SW neighbors by 1-2px with depth +1.0/+2.0.
+        // Elevate shared water-only corners slightly above adjacent water Pass 1a depths so
+        // open water never shows dark 44x44 tile-grid depth seams, while dry land edges keep
+        // exact waterDepth so cliffs/docks/piers still occlude water cleanly.
+        const bool waterE = HD2DWater_HasTileAt(int16_t(tile.tileX + 1), tile.tileY);
+        const bool waterS = HD2DWater_HasTileAt(tile.tileX, int16_t(tile.tileY + 1));
+        const bool waterSE = HD2DWater_HasTileAt(int16_t(tile.tileX + 1), int16_t(tile.tileY + 1));
+        const float zTop = waterDepth;
+        const float zLeft = waterDepth + (waterS ? 1.02f : 0.0f);
+        const float zRight = waterDepth + (waterE ? 1.02f : 0.0f);
+        const float zBottom = waterDepth + (waterSE ? 2.02f : ((waterE || waterS) ? 1.02f : 0.0f));
+
         const float wx = float(tile.tileX);
         const float wy = float(tile.tileY);
         const float isStretchedF = ((tile.flags & HD2D_WATER_TILE_STRETCHED) != 0u) ? 1.0f : 0.0f;
@@ -1857,28 +1869,28 @@ HD2DWaterBatchCounts HD2DWater_BuildBatches(
         // Shared corners guarantee 100% continuous worldPos across adjacent tiles:
         //   Top=(wx, wy), Left=(wx, wy+1), Right=(wx+1, wy), Bottom=(wx+1, wy+1).
         const HD2DWaterVertex vTop = {
-            { xCenter, yTop, waterDepth },
+            { xCenter, yTop, zTop },
             { wx, wy },
             { 0.0f, 0.0f },
             { sN, sE, sS, sW },
             { cShoreTop, isStretchedF, isStaticF, waveScale }
         };
         const HD2DWaterVertex vLeft = {
-            { xCenter - 22.0f, yLeft, waterDepth },
+            { xCenter - 22.0f, yLeft, zLeft },
             { wx, wy + 1.0f },
             { 0.0f, 1.0f },
             { sN, sE, sS, sW },
             { cShoreLeft, isStretchedF, isStaticF, waveScale }
         };
         const HD2DWaterVertex vRight = {
-            { xCenter + 22.0f, yRight, waterDepth },
+            { xCenter + 22.0f, yRight, zRight },
             { wx + 1.0f, wy },
             { 1.0f, 0.0f },
             { sN, sE, sS, sW },
             { cShoreRight, isStretchedF, isStaticF, waveScale }
         };
         const HD2DWaterVertex vBottom = {
-            { xCenter, yBottom, waterDepth },
+            { xCenter, yBottom, zBottom },
             { wx + 1.0f, wy + 1.0f },
             { 1.0f, 1.0f },
             { sN, sE, sS, sW },

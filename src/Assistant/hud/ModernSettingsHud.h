@@ -15,12 +15,19 @@ namespace hud {
 struct ModernSettingsRuntimeInfo
 {
     bool isGpuBackend = false;
+    bool hd2dActive = false;
     int activeRendererTier = 0;
     const char *effectiveUpscalerName = "MMpx";
     const char *upscalerStatusReason = "Classic/Tier A crisp pixel-art upscaling";
+    const char *activeUpscalerPassName = nullptr;
     bool fellBack = false;
     bool tierBActive = false;
     uint64_t tierBVramBytes = 0ull;
+    uint64_t tierBUpscalerVramBytes = 0ull;
+    uint32_t sceneWidth = 0u;
+    uint32_t sceneHeight = 0u;
+    uint32_t outputWidth = 0u;
+    uint32_t outputHeight = 0u;
 };
 
 using ModernSettingsRuntimeQueryFn = void (*)(ModernSettingsRuntimeInfo *outInfo);

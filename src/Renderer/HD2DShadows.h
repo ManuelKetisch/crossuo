@@ -42,6 +42,7 @@ struct HD2DShadowContext
     float nearLightG = 0.0f;
     float nearLightB = 0.0f;
     float nearLightWeight = 0.0f;   // 0..1 blend weight for dungeon/torch rim lift
+    bool tierBActive = false;       // Tier B uses 3D PCSS sunShadowMap for static world & trees
 };
 
 struct HD2DSunAndRimState

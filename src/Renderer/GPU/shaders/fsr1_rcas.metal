@@ -156,8 +156,12 @@ kernel void fsr1_rcas_cs(
     const float3 lobeRGB = max(-hitMin, hitMax);
 
     // Conservative ADR-006 §3 #1 lobe cap prevents diagonal ringing on isometric bevels.
+    // On HDR linear input, keep clampedSharp [0..0.50] linearly scaled for firefly safety near
+    // from_perceptual's 1/(1-m) pole; on post-tonemap SDR input (no HDR pole), map [0..0.50] onto
+    // AMD FidelityFX FSR 1.0's perceptual sharpening range [0..0.92] inside the strict -3/16 lobe cap.
     const float maxLobe = max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b));
-    const float lobe = max(-kFsrRcasLimit, min(maxLobe, 0.0f)) * clampedSharp * noiseDamp;
+    const float effSharp = isHdr ? clampedSharp : min(clampedSharp * 1.85f, 0.92f);
+    const float lobe = max(-kFsrRcasLimit, min(maxLobe, 0.0f)) * effSharp * noiseDamp;
 
     const float rcpL = 1.0f / max(4.0f * lobe + 1.0f, 1e-4f);
     const float3 pSharpened = (e + lobe * (b + d + f + h)) * rcpL;

@@ -48,9 +48,15 @@ static inline void Cross3(const float a[3], const float b[3], float out[3])
     out[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-static inline float TileDepthKey(float tileX, float tileY, float tileZ)
+// Exact camera-independent isometric depth key consistent with to_metric_3d():
+//   hPx = ((depthKey - worldDepthRef) * 22 - (y - worldDepthRef * 22) - 27.94) * (1 / 1.055)
+//       == 4.0 * worldZ (+ small depthBias offset)
+// Ensures shared tile corners match bit-for-bit across adjacent terrain/floor/roof tiles
+// with zero sawtooth elevation steps in GTAO or PCSS shadow maps, and ensures higher Z
+// geometry (e.g., roofs at z >= 20) always wins depth over lower Z walls at any shared pixel.
+static inline float MetricDepthKey(float yPx, float worldZ, float depthBias = 0.0f)
 {
-    return (tileX + tileY) + (127.0f + tileZ) * 0.01f;
+    return (yPx + worldZ * 4.0f) * (1.0f / 22.0f) + (127.0f + worldZ) * 0.01f + depthBias;
 }
 
 static inline uint32_t MaterialFlagsFromParams(
@@ -204,14 +210,14 @@ struct MeshBuilder
     }
 
     // Emits an isometric axis-aligned extruded prism (box) centered around (cx, cyBottom)
-    // in UO isometric pixel coordinates with height heightPx and depthKey.
+    // in UO isometric pixel coordinates with height heightPx and exact metric-3D depth keys.
     void PushIsoBox(
         float cx,
         float cyBottom,
         float halfWidthX,
         float halfDepthY,
         float heightPx,
-        float depthKeyBase,
+        float depthBias,
         float worldZBase,
         float worldZTop,
         const float albedoRgb[3],
@@ -223,18 +229,19 @@ struct MeshBuilder
         // Top cap sits at cyBottom - heightPx, bottom at cyBottom.
         const float topY = cyBottom - heightPx;
         const float botY = cyBottom;
-        const float dTop = depthKeyBase + 0.04f;
-        const float dBot = depthKeyBase;
 
-        // 4 diamond corners (N, E, S, W) at top and bottom:
-        const float tN[3] = { cx, topY - halfDepthY, dTop - 0.02f };
-        const float tE[3] = { cx + halfWidthX, topY, dTop };
-        const float tS[3] = { cx, topY + halfDepthY, dTop + 0.02f };
-        const float tW[3] = { cx - halfWidthX, topY, dTop };
+        // 4 diamond corners (N, E, S, W) at top and bottom with exact MetricDepthKey so
+        // to_metric_3d() recovers flat horizontal base (4*worldZBase) and top (4*worldZTop)
+        // with zero sawtooth tilt across adjacent wall/pillar tiles.
+        const float tN[3] = { cx, topY - halfDepthY, MetricDepthKey(topY - halfDepthY, worldZTop, depthBias) };
+        const float tE[3] = { cx + halfWidthX, topY, MetricDepthKey(topY, worldZTop, depthBias) };
+        const float tS[3] = { cx, topY + halfDepthY, MetricDepthKey(topY + halfDepthY, worldZTop, depthBias) };
+        const float tW[3] = { cx - halfWidthX, topY, MetricDepthKey(topY, worldZTop, depthBias) };
 
-        const float bE[3] = { cx + halfWidthX, botY, dBot };
-        const float bS[3] = { cx, botY + halfDepthY, dBot + 0.02f };
-        const float bW[3] = { cx - halfWidthX, botY, dBot };
+        const float bN[3] = { cx, botY - halfDepthY, MetricDepthKey(botY - halfDepthY, worldZBase, depthBias) };
+        const float bE[3] = { cx + halfWidthX, botY, MetricDepthKey(botY, worldZBase, depthBias) };
+        const float bS[3] = { cx, botY + halfDepthY, MetricDepthKey(botY + halfDepthY, worldZBase, depthBias) };
+        const float bW[3] = { cx - halfWidthX, botY, MetricDepthKey(botY, worldZBase, depthBias) };
 
         // Top cap (+Z up)
         const float nTop[3] = { 0.0f, 0.0f, 1.0f };
@@ -242,17 +249,275 @@ struct MeshBuilder
             tN, tE, tS, tW, nTop, albedoRgb, mat, 1.0f, 0.96f, worldZTop, worldZTop, flags,
             targetIndices);
 
-        // Front-left (SW) face
-        const float nSW[3] = { -0.70710678f, 0.70710678f, 0.0f };
+        // Gently beveled front-left (SW) and front-right (SE) normals: preserve clean 3D
+        // diorama relief without stamping harsh 90-degree dark/bright vertical facets onto
+        // real textured UO brick/plaster walls.
+        float nSW[3] = { -0.42f, 0.42f, 0.80f };
+        Normalize3(nSW);
         PushQuad(
-            tW, tS, bS, bW, nSW, albedoRgb, mat, 0.96f, 0.72f, worldZTop, worldZBase, flags,
+            tW, tS, bS, bW, nSW, albedoRgb, mat, 0.96f, 0.86f, worldZTop, worldZBase, flags,
             targetIndices);
 
-        // Front-right (SE) face
-        const float nSE[3] = { 0.70710678f, 0.70710678f, 0.0f };
+        float nSE[3] = { 0.42f, 0.42f, 0.80f };
+        Normalize3(nSE);
         PushQuad(
-            tS, tE, bE, bS, nSE, albedoRgb, mat, 0.96f, 0.72f, worldZTop, worldZBase, flags,
+            tS, tE, bE, bS, nSE, albedoRgb, mat, 0.96f, 0.86f, worldZTop, worldZBase, flags,
             targetIndices);
+
+        // Watertight rear-left (NW) and rear-right (NE) faces: strictly behind the front
+        // faces in orthographic G-Buffer depth so zero visual impact, while closing every
+        // wall/pillar/house block into a solid 3D shadow volume from all 360-degree sun
+        // and dual-paraboloid torch directions.
+        float nNW[3] = { -0.42f, -0.42f, 0.80f };
+        Normalize3(nNW);
+        PushQuad(
+            tN, tW, bW, bN, nNW, albedoRgb, mat, 0.96f, 0.86f, worldZTop, worldZBase, flags,
+            targetIndices);
+
+        float nNE[3] = { 0.42f, -0.42f, 0.80f };
+        Normalize3(nNE);
+        PushQuad(
+            tE, tN, bN, bE, nNE, albedoRgb, mat, 0.96f, 0.86f, worldZTop, worldZBase, flags,
+            targetIndices);
+    }
+
+    // Emits a flush isometric wall slab running NW-SE along the tile's W->S edge
+    // ((cx-22, botY) to (cx, botY+22)), extending thickness `slabT` inward toward NE (+t, -t).
+    // Adjacent NW-SE wall tiles at (tx+1, ty) share exact vertex coordinates (f1==f0_next,
+    // b1==b0_next) so continuous walls form one razor-flat vertical plane with zero sawtooth
+    // self-shadowing, zero vertical zebra stripes, and zero 11px bottom gap.
+    void PushWallSlabNWSE(
+        float cx,
+        float cyBottom,
+        float slabT,
+        float heightPx,
+        float depthBias,
+        float worldZBase,
+        float worldZTop,
+        bool emitCapNW,
+        bool emitCapSE,
+        const float albedoRgb[3],
+        const DioramaMaterialParams &mat,
+        uint32_t flags,
+        std::vector<uint32_t> &targetIndices)
+    {
+        const float topY = cyBottom - heightPx;
+        const float botY = cyBottom;
+
+        const float tF0[3] = { cx - 22.0f,         topY,                  MetricDepthKey(topY,                  worldZTop,  depthBias) };
+        const float tF1[3] = { cx,                 topY + 22.0f,          MetricDepthKey(topY + 22.0f,          worldZTop,  depthBias) };
+        const float tB1[3] = { cx + slabT,         topY + 22.0f - slabT,  MetricDepthKey(topY + 22.0f - slabT,  worldZTop,  depthBias) };
+        const float tB0[3] = { cx - 22.0f + slabT, topY - slabT,          MetricDepthKey(topY - slabT,          worldZTop,  depthBias) };
+
+        const float bF0[3] = { cx - 22.0f,         botY,                  MetricDepthKey(botY,                  worldZBase, depthBias) };
+        const float bF1[3] = { cx,                 botY + 22.0f,          MetricDepthKey(botY + 22.0f,          worldZBase, depthBias) };
+        const float bB1[3] = { cx + slabT,         botY + 22.0f - slabT,  MetricDepthKey(botY + 22.0f - slabT,  worldZBase, depthBias) };
+        const float bB0[3] = { cx - 22.0f + slabT, botY - slabT,          MetricDepthKey(botY - slabT,          worldZBase, depthBias) };
+
+        const float nTop[3] = { 0.0f, 0.0f, 1.0f };
+        PushQuad(tB0, tB1, tF1, tF0, nTop, albedoRgb, mat, 1.0f, 0.98f, worldZTop, worldZTop, flags, targetIndices);
+
+        // Outer SW vertical facade (visible front face)
+        float nSW[3] = { -0.44f, 0.44f, 0.78f };
+        Normalize3(nSW);
+        PushQuad(tF0, tF1, bF1, bF0, nSW, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+
+        // Inner NE back face (watertight for 360-degree sun/torch shadows; behind front face in G-Buffer)
+        float nNE[3] = { 0.44f, -0.44f, 0.78f };
+        Normalize3(nNE);
+        PushQuad(tB1, tB0, bB0, bB1, nNE, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+
+        // Emit end caps only on free ends to avoid internal seam faces inside straight facades.
+        if (emitCapNW)
+        {
+            float nNW[3] = { -0.44f, -0.44f, 0.78f };
+            Normalize3(nNW);
+            PushQuad(tB0, tF0, bF0, bB0, nNW, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+        }
+        if (emitCapSE)
+        {
+            float nSE[3] = { 0.44f, 0.44f, 0.78f };
+            Normalize3(nSE);
+            PushQuad(tF1, tB1, bB1, bF1, nSE, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+        }
+    }
+
+    // Emits a flush isometric wall slab running NE-SW along the tile's S->E edge
+    // ((cx, botY+22) to (cx+22, botY)), extending thickness `slabT` inward toward NW (-t, -t).
+    // Adjacent NE-SW wall tiles at (tx, ty+1) share exact vertex coordinates (f0==f1_next,
+    // b0==b1_next) eliminating castle/brick wall sawtooth self-shadowing completely.
+    void PushWallSlabNESW(
+        float cx,
+        float cyBottom,
+        float slabT,
+        float heightPx,
+        float depthBias,
+        float worldZBase,
+        float worldZTop,
+        bool emitCapSW,
+        bool emitCapNE,
+        const float albedoRgb[3],
+        const DioramaMaterialParams &mat,
+        uint32_t flags,
+        std::vector<uint32_t> &targetIndices)
+    {
+        const float topY = cyBottom - heightPx;
+        const float botY = cyBottom;
+
+        const float tF0[3] = { cx,                 topY + 22.0f,          MetricDepthKey(topY + 22.0f,          worldZTop,  depthBias) };
+        const float tF1[3] = { cx + 22.0f,         topY,                  MetricDepthKey(topY,                  worldZTop,  depthBias) };
+        const float tB1[3] = { cx + 22.0f - slabT, topY - slabT,          MetricDepthKey(topY - slabT,          worldZTop,  depthBias) };
+        const float tB0[3] = { cx - slabT,         topY + 22.0f - slabT,  MetricDepthKey(topY + 22.0f - slabT,  worldZTop,  depthBias) };
+
+        const float bF0[3] = { cx,                 botY + 22.0f,          MetricDepthKey(botY + 22.0f,          worldZBase, depthBias) };
+        const float bF1[3] = { cx + 22.0f,         botY,                  MetricDepthKey(botY,                  worldZBase, depthBias) };
+        const float bB1[3] = { cx + 22.0f - slabT, botY - slabT,          MetricDepthKey(botY - slabT,          worldZBase, depthBias) };
+        const float bB0[3] = { cx - slabT,         botY + 22.0f - slabT,  MetricDepthKey(botY + 22.0f - slabT,  worldZBase, depthBias) };
+
+        const float nTop[3] = { 0.0f, 0.0f, 1.0f };
+        PushQuad(tB0, tF0, tF1, tB1, nTop, albedoRgb, mat, 1.0f, 0.98f, worldZTop, worldZTop, flags, targetIndices);
+
+        // Outer SE vertical facade (visible front face)
+        float nSE[3] = { 0.44f, 0.44f, 0.78f };
+        Normalize3(nSE);
+        PushQuad(tF0, tF1, bF1, bF0, nSE, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+
+        // Inner NW back face (watertight shadow volume)
+        float nNW[3] = { -0.44f, -0.44f, 0.78f };
+        Normalize3(nNW);
+        PushQuad(tB1, tB0, bB0, bB1, nNW, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+
+        if (emitCapSW)
+        {
+            float nSW[3] = { -0.44f, 0.44f, 0.78f };
+            Normalize3(nSW);
+            PushQuad(tB0, tF0, bF0, bB0, nSW, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+        }
+        if (emitCapNE)
+        {
+            float nNE[3] = { 0.44f, -0.44f, 0.78f };
+            Normalize3(nNE);
+            PushQuad(tF1, tB1, bB1, bF1, nNE, albedoRgb, mat, 0.98f, 0.92f, worldZTop, worldZBase, flags, targetIndices);
+        }
+    }
+
+    // Emits a slender corner post aligned flush with the tile's South vertex S=(cx, cyBottom+22)
+    // so building corner posts never jut past adjacent wall planes or cast seams onto bystanders.
+    void PushCornerPostAtSouth(
+        float cx,
+        float cyBottom,
+        float postHalfT,
+        float heightPx,
+        float depthBias,
+        float worldZBase,
+        float worldZTop,
+        const float albedoRgb[3],
+        const DioramaMaterialParams &mat,
+        uint32_t flags,
+        std::vector<uint32_t> &targetIndices)
+    {
+        PushIsoBox(
+            cx,
+            cyBottom + 22.0f - postHalfT,
+            postHalfT,
+            postHalfT,
+            heightPx,
+            depthBias,
+            worldZBase,
+            worldZTop,
+            albedoRgb,
+            mat,
+            flags,
+            targetIndices);
+    }
+
+    // Emits a realistic 3D tapered tree shadow proxy (slender grounded trunk + 8-sided
+    // double-cone rounded canopy crown in metric-3D space) for MOD-041 PCSS sun shadows.
+    void PushTaperedTreeShadowProxy(
+        float cx,
+        float cyBottom,
+        float crownRadiusPx,
+        float totalHeightPx,
+        float worldZBase,
+        const float albedoRgb[3],
+        const DioramaMaterialParams &mat,
+        uint32_t proxyFlags,
+        std::vector<uint32_t> &targetIndices)
+    {
+        // 1. Slender grounded trunk prism (crisp trunk contact shadow at base)
+        const float trunkH = totalHeightPx * 0.44f;
+        PushIsoBox(
+            cx,
+            cyBottom,
+            4.5f,
+            4.5f,
+            trunkH,
+            0.01f,
+            worldZBase,
+            worldZBase + trunkH * 0.25f,
+            albedoRgb,
+            mat,
+            proxyFlags,
+            targetIndices);
+
+        // 2. 8-sided rounded double-cone canopy crown elevated above trunk so PCSS
+        //    blocker-distance scaling naturally softens the outer foliage penumbra.
+        const float hBot = totalHeightPx * 0.32f;
+        const float hMid = totalHeightPx * 0.62f;
+        const float hTop = totalHeightPx * 0.98f;
+        const float zBot = worldZBase + hBot * 0.25f;
+        const float zMid = worldZBase + hMid * 0.25f;
+        const float zTop = worldZBase + hTop * 0.25f;
+        const float rBot = crownRadiusPx * 0.46f;
+        const float rMid = crownRadiusPx * 0.95f;
+
+        constexpr int kSides = 8;
+        constexpr float kTwoPi = 6.28318530718f;
+        uint32_t botRing[kSides] = {};
+        uint32_t midRing[kSides] = {};
+        for (int s = 0; s < kSides; ++s)
+        {
+            const float ang = (float(s) / float(kSides)) * kTwoPi;
+            const float ca = std::cos(ang);
+            const float sa = std::sin(ang);
+
+            float nSide[3] = { ca * 0.38f, sa * 0.38f, 0.88f };
+            Normalize3(nSide);
+
+            const float bx = cx + ca * rBot;
+            const float by = (cyBottom - hBot) + sa * rBot;
+            botRing[s] = PushVertex(
+                bx, by, MetricDepthKey(by, zBot, 0.01f), nSide, 0.5f, 1.0f, albedoRgb, 1.0f,
+                mat, 0.92f, zBot, proxyFlags);
+
+            const float mx = cx + ca * rMid;
+            const float my = (cyBottom - hMid) + sa * rMid;
+            midRing[s] = PushVertex(
+                mx, my, MetricDepthKey(my, zMid, 0.01f), nSide, 0.5f, 0.5f, albedoRgb, 1.0f,
+                mat, 1.0f, zMid, proxyFlags);
+        }
+
+        const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+        const float apexY = cyBottom - hTop;
+        const uint32_t vApex = PushVertex(
+            cx, apexY, MetricDepthKey(apexY, zTop, 0.01f), nUp, 0.5f, 0.0f, albedoRgb, 1.0f,
+            mat, 1.0f, zTop, proxyFlags);
+        const float botCenterY = cyBottom - hBot;
+        const uint32_t vBotCenter = PushVertex(
+            cx, botCenterY, MetricDepthKey(botCenterY, zBot, 0.01f), nUp, 0.5f, 1.0f, albedoRgb,
+            1.0f, mat, 0.90f, zBot, proxyFlags);
+
+        for (int s = 0; s < kSides; ++s)
+        {
+            const int sNext = (s + 1) % kSides;
+            // Lower tapered skirt (botRing -> midRing)
+            PushTri(botRing[s], midRing[s], midRing[sNext], targetIndices);
+            PushTri(botRing[s], midRing[sNext], botRing[sNext], targetIndices);
+            // Upper tapered dome (midRing -> apex)
+            PushTri(midRing[s], vApex, midRing[sNext], targetIndices);
+            // Bottom canopy cap (closes underside for grazing/overhead sun angles)
+            PushTri(vBotCenter, botRing[sNext], botRing[s], targetIndices);
+        }
     }
 
     // Emits a vertical cliff skirt quad along an edge from upper endpoints down to lower Z.
@@ -260,22 +525,24 @@ struct MeshBuilder
         float x0,
         float y0Top,
         float y0Bot,
-        float d0,
         float x1,
         float y1Top,
         float y1Bot,
-        float d1,
+        float depthBias,
         const float normal[3],
-        float zTop,
+        float z0Top,
+        float z1Top,
         float zBot,
         const DioramaMaterialParams &cliffMat,
         std::vector<uint32_t> &targetIndices)
     {
-        const float p0[3] = { x0, y0Top, d0 - 0.005f };
-        const float p1[3] = { x1, y1Top, d1 - 0.005f };
-        const float p2[3] = { x1, y1Bot, d1 - 0.005f };
-        const float p3[3] = { x0, y0Bot, d0 - 0.005f };
+        const float p0[3] = { x0, y0Top, MetricDepthKey(y0Top, z0Top, depthBias) };
+        const float p1[3] = { x1, y1Top, MetricDepthKey(y1Top, z1Top, depthBias) };
+        const float p2[3] = { x1, y1Bot, MetricDepthKey(y1Bot, zBot, depthBias) };
+        const float p3[3] = { x0, y0Bot, MetricDepthKey(y0Bot, zBot, depthBias) };
+        const float zTopAvg = std::max(z0Top, z1Top);
         const uint32_t flags = MaterialFlagsFromParams(cliffMat, true, false);
+        // Gentle vertex AO keeps cliff embankments sculpted and readable (never crushed black).
         PushQuad(
             p0,
             p1,
@@ -284,9 +551,9 @@ struct MeshBuilder
             normal,
             cliffMat.baseColorTint,
             cliffMat,
-            0.90f,
-            0.55f,
-            zTop,
+            0.98f,
+            0.86f,
+            zTopAvg,
             zBot,
             flags,
             targetIndices);
@@ -313,10 +580,234 @@ static inline void BlendAlbedoColor(
     }
 }
 
+enum class WallOrientation : uint8_t
+{
+    NWSE = 0, // Runs along tx (W->S edge, outer face SW)
+    NESW = 1, // Runs along ty (S->E edge, outer face SE)
+    Corner = 2,
+    Post = 3,
+};
+
+static inline bool IsWallPostGraphic(uint16_t g)
+{
+    switch (g)
+    {
+        case 0x0009u:
+        case 0x0017u:
+        case 0x001Du:
+        case 0x0027u:
+        case 0x0036u:
+        case 0x0040u:
+        case 0x0044u:
+        case 0x005Au:
+        case 0x0062u:
+        case 0x0066u:
+        case 0x006Cu:
+        case 0x00CCu:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool IsWallCornerGraphic(uint16_t g)
+{
+    switch (g)
+    {
+        case 0x0006u:
+        case 0x0010u:
+        case 0x0014u:
+        case 0x001Au:
+        case 0x0024u:
+        case 0x0033u:
+        case 0x003Du:
+        case 0x0041u:
+        case 0x0052u:
+        case 0x0059u:
+        case 0x0065u:
+        case 0x006Bu:
+        case 0x006Du:
+        case 0x00C7u:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool IsThickCastleWallGraphic(uint16_t g)
+{
+    return (g >= 0x001Au && g <= 0x0027u) || (g >= 0x0057u && g <= 0x0079u) ||
+           (g >= 0x00C6u && g <= 0x00CDu);
+}
+
+static inline WallOrientation InferWallOrientationFromGraphic(
+    uint16_t g, DioramaExtrusionTemplate tmpl)
+{
+    if (IsWallPostGraphic(g))
+    {
+        return WallOrientation::Post;
+    }
+    if (IsWallCornerGraphic(g))
+    {
+        return WallOrientation::Corner;
+    }
+    switch (g)
+    {
+        // Verified NW-SE (left-half W->S) UO wall graphics
+        case 0x0007u: case 0x000Au: case 0x000Cu: case 0x000Eu:
+        case 0x0012u: case 0x0016u: case 0x0018u: case 0x001Cu:
+        case 0x0025u: case 0x0031u: case 0x0034u: case 0x0037u:
+        case 0x0039u: case 0x003Bu: case 0x003Eu: case 0x0042u:
+        case 0x0048u: case 0x004Du: case 0x0050u: case 0x0053u:
+        case 0x0055u: case 0x0058u: case 0x005Eu: case 0x005Fu:
+        case 0x0063u: case 0x0068u: case 0x0069u: case 0x006Fu:
+        case 0x0070u: case 0x0078u: case 0x00C8u:
+            return WallOrientation::NWSE;
+
+        // Verified NE-SW (right-half S->E) UO wall graphics
+        case 0x0008u: case 0x000Bu: case 0x000Du: case 0x000Fu:
+        case 0x0011u: case 0x0015u: case 0x0019u: case 0x001Bu:
+        case 0x001Fu: case 0x0020u: case 0x0026u: case 0x0035u:
+        case 0x0038u: case 0x003Au: case 0x003Cu: case 0x003Fu:
+        case 0x0043u: case 0x0046u: case 0x0049u: case 0x004Bu:
+        case 0x004Cu: case 0x0054u: case 0x0056u: case 0x0057u:
+        case 0x005Du: case 0x0064u: case 0x006Au: case 0x006Eu:
+        case 0x0071u: case 0x0079u:
+            return WallOrientation::NESW;
+
+        default:
+            break;
+    }
+    if (tmpl == DioramaExtrusionTemplate::ThinWallNorthEast)
+    {
+        return WallOrientation::NESW;
+    }
+    if (tmpl == DioramaExtrusionTemplate::WallCornerPillar ||
+        tmpl == DioramaExtrusionTemplate::MultiHouseBlock)
+    {
+        return WallOrientation::Corner;
+    }
+    return WallOrientation::NWSE;
+}
+
+static inline float ComputeRoofSurfaceZ(int8_t instZ, float heightPx)
+{
+    // Measured UO roof shingle sprites (0x0595..0x05D0) leave the bottom ~20px of their
+    // canvas transparent so the actual shingled diamond rests ~20..23px above cyBottom
+    // (zSurf = instZ + 5.0..5.75). Matching this exact elevation eliminates roof-eave
+    // double-edge ghosting onto adjacent walls, grass, and cobblestones.
+    const float liftPx = 20.0f + Clamp01((heightPx - 12.0f) * (1.0f / 16.0f)) * 3.0f;
+    return float(instZ) + liftPx * 0.25f;
+}
+
+struct ChunkArchContext
+{
+    struct WallCell
+    {
+        static constexpr int kMaxLevels = 4;
+        int8_t z[kMaxLevels];
+        uint8_t count;
+    };
+
+    struct RoofCell
+    {
+        bool hasRoof;
+        float surfZ;
+    };
+
+    WallCell walls[kDioramaChunkTiles][kDioramaChunkTiles];
+    RoofCell roofs[kDioramaChunkTiles][kDioramaChunkTiles];
+
+    void Clear()
+    {
+        for (int lx = 0; lx < kDioramaChunkTiles; ++lx)
+        {
+            for (int ly = 0; ly < kDioramaChunkTiles; ++ly)
+            {
+                walls[lx][ly].count = 0u;
+                roofs[lx][ly].hasRoof = false;
+                roofs[lx][ly].surfZ = 0.0f;
+            }
+        }
+    }
+
+    void AddWall(int32_t lx, int32_t ly, int8_t z)
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return;
+        }
+        WallCell &c = walls[lx][ly];
+        for (uint8_t i = 0u; i < c.count; ++i)
+        {
+            if (std::abs(int(c.z[i]) - int(z)) <= 2)
+            {
+                return;
+            }
+        }
+        if (c.count < WallCell::kMaxLevels)
+        {
+            c.z[c.count++] = z;
+        }
+    }
+
+    bool HasWallNear(int32_t lx, int32_t ly, int8_t z) const
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return false;
+        }
+        const WallCell &c = walls[lx][ly];
+        for (uint8_t i = 0u; i < c.count; ++i)
+        {
+            if (std::abs(int(c.z[i]) - int(z)) <= 8)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void AddRoof(int32_t lx, int32_t ly, float surfZ)
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return;
+        }
+        RoofCell &r = roofs[lx][ly];
+        if (!r.hasRoof || surfZ > r.surfZ)
+        {
+            r.hasRoof = true;
+            r.surfZ = surfZ;
+        }
+    }
+
+    bool GetRoofNear(int32_t lx, int32_t ly, float refZ, float *outZ) const
+    {
+        if (lx < 0 || lx >= kDioramaChunkTiles || ly < 0 || ly >= kDioramaChunkTiles)
+        {
+            return false;
+        }
+        const RoofCell &r = roofs[lx][ly];
+        if (!r.hasRoof || std::fabs(r.surfZ - refZ) > 6.5f)
+        {
+            return false;
+        }
+        if (outZ != nullptr)
+        {
+            *outZ = r.surfZ;
+        }
+        return true;
+    }
+};
+
 static void EmitStaticArchitecture(
     MeshBuilder &builder,
+    const ChunkArchContext &ctx,
     const DioramaStaticInstance &inst,
     const DioramaMaterialParams &mat,
+    int32_t lx,
+    int32_t ly,
     int32_t worldTileX,
     int32_t worldTileY,
     std::vector<uint32_t> &opaqueIndices,
@@ -324,11 +815,9 @@ static void EmitStaticArchitecture(
 {
     const float cx = float(worldTileX - worldTileY) * 22.0f;
     const float cyBottom = float(worldTileX + worldTileY) * 22.0f - float(inst.z) * 4.0f;
-    const float depthKey = TileDepthKey(float(worldTileX), float(worldTileY), float(inst.z));
     const float hUnits = (inst.height > 0u) ? float(inst.height) : 4.0f;
     const float heightPx = std::max(4.0f, hUnits * 4.0f);
     const float zBase = float(inst.z);
-    const float zTop = zBase + hUnits;
 
     float albedoRgb[3] = {};
     BlendAlbedoColor(mat, inst.hasBaseColor, inst.baseColorRgb, albedoRgb);
@@ -343,12 +832,11 @@ static void EmitStaticArchitecture(
 
         case DioramaExtrusionTemplate::FlatFloorDecal:
         {
-            const float d = depthKey + 0.02f;
             const float nUp[3] = { 0.0f, 0.0f, 1.0f };
-            const float pN[3] = { cx, cyBottom - 22.0f, d - 0.01f };
-            const float pE[3] = { cx + 22.0f, cyBottom, d };
-            const float pS[3] = { cx, cyBottom + 22.0f, d + 0.01f };
-            const float pW[3] = { cx - 22.0f, cyBottom, d };
+            const float pN[3] = { cx, cyBottom - 22.0f, MetricDepthKey(cyBottom - 22.0f, zBase, 0.005f) };
+            const float pE[3] = { cx + 22.0f, cyBottom, MetricDepthKey(cyBottom, zBase, 0.005f) };
+            const float pS[3] = { cx, cyBottom + 22.0f, MetricDepthKey(cyBottom + 22.0f, zBase, 0.005f) };
+            const float pW[3] = { cx - 22.0f, cyBottom, MetricDepthKey(cyBottom, zBase, 0.005f) };
             builder.PushQuad(
                 pN, pE, pS, pW, nUp, albedoRgb, mat, 1.0f, 0.98f, zBase, zBase, flags,
                 opaqueIndices);
@@ -357,64 +845,128 @@ static void EmitStaticArchitecture(
         }
 
         case DioramaExtrusionTemplate::ThinWallNorthWest:
-        {
-            const float wallH = std::max(heightPx, 64.0f);
-            builder.PushIsoBox(
-                cx - 6.0f, cyBottom - 6.0f, 16.0f, 6.0f, wallH, depthKey + 0.04f, zBase,
-                zBase + wallH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
-            ++builder.mesh->architecturalMeshCount;
-            break;
-        }
-
         case DioramaExtrusionTemplate::ThinWallNorthEast:
-        {
-            const float wallH = std::max(heightPx, 64.0f);
-            builder.PushIsoBox(
-                cx + 6.0f, cyBottom - 6.0f, 16.0f, 6.0f, wallH, depthKey + 0.04f, zBase,
-                zBase + wallH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
-            ++builder.mesh->architecturalMeshCount;
-            break;
-        }
-
         case DioramaExtrusionTemplate::WallCornerPillar:
         case DioramaExtrusionTemplate::MultiHouseBlock:
         {
-            const float wallH = std::max(heightPx, 60.0f);
-            builder.PushIsoBox(
-                cx, cyBottom, 14.0f, 12.0f, wallH, depthKey + 0.04f, zBase,
-                zBase + wallH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
+            const float wallH = (inst.height > 0u) ? std::max(heightPx, 8.0f) : 64.0f;
+            const float zTop = zBase + wallH * 0.25f;
+            const float slabT = IsThickCastleWallGraphic(inst.graphic) ? 8.0f : 5.5f;
+
+            // Check explicit corner posts first so corner posts (e.g. 0x0036, 0x005a) never
+            // extrude a full 22px slab past the corner of a building onto bystanders.
+            if (IsWallPostGraphic(inst.graphic))
+            {
+                builder.PushCornerPostAtSouth(
+                    cx, cyBottom, slabT * 0.85f, wallH, 0.01f, zBase, zTop,
+                    albedoRgb, mat, flags, opaqueIndices);
+                ++builder.mesh->architecturalMeshCount;
+                break;
+            }
+
+            const bool hasNW = ctx.HasWallNear(lx - 1, ly, inst.z);
+            const bool hasSE = ctx.HasWallNear(lx + 1, ly, inst.z);
+            const bool hasNE = ctx.HasWallNear(lx, ly - 1, inst.z);
+            const bool hasSW = ctx.HasWallNear(lx, ly + 1, inst.z);
+            const bool connNWSE = hasNW || hasSE;
+            const bool connNESW = hasNE || hasSW;
+
+            WallOrientation orient = InferWallOrientationFromGraphic(inst.graphic, mat.extrusionTemplate);
+            if (IsWallCornerGraphic(inst.graphic) || (connNWSE && connNESW))
+            {
+                orient = WallOrientation::Corner;
+            }
+            else if (connNWSE && !connNESW)
+            {
+                orient = WallOrientation::NWSE;
+            }
+            else if (connNESW && !connNWSE)
+            {
+                orient = WallOrientation::NESW;
+            }
+
+            if (orient == WallOrientation::NWSE)
+            {
+                builder.PushWallSlabNWSE(
+                    cx, cyBottom, slabT, wallH, 0.01f, zBase, zTop,
+                    !hasNW, !hasSE, albedoRgb, mat, flags, opaqueIndices);
+            }
+            else if (orient == WallOrientation::NESW)
+            {
+                builder.PushWallSlabNESW(
+                    cx, cyBottom, slabT, wallH, 0.01f, zBase, zTop,
+                    !hasSW, !hasNE, albedoRgb, mat, flags, opaqueIndices);
+            }
+            else if (orient == WallOrientation::Post)
+            {
+                builder.PushCornerPostAtSouth(
+                    cx, cyBottom, slabT * 0.85f, wallH, 0.01f, zBase, zTop,
+                    albedoRgb, mat, flags, opaqueIndices);
+            }
+            else
+            {
+                // L-corner union: flush W->S and S->E slabs joined seamlessly at S=(cx, cyBottom+22).
+                builder.PushWallSlabNWSE(
+                    cx, cyBottom, slabT, wallH, 0.01f, zBase, zTop,
+                    !hasNW, false, albedoRgb, mat, flags, opaqueIndices);
+                builder.PushWallSlabNESW(
+                    cx, cyBottom, slabT, wallH, 0.01f, zBase, zTop,
+                    false, !hasNE, albedoRgb, mat, flags, opaqueIndices);
+            }
             ++builder.mesh->architecturalMeshCount;
             break;
         }
 
         case DioramaExtrusionTemplate::DoorwayArchFrame:
         {
-            // Curated hollow doorway arch: two slender side jambs + top lintel beam
-            // leaving the central passage 100% open & unobstructed (ADR-006 §3 #3).
-            const float archH = std::max(heightPx, 68.0f);
-            const float lintelH = 14.0f;
-            const float jambH = std::max(16.0f, archH - lintelH);
-            // Left jamb
-            builder.PushIsoBox(
-                cx - 14.0f, cyBottom + 2.0f, 5.0f, 5.0f, jambH, depthKey + 0.03f, zBase,
-                zBase + jambH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
-            // Right jamb
-            builder.PushIsoBox(
-                cx + 14.0f, cyBottom + 2.0f, 5.0f, 5.0f, jambH, depthKey + 0.03f, zBase,
-                zBase + jambH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
-            // Overhead lintel spanning both jambs
-            builder.PushIsoBox(
-                cx, cyBottom - jambH + 2.0f, 19.0f, 6.0f, lintelH, depthKey + 0.05f,
-                zBase + jambH * 0.25f, zBase + archH * 0.25f, albedoRgb, mat, flags, opaqueIndices);
+            // Curated hollow doorway arch: two slender jambs + top lintel aligned to the
+            // adjacent wall plane, keeping the central passage 100% open (ADR-006 §3 #3).
+            const float archH = (inst.height > 0u) ? std::max(heightPx, 24.0f) : 68.0f;
+            const float lintelH = std::min(14.0f, archH * 0.35f);
+            const float jambH = std::max(12.0f, archH - lintelH);
+            const float zJambTop = zBase + jambH * 0.25f;
+            const float zArchTop = zBase + archH * 0.25f;
+
+            const bool connNWSE =
+                ctx.HasWallNear(lx - 1, ly, inst.z) || ctx.HasWallNear(lx + 1, ly, inst.z);
+            const bool connNESW =
+                ctx.HasWallNear(lx, ly - 1, inst.z) || ctx.HasWallNear(lx, ly + 1, inst.z);
+
+            if (connNESW && !connNWSE)
+            {
+                // Align jambs & lintel along S->E edge ((cx, cyBottom+22) -> (cx+22, cyBottom))
+                builder.PushIsoBox(
+                    cx + 3.0f, cyBottom + 18.0f, 3.5f, 3.5f, jambH, 0.01f, zBase,
+                    zJambTop, albedoRgb, mat, flags, opaqueIndices);
+                builder.PushIsoBox(
+                    cx + 19.0f, cyBottom + 2.0f, 3.5f, 3.5f, jambH, 0.01f, zBase,
+                    zJambTop, albedoRgb, mat, flags, opaqueIndices);
+                builder.PushWallSlabNESW(
+                    cx, cyBottom - jambH, 5.0f, lintelH, 0.012f, zJambTop, zArchTop,
+                    true, true, albedoRgb, mat, flags, opaqueIndices);
+            }
+            else
+            {
+                // Default / NW-SE alignment along W->S edge ((cx-22, cyBottom) -> (cx, cyBottom+22))
+                builder.PushIsoBox(
+                    cx - 19.0f, cyBottom + 2.0f, 3.5f, 3.5f, jambH, 0.01f, zBase,
+                    zJambTop, albedoRgb, mat, flags, opaqueIndices);
+                builder.PushIsoBox(
+                    cx - 3.0f, cyBottom + 18.0f, 3.5f, 3.5f, jambH, 0.01f, zBase,
+                    zJambTop, albedoRgb, mat, flags, opaqueIndices);
+                builder.PushWallSlabNWSE(
+                    cx, cyBottom - jambH, 5.0f, lintelH, 0.012f, zJambTop, zArchTop,
+                    true, true, albedoRgb, mat, flags, opaqueIndices);
+            }
             ++builder.mesh->architecturalMeshCount;
             break;
         }
 
         case DioramaExtrusionTemplate::ColumnPillar:
         {
-            const float colH = std::max(heightPx, 56.0f);
-            builder.PushIsoBox(
-                cx, cyBottom, 7.5f, 7.5f, colH, depthKey + 0.03f, zBase, zBase + colH * 0.25f,
+            const float colH = (inst.height > 0u) ? std::max(heightPx, 16.0f) : 56.0f;
+            builder.PushCornerPostAtSouth(
+                cx, cyBottom, 6.0f, colH, 0.01f, zBase, zBase + colH * 0.25f,
                 albedoRgb, mat, flags, opaqueIndices);
             ++builder.mesh->architecturalMeshCount;
             break;
@@ -424,7 +976,7 @@ static void EmitStaticArchitecture(
         {
             const float deckH = std::max(6.0f, std::min(heightPx, 20.0f));
             builder.PushIsoBox(
-                cx, cyBottom, 21.0f, 21.0f, deckH, depthKey + 0.03f, zBase, zBase + deckH * 0.25f,
+                cx, cyBottom, 22.0f, 22.0f, deckH, 0.01f, zBase, zBase + deckH * 0.25f,
                 albedoRgb, mat, flags, opaqueIndices);
             ++builder.mesh->architecturalMeshCount;
             break;
@@ -432,43 +984,137 @@ static void EmitStaticArchitecture(
 
         case DioramaExtrusionTemplate::RoofSlope:
         {
-            // Watertight 4-face hipped roof connecting raised apex to all four diamond eaves
-            // (NE, SE, SW, NW) with strictly positive non-degenerate triangle areas and unit normals.
-            const float eaveLift = std::max(8.0f, heightPx * 0.25f);
-            const float eaveY = cyBottom - eaveLift;
-            const float roofRise = 14.0f; // Strictly < 22.0 so apex never coincides with pEaveN
-            const float d = depthKey + 0.06f;
+            // Continuous smooth-plane roof tile aligned to UO's true roof sprite surface
+            // (+20..23px above cyBottom) with shared bit-exact corner elevations across
+            // adjacent roof tiles, zero per-tile dome bumps, and 1.5px free-eave inset so
+            // scalloped roof shingles never show washboard row banding or double-edge ghosting.
+            const float zC = ComputeRoofSurfaceZ(inst.z, heightPx);
+            const float baseScreenY = float(worldTileX + worldTileY) * 22.0f;
 
-            const float pApex[3]  = { cx, eaveY - roofRise, d };
-            const float pEaveN[3] = { cx, eaveY - 22.0f, d - 0.02f };
-            const float pEaveE[3] = { cx + 22.0f, eaveY, d };
-            const float pEaveS[3] = { cx, eaveY + 22.0f, d + 0.02f };
-            const float pEaveW[3] = { cx - 22.0f, eaveY, d };
+            float zXm = zC, zXp = zC, zYm = zC, zYp = zC;
+            const bool hasXm = ctx.GetRoofNear(lx - 1, ly, zC, &zXm);
+            const bool hasXp = ctx.GetRoofNear(lx + 1, ly, zC, &zXp);
+            const bool hasYm = ctx.GetRoofNear(lx, ly - 1, zC, &zYm);
+            const bool hasYp = ctx.GetRoofNear(lx, ly + 1, zC, &zYp);
 
-            float nNE[3] = { 0.45f, -0.45f, 0.77f };
-            float nSE[3] = { 0.45f, 0.45f, 0.77f };
-            float nSW[3] = { -0.45f, 0.45f, 0.77f };
-            float nNW[3] = { -0.45f, -0.45f, 0.77f };
-            Normalize3(nNE);
-            Normalize3(nSE);
-            Normalize3(nSW);
-            Normalize3(nNW);
+            float dzDx = 0.0f;
+            if (hasXm && hasXp)
+            {
+                const float dL = zC - zXm;
+                const float dR = zXp - zC;
+                // Only extrapolate monotonic slope; gable ridges & valleys bend cleanly at the center.
+                if (dL * dR > 0.0f)
+                {
+                    dzDx = 0.5f * (zXp - zXm);
+                }
+            }
+            else if (hasXp)
+            {
+                dzDx = zXp - zC;
+            }
+            else if (hasXm)
+            {
+                dzDx = zC - zXm;
+            }
+
+            float dzDy = 0.0f;
+            if (hasYm && hasYp)
+            {
+                const float dU = zC - zYm;
+                const float dD = zYp - zC;
+                if (dU * dD > 0.0f)
+                {
+                    dzDy = 0.5f * (zYp - zYm);
+                }
+            }
+            else if (hasYp)
+            {
+                dzDy = zYp - zC;
+            }
+            else if (hasYm)
+            {
+                dzDy = zC - zYm;
+            }
+
+            auto evalCornerZ = [&](int sx, int sy) -> float {
+                float xPart = 0.5f * float(sx) * dzDx;
+                if (sx < 0 && hasXm) xPart = 0.5f * (zXm - zC);
+                else if (sx > 0 && hasXp) xPart = 0.5f * (zXp - zC);
+
+                float yPart = 0.5f * float(sy) * dzDy;
+                if (sy < 0 && hasYm) yPart = 0.5f * (zYm - zC);
+                else if (sy > 0 && hasYp) yPart = 0.5f * (zYp - zC);
+
+                return zC + xPart + yPart;
+            };
+
+            const float zN = evalCornerZ(-1, -1);
+            const float zE = evalCornerZ(+1, -1);
+            const float zS = evalCornerZ(+1, +1);
+            const float zW = evalCornerZ(-1, +1);
+
+            // Inset ONLY outer free eave edges by 1.5px along the missing-neighbor axis so
+            // interior shared tile edges stay 100% sealed bit-for-bit while outer scalloped
+            // roof edges never bleed roof G-Buffer depth/normals onto walls or grass behind them.
+            constexpr float kOuterInset = 1.5f;
+            auto makeCorner = [&](int sx, int sy, float cornerZ, float outP[3]) {
+                // Nominal diamond offsets: N=(0,-22), E=(+22,0), S=(0,+22), W=(-22,0)
+                // Unit tile-grid axes in screen XY: +tx -> (+22,+22), +ty -> (-22,+22)
+                const bool missingX = (sx < 0) ? !hasXm : !hasXp;
+                const bool missingY = (sy < 0) ? !hasYm : !hasYp;
+                const float ix = missingX ? (-float(sx) * kOuterInset) : 0.0f;
+                const float iy = missingY ? (-float(sy) * kOuterInset) : 0.0f;
+                const float offX = float(sx - sy) * 11.0f + (ix - iy);
+                const float offY = float(sx + sy) * 11.0f + (ix + iy);
+                const float px = cx + offX;
+                const float py = baseScreenY + offY - cornerZ * 4.0f;
+                outP[0] = px;
+                outP[1] = py;
+                outP[2] = MetricDepthKey(py, cornerZ, 0.02f);
+            };
+
+            float pEaveN[3], pEaveE[3], pEaveS[3], pEaveW[3];
+            makeCorner(-1, -1, zN, pEaveN);
+            makeCorner(+1, -1, zE, pEaveE);
+            makeCorner(+1, +1, zS, pEaveS);
+            makeCorner(-1, +1, zW, pEaveW);
+
+            const float centerY = baseScreenY - zC * 4.0f;
+            const float pCenter[3] = { cx, centerY, MetricDepthKey(centerY, zC, 0.02f) };
+
+            // True continuous roof slope normal in metric-3D (gently softened toward +Z so
+            // shadow-side roof pitches remain legible and never washboard-band across rows).
+            const float tX[3] = { 22.0f, 22.0f, ((zE + zS) - (zN + zW)) * 2.0f };
+            const float tY[3] = { -22.0f, 22.0f, ((zW + zS) - (zN + zE)) * 2.0f };
+            float nRoof[3] = { 0.0f, 0.0f, 1.0f };
+            Cross3(tX, tY, nRoof);
+            if (nRoof[2] < 0.0f)
+            {
+                nRoof[0] = -nRoof[0];
+                nRoof[1] = -nRoof[1];
+                nRoof[2] = -nRoof[2];
+            }
+            Normalize3(nRoof);
+            nRoof[0] *= 0.55f;
+            nRoof[1] *= 0.55f;
+            nRoof[2] = nRoof[2] * 0.55f + 0.45f;
+            Normalize3(nRoof);
 
             auto pushSlopeTri = [&](const float a[3], const float b[3], const float c[3],
-                                    const float nrm[3]) {
+                                    float zA, float zB, float zCtri) {
                 const uint32_t va = builder.PushVertex(
-                    a[0], a[1], a[2], nrm, 0.5f, 0.0f, albedoRgb, 1.0f, mat, 1.0f, zTop, flags);
+                    a[0], a[1], a[2], nRoof, 0.5f, 0.5f, albedoRgb, 1.0f, mat, 1.0f, zA, flags);
                 const uint32_t vb = builder.PushVertex(
-                    b[0], b[1], b[2], nrm, 0.0f, 1.0f, albedoRgb, 1.0f, mat, 0.88f, zBase, flags);
+                    b[0], b[1], b[2], nRoof, 0.0f, 1.0f, albedoRgb, 1.0f, mat, 0.98f, zB, flags);
                 const uint32_t vc = builder.PushVertex(
-                    c[0], c[1], c[2], nrm, 1.0f, 1.0f, albedoRgb, 1.0f, mat, 0.88f, zBase, flags);
+                    c[0], c[1], c[2], nRoof, 1.0f, 1.0f, albedoRgb, 1.0f, mat, 0.98f, zCtri, flags);
                 builder.PushTri(va, vb, vc, opaqueIndices);
             };
 
-            pushSlopeTri(pApex, pEaveN, pEaveE, nNE);
-            pushSlopeTri(pApex, pEaveE, pEaveS, nSE);
-            pushSlopeTri(pApex, pEaveS, pEaveW, nSW);
-            pushSlopeTri(pApex, pEaveW, pEaveN, nNW);
+            pushSlopeTri(pCenter, pEaveN, pEaveE, zC, zN, zE);
+            pushSlopeTri(pCenter, pEaveE, pEaveS, zC, zE, zS);
+            pushSlopeTri(pCenter, pEaveS, pEaveW, zC, zS, zW);
+            pushSlopeTri(pCenter, pEaveW, pEaveN, zC, zW, zN);
             ++builder.mesh->architecturalMeshCount;
             break;
         }
@@ -477,35 +1123,57 @@ static void EmitStaticArchitecture(
         default:
         {
             // Oriented PBR card facing the orthographic camera + compact proxy shadow volume.
+            // For foliage/trees, clear CastsShadow on the flat billboard card so sunShadowMap
+            // rasterizes ONLY the realistic 3D tapered trunk + octagonal canopy proxy below!
             const float cardHalfW = mat.isFoliage ? 22.0f : 14.0f;
             const float cardH = mat.isFoliage ? std::max(heightPx, 72.0f) : std::max(heightPx, 24.0f);
-            const float nCard[3] = { 0.0f, 0.4472136f, 0.8944272f };
-            const float dCard = depthKey + 0.03f;
-            const float p0[3] = { cx - cardHalfW, cyBottom - cardH, dCard };
-            const float p1[3] = { cx + cardHalfW, cyBottom - cardH, dCard };
-            const float p2[3] = { cx + cardHalfW, cyBottom, dCard };
-            const float p3[3] = { cx - cardHalfW, cyBottom, dCard };
+            const float zCardTop = zBase + cardH * 0.25f;
+            const float nCard[3] = { 0.0f, 0.25f, 0.9682458f };
+            const float dTop = MetricDepthKey(cyBottom - cardH, zCardTop, 0.015f);
+            const float dBot = MetricDepthKey(cyBottom, zBase, 0.015f);
+            const float p0[3] = { cx - cardHalfW, cyBottom - cardH, dTop };
+            const float p1[3] = { cx + cardHalfW, cyBottom - cardH, dTop };
+            const float p2[3] = { cx + cardHalfW, cyBottom, dBot };
+            const float p3[3] = { cx - cardHalfW, cyBottom, dBot };
+            const uint32_t cardFlags =
+                mat.isFoliage ? (flags & ~kDioramaVertexFlag_CastsShadow) : flags;
             builder.PushQuad(
-                p0, p1, p2, p3, nCard, albedoRgb, mat, 1.0f, 0.80f, zBase + cardH * 0.25f, zBase,
-                flags, opaqueIndices);
+                p0, p1, p2, p3, nCard, albedoRgb, mat, 1.0f, 0.88f, zCardTop, zBase,
+                cardFlags, opaqueIndices);
             ++builder.mesh->architecturalMeshCount;
 
             if (mat.castsShadow)
             {
-                // Proxy shadow caster volume for MOD-041 ShadowMapPass (compact iso prism).
-                builder.PushIsoBox(
-                    cx,
-                    cyBottom,
-                    cardHalfW * 0.55f,
-                    cardHalfW * 0.45f,
-                    cardH * 0.85f,
-                    depthKey + 0.02f,
-                    zBase,
-                    zBase + cardH * 0.22f,
-                    albedoRgb,
-                    mat,
-                    proxyFlags,
-                    shadowProxyIndices);
+                if (mat.isFoliage)
+                {
+                    builder.PushTaperedTreeShadowProxy(
+                        cx,
+                        cyBottom,
+                        cardHalfW,
+                        cardH,
+                        zBase,
+                        albedoRgb,
+                        mat,
+                        proxyFlags | kDioramaVertexFlag_CastsShadow,
+                        shadowProxyIndices);
+                }
+                else
+                {
+                    // Proxy shadow caster volume for props (compact tapered iso prism).
+                    builder.PushIsoBox(
+                        cx,
+                        cyBottom,
+                        cardHalfW * 0.50f,
+                        cardHalfW * 0.42f,
+                        cardH * 0.85f,
+                        0.01f,
+                        zBase,
+                        zBase + cardH * 0.2125f,
+                        albedoRgb,
+                        mat,
+                        proxyFlags | kDioramaVertexFlag_CastsShadow,
+                        shadowProxyIndices);
+                }
             }
             break;
         }
@@ -550,8 +1218,71 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
         DioramaMaterialTable_ClassifyLand(0x021Fu, 0ull, "stone cliff");
 
     // -----------------------------------------------------------------------
-    // 1. 8x8 Terrain Quads with Smooth Corner Heights & Cliff Skirt Extrusion
+    // 1. 8x8 Terrain Quads with Smooth Shared-Corner Normals & Cliff Skirts
     // -----------------------------------------------------------------------
+    // Build a shared 9x9 corner height grid so adjacent terrain tiles share identical
+    // smooth vertex normals across tile edges and quad diagonals (no faceted triangles).
+    float cornerZ[kDioramaChunkTiles + 1][kDioramaChunkTiles + 1] = {};
+    bool hasCornerZ[kDioramaChunkTiles + 1][kDioramaChunkTiles + 1] = {};
+    for (int32_t lx = 0; lx < kDioramaChunkTiles; ++lx)
+    {
+        for (int32_t ly = 0; ly < kDioramaChunkTiles; ++ly)
+        {
+            const DioramaLandCell &cell = input.land[lx][ly];
+            if (cell.ignored)
+            {
+                continue;
+            }
+            cornerZ[lx][ly] = float(cell.z);
+            hasCornerZ[lx][ly] = true;
+            cornerZ[lx + 1][ly] = float(cell.zX1);
+            hasCornerZ[lx + 1][ly] = true;
+            cornerZ[lx][ly + 1] = float(cell.zY1);
+            hasCornerZ[lx][ly + 1] = true;
+            cornerZ[lx + 1][ly + 1] = float(cell.zX1Y1);
+            hasCornerZ[lx + 1][ly + 1] = true;
+        }
+    }
+
+    float cornerNormal[kDioramaChunkTiles + 1][kDioramaChunkTiles + 1][3] = {};
+    for (int32_t gx = 0; gx <= kDioramaChunkTiles; ++gx)
+    {
+        for (int32_t gy = 0; gy <= kDioramaChunkTiles; ++gy)
+        {
+            if (!hasCornerZ[gx][gy])
+            {
+                cornerNormal[gx][gy][0] = 0.0f;
+                cornerNormal[gx][gy][1] = 0.0f;
+                cornerNormal[gx][gy][2] = 1.0f;
+                continue;
+            }
+            const int32_t gxL = (gx > 0 && hasCornerZ[gx - 1][gy]) ? (gx - 1) : gx;
+            const int32_t gxR = (gx < kDioramaChunkTiles && hasCornerZ[gx + 1][gy]) ? (gx + 1) : gx;
+            const int32_t gyU = (gy > 0 && hasCornerZ[gx][gy - 1]) ? (gy - 1) : gy;
+            const int32_t gyD = (gy < kDioramaChunkTiles && hasCornerZ[gx][gy + 1]) ? (gy + 1) : gy;
+            const float spanX = float(gxR - gxL);
+            const float spanY = float(gyD - gyU);
+            const float dzX =
+                (spanX > 0.0f) ? ((cornerZ[gxR][gy] - cornerZ[gxL][gy]) * 4.0f / spanX) : 0.0f;
+            const float dzY =
+                (spanY > 0.0f) ? ((cornerZ[gx][gyD] - cornerZ[gx][gyU]) * 4.0f / spanY) : 0.0f;
+            const float tX[3] = { 22.0f, 22.0f, dzX };
+            const float tY[3] = { -22.0f, 22.0f, dzY };
+            float n[3] = { 0.0f, 0.0f, 1.0f };
+            Cross3(tX, tY, n);
+            if (n[2] < 0.0f)
+            {
+                n[0] = -n[0];
+                n[1] = -n[1];
+                n[2] = -n[2];
+            }
+            Normalize3(n);
+            cornerNormal[gx][gy][0] = n[0];
+            cornerNormal[gx][gy][1] = n[1];
+            cornerNormal[gx][gy][2] = n[2];
+        }
+    }
+
     for (int32_t lx = 0; lx < kDioramaChunkTiles; ++lx)
     {
         for (int32_t ly = 0; ly < kDioramaChunkTiles; ++ly)
@@ -579,71 +1310,23 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
             const float centerPxX = float(tx - ty) * 22.0f;
             const float centerPxY = float(tx + ty) * 22.0f;
 
-            // Exact UO stretched-land isometric diamond vertex coordinates:
-            //   N = (tx,   ty  ) -> (centerX,      centerY - 22 - zN * 4)
-            //   E = (tx+1, ty  ) -> (centerX + 22, centerY      - zE * 4)
-            //   S = (tx+1, ty+1) -> (centerX,      centerY + 22 - zS * 4)
-            //   W = (tx,   ty+1) -> (centerX - 22, centerY      - zW * 4)
-            const float pN[3] = { centerPxX, centerPxY - 22.0f - zN * 4.0f,
-                                  TileDepthKey(float(tx), float(ty), zN - 1.0f) };
-            const float pE[3] = { centerPxX + 22.0f, centerPxY - zE * 4.0f,
-                                  TileDepthKey(float(tx) + 0.5f, float(ty), zE - 1.0f) };
-            const float pS[3] = { centerPxX, centerPxY + 22.0f - zS * 4.0f,
-                                  TileDepthKey(float(tx) + 0.5f, float(ty) + 0.5f, zS - 1.0f) };
-            const float pW[3] = { centerPxX - 22.0f, centerPxY - zW * 4.0f,
-                                  TileDepthKey(float(tx), float(ty) + 0.5f, zW - 1.0f) };
+            // Exact UO stretched-land isometric diamond vertex coordinates with continuous
+            // MetricDepthKey so shared corners match bit-for-bit across adjacent tiles and
+            // flat ground reconstructs to exact hPx == 4*z (zero sawtooth steps in GTAO/PCSS).
+            const float yN = centerPxY - 22.0f - zN * 4.0f;
+            const float yE = centerPxY - zE * 4.0f;
+            const float yS = centerPxY + 22.0f - zS * 4.0f;
+            const float yW = centerPxY - zW * 4.0f;
 
-            // Smooth world-space surface normals derived from corner height gradients
-            // (matches CMapBlock::CreateLandTextureRect tangent vectors).
-            float nN[3] = { 0.0f, 0.0f, 1.0f };
-            float nE[3] = { 0.0f, 0.0f, 1.0f };
-            float nS[3] = { 0.0f, 0.0f, 1.0f };
-            float nW[3] = { 0.0f, 0.0f, 1.0f };
-            {
-                const float eNE[3] = { 22.0f, 22.0f, (zE - zN) * 4.0f };
-                const float eNW[3] = { -22.0f, 22.0f, (zW - zN) * 4.0f };
-                Cross3(eNW, eNE, nN);
-                if (nN[2] < 0.0f)
-                {
-                    nN[0] = -nN[0];
-                    nN[1] = -nN[1];
-                    nN[2] = -nN[2];
-                }
-                Normalize3(nN);
+            const float pN[3] = { centerPxX,         yN, MetricDepthKey(yN, zN, -0.01f) };
+            const float pE[3] = { centerPxX + 22.0f, yE, MetricDepthKey(yE, zE, -0.01f) };
+            const float pS[3] = { centerPxX,         yS, MetricDepthKey(yS, zS, -0.01f) };
+            const float pW[3] = { centerPxX - 22.0f, yW, MetricDepthKey(yW, zW, -0.01f) };
 
-                const float eES[3] = { -22.0f, 22.0f, (zS - zE) * 4.0f };
-                const float eEN[3] = { -22.0f, -22.0f, (zN - zE) * 4.0f };
-                Cross3(eEN, eES, nE);
-                if (nE[2] < 0.0f)
-                {
-                    nE[0] = -nE[0];
-                    nE[1] = -nE[1];
-                    nE[2] = -nE[2];
-                }
-                Normalize3(nE);
-
-                const float eSW[3] = { -22.0f, -22.0f, (zW - zS) * 4.0f };
-                const float eSE[3] = { 22.0f, -22.0f, (zE - zS) * 4.0f };
-                Cross3(eSE, eSW, nS);
-                if (nS[2] < 0.0f)
-                {
-                    nS[0] = -nS[0];
-                    nS[1] = -nS[1];
-                    nS[2] = -nS[2];
-                }
-                Normalize3(nS);
-
-                const float eWN[3] = { 22.0f, -22.0f, (zN - zW) * 4.0f };
-                const float eWS[3] = { 22.0f, 22.0f, (zS - zW) * 4.0f };
-                Cross3(eWS, eWN, nW);
-                if (nW[2] < 0.0f)
-                {
-                    nW[0] = -nW[0];
-                    nW[1] = -nW[1];
-                    nW[2] = -nW[2];
-                }
-                Normalize3(nW);
-            }
+            const float *nN = cornerNormal[lx][ly];
+            const float *nE = cornerNormal[lx + 1][ly];
+            const float *nS = cornerNormal[lx + 1][ly + 1];
+            const float *nW = cornerNormal[lx][ly + 1];
 
             const uint32_t landFlags = MaterialFlagsFromParams(mat, false, false);
             const uint32_t vN = builder.PushVertex(
@@ -683,22 +1366,22 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
 
                 if (zW > minZ + 0.5f || zS > minZ + 0.5f)
                 {
-                    float nCliffSW[3] = { -0.70710678f, 0.70710678f, 0.15f };
+                    float nCliffSW[3] = { -0.32f, 0.32f, 0.89f };
                     Normalize3(nCliffSW);
                     builder.PushCliffSkirt(
-                        pW[0], pW[1], floorW, pW[2],
-                        pS[0], pS[1], floorS, pS[2],
-                        nCliffSW, std::max(zW, zS), minZ, cliffMat, opaqueIndices);
+                        pW[0], pW[1], floorW,
+                        pS[0], pS[1], floorS,
+                        -0.012f, nCliffSW, zW, zS, minZ, cliffMat, opaqueIndices);
                     emittedIntraSW = true;
                 }
                 if (zS > minZ + 0.5f || zE > minZ + 0.5f)
                 {
-                    float nCliffSE[3] = { 0.70710678f, 0.70710678f, 0.15f };
+                    float nCliffSE[3] = { 0.32f, 0.32f, 0.89f };
                     Normalize3(nCliffSE);
                     builder.PushCliffSkirt(
-                        pS[0], pS[1], floorS, pS[2],
-                        pE[0], pE[1], floorE, pE[2],
-                        nCliffSE, std::max(zS, zE), minZ, cliffMat, opaqueIndices);
+                        pS[0], pS[1], floorS,
+                        pE[0], pE[1], floorE,
+                        -0.012f, nCliffSE, zS, zE, minZ, cliffMat, opaqueIndices);
                     emittedIntraSE = true;
                 }
             }
@@ -713,12 +1396,12 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
                 {
                     const float floorE = centerPxY - neighZ * 4.0f;
                     const float floorS = centerPxY + 22.0f - neighZ * 4.0f;
-                    float nCliffE[3] = { 0.70710678f, 0.70710678f, 0.10f };
+                    float nCliffE[3] = { 0.32f, 0.32f, 0.89f };
                     Normalize3(nCliffE);
                     builder.PushCliffSkirt(
-                        pE[0], pE[1], std::max(pE[1], floorE), pE[2] - 0.004f,
-                        pS[0], pS[1], std::max(pS[1], floorS), pS[2] - 0.004f,
-                        nCliffE, std::max(zE, zS), neighZ, cliffMat, opaqueIndices);
+                        pE[0], pE[1], std::max(pE[1], floorE),
+                        pS[0], pS[1], std::max(pS[1], floorS),
+                        -0.014f, nCliffE, zE, zS, neighZ, cliffMat, opaqueIndices);
                 }
             }
             if (ly + 1 < kDioramaChunkTiles && !input.land[lx][ly + 1].ignored)
@@ -729,12 +1412,12 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
                 {
                     const float floorW = centerPxY - neighZ * 4.0f;
                     const float floorS = centerPxY + 22.0f - neighZ * 4.0f;
-                    float nCliffW[3] = { -0.70710678f, 0.70710678f, 0.10f };
+                    float nCliffW[3] = { -0.32f, 0.32f, 0.89f };
                     Normalize3(nCliffW);
                     builder.PushCliffSkirt(
-                        pW[0], pW[1], std::max(pW[1], floorW), pW[2] - 0.004f,
-                        pS[0], pS[1], std::max(pS[1], floorS), pS[2] - 0.004f,
-                        nCliffW, std::max(zW, zS), neighZ, cliffMat, opaqueIndices);
+                        pW[0], pW[1], std::max(pW[1], floorW),
+                        pS[0], pS[1], std::max(pS[1], floorS),
+                        -0.014f, nCliffW, zW, zS, neighZ, cliffMat, opaqueIndices);
                 }
             }
         }
@@ -743,6 +1426,17 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
     // -----------------------------------------------------------------------
     // 2. Statics & CMultiObject Architectural Extrusions (with Roof Cutaway!)
     // -----------------------------------------------------------------------
+    struct VisibleStaticEntry
+    {
+        size_t index;
+        DioramaMaterialParams mat;
+    };
+    std::vector<VisibleStaticEntry> visibleStatics;
+    visibleStatics.reserve(input.statics.size());
+
+    ChunkArchContext archCtx;
+    archCtx.Clear();
+
     for (size_t i = 0u; i < input.statics.size(); ++i)
     {
         const DioramaStaticInstance &inst = input.statics[i];
@@ -776,10 +1470,43 @@ void DioramaWorldMesh_BuildChunk(const DioramaChunkInput &input, DioramaChunkMes
             continue;
         }
 
-        const int32_t worldTileX = baseTileX + int32_t(inst.localX);
-        const int32_t worldTileY = baseTileY + int32_t(inst.localY);
+        const int32_t lx = int32_t(inst.localX);
+        const int32_t ly = int32_t(inst.localY);
+        if (mat.isWall || mat.isDoorway)
+        {
+            archCtx.AddWall(lx, ly, inst.z);
+        }
+        if (mat.isRoof && mat.extrusionTemplate == DioramaExtrusionTemplate::RoofSlope)
+        {
+            const float hUnits = (inst.height > 0u) ? float(inst.height) : 4.0f;
+            const float heightPx = std::max(4.0f, hUnits * 4.0f);
+            archCtx.AddRoof(lx, ly, ComputeRoofSurfaceZ(inst.z, heightPx));
+        }
+
+        VisibleStaticEntry entry;
+        entry.index = i;
+        entry.mat = mat;
+        visibleStatics.push_back(entry);
+    }
+
+    for (size_t v = 0u; v < visibleStatics.size(); ++v)
+    {
+        const DioramaStaticInstance &inst = input.statics[visibleStatics[v].index];
+        const int32_t lx = int32_t(inst.localX);
+        const int32_t ly = int32_t(inst.localY);
+        const int32_t worldTileX = baseTileX + lx;
+        const int32_t worldTileY = baseTileY + ly;
         EmitStaticArchitecture(
-            builder, inst, mat, worldTileX, worldTileY, opaqueIndices, shadowProxyIndices);
+            builder,
+            archCtx,
+            inst,
+            visibleStatics[v].mat,
+            lx,
+            ly,
+            worldTileX,
+            worldTileY,
+            opaqueIndices,
+            shadowProxyIndices);
     }
 
     // Concatenate opaque indices followed by proxy shadow indices into one index buffer.

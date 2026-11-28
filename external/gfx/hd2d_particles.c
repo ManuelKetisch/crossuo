@@ -45,9 +45,249 @@ static float hd2d_p_rand01(uint32_t *state)
 
 int hd2d_particle_kind_is_additive(uint8_t kind)
 {
-    return (kind == (uint8_t)HD2D_PARTICLE_EMBER || kind == (uint8_t)HD2D_PARTICLE_SPELL_SPARK)
+    return (kind == (uint8_t)HD2D_PARTICLE_EMBER ||
+            kind == (uint8_t)HD2D_PARTICLE_SPELL_SPARK ||
+            kind == (uint8_t)HD2D_PARTICLE_LANTERN_MOTH ||
+            kind == (uint8_t)HD2D_PARTICLE_CANDLE_SHIMMER ||
+            kind == (uint8_t)HD2D_PARTICLE_ARCANE_MOTE)
                ? 1
                : 0;
+}
+
+static void hd2d_p_apply_sprite_anchor(
+    hd2d_fixture_anchor_t *out, float sprite_h, float default_h, float f_top)
+{
+    const float h = (sprite_h > 12.0f) ? sprite_h : default_h;
+    out->offset_y = 20.0f - h * (1.0f - f_top);
+    out->elevation_above_base_px = h * (1.0f - f_top);
+}
+
+hd2d_fixture_anchor_t hd2d_particles_resolve_fixture_anchor(
+    uint16_t graphic,
+    uint8_t light_id,
+    uint8_t light_kind,
+    float sprite_width_px,
+    float sprite_height_px)
+{
+    (void)sprite_width_px;
+    hd2d_fixture_anchor_t out;
+    memset(&out, 0, sizeof(out));
+
+    if (light_kind != 0u || (light_id >= 3u && light_id <= 14u))
+    {
+        return out;
+    }
+
+    // 1. Enclosed Glass Street Lampposts (0x0B20..0x0B25):
+    //    Glowing glass panes sit ~22-26% from top (~74-78 px above base -> offset_y ~ -55..-58 px).
+    if (graphic >= 0x0B20u && graphic <= 0x0B25u)
+    {
+        const int is_wide = (graphic >= 0x0B24u);
+        const int is_mid = (graphic == 0x0B22u || graphic == 0x0B23u);
+        out.archetype = (uint8_t)HD2D_FIXTURE_ENCLOSED_LANTERN;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(
+            &out, sprite_height_px, is_wide ? 103.0f : 100.0f,
+            is_mid ? 0.22f : (is_wide ? 0.26f : 0.25f));
+        out.offset_x = (graphic == 0x0B20u || graphic == 0x0B21u) ? -1.5f : -0.6f;
+        out.spawn_radius_x = 9.0f;
+        out.spawn_radius_y = 5.0f;
+        out.emit_rate_scale = 1.0f;
+        return out;
+    }
+
+    // 2. Hanging / Wall / Standing Glass Lanterns (0x0A15..0x0A25):
+    if (graphic >= 0x0A15u && graphic <= 0x0A25u)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_ENCLOSED_LANTERN;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 44.0f, 0.36f);
+        out.offset_x = (graphic <= 0x0A19u) ? 8.3f : ((graphic <= 0x0A1Eu) ? -8.3f : 0.0f);
+        out.spawn_radius_x = 5.5f;
+        out.spawn_radius_y = 3.5f;
+        out.emit_rate_scale = 0.65f;
+        return out;
+    }
+
+    // 3. Wall Candle Sconces (0x09FB..0x0A04):
+    if (graphic >= 0x09FBu && graphic <= 0x0A04u)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_CANDLE;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 44.0f, 0.17f);
+        out.offset_x = (graphic <= 0x09FFu) ? -3.0f : 1.0f;
+        out.spawn_radius_x = 2.0f;
+        out.spawn_radius_y = 1.5f;
+        out.emit_rate_scale = 0.70f;
+        return out;
+    }
+
+    // 4. Wall Torches & Handheld/Standing Torches (0x0A05..0x0A0E, 0x0A12..0x0A14, 0x0F6B):
+    if ((graphic >= 0x0A05u && graphic <= 0x0A0Eu) ||
+        (graphic >= 0x0A12u && graphic <= 0x0A14u) || graphic == 0x0F6Bu)
+    {
+        const int is_wall = (graphic >= 0x0A05u && graphic <= 0x0A0Eu);
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, is_wall ? 44.0f : 34.0f, 0.20f);
+        if (is_wall)
+        {
+            out.offset_x = (graphic <= 0x0A09u) ? 2.5f : -4.5f;
+        }
+        out.spawn_radius_x = 3.5f;
+        out.spawn_radius_y = 2.5f;
+        out.emit_rate_scale = 0.90f;
+        return out;
+    }
+
+    // 5. Small Candles & Multi-Arm / Standing Candelabras:
+    if ((graphic >= 0x0A0Fu && graphic <= 0x0A11u) || graphic == 0x0A28u ||
+        (graphic >= 0x142Cu && graphic <= 0x1437u) ||
+        (graphic >= 0x1849u && graphic <= 0x185Au))
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_CANDLE;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 22.0f, 0.22f);
+        out.spawn_radius_x = 1.8f;
+        out.spawn_radius_y = 1.2f;
+        out.emit_rate_scale = 0.55f;
+        return out;
+    }
+    if (graphic == 0x0A26u || graphic == 0x0A27u || graphic == 0x0A29u ||
+        (graphic >= 0x0B1Au && graphic <= 0x0B1Fu) ||
+        (graphic >= 0x0B26u && graphic <= 0x0B28u))
+    {
+        const int is_tall = (graphic >= 0x0B1Au && graphic <= 0x0B28u);
+        out.archetype = (uint8_t)HD2D_FIXTURE_CANDLE;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, is_tall ? 58.0f : 42.0f, 0.14f);
+        out.offset_x = -0.8f;
+        out.spawn_radius_x = 4.5f;
+        out.spawn_radius_y = 1.8f;
+        out.emit_rate_scale = 0.75f;
+        return out;
+    }
+
+    // 6. Standing & Pedestal Braziers (0x0E31..0x0E33, 0x19AA..0x19BB, 0x1F2B):
+    if ((graphic >= 0x0E31u && graphic <= 0x0E33u) ||
+        (graphic >= 0x19AAu && graphic <= 0x19BBu) || graphic == 0x1F2Bu)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 0u;
+        if (graphic == 0x19AAu)
+        {
+            hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 92.0f, 0.12f);
+            out.offset_x = 0.8f;
+            out.emit_rate_scale = 1.35f;
+        }
+        else if (graphic >= 0x19ABu && graphic <= 0x19BBu)
+        {
+            hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 30.0f, 0.30f);
+            out.emit_rate_scale = 1.15f;
+        }
+        else
+        {
+            hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 49.0f, 0.20f);
+            out.offset_x = -0.4f;
+            out.emit_rate_scale = 1.25f;
+        }
+        out.spawn_radius_x = 6.5f;
+        out.spawn_radius_y = 3.0f;
+        return out;
+    }
+
+    // 7. Campfires & Fire Pits (0x0DE1..0x0DEA, 0x0FAC):
+    if ((graphic >= 0x0DE1u && graphic <= 0x0DEAu) || graphic == 0x0FACu)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 27.0f, 0.36f);
+        out.offset_x = 0.6f;
+        out.spawn_radius_x = 7.5f;
+        out.spawn_radius_y = 3.5f;
+        out.emit_rate_scale = 1.35f;
+        return out;
+    }
+
+    // 8. Stone & Brick Fireplaces (0x0475..0x048E, 0x0935..0x096C):
+    if ((graphic >= 0x0475u && graphic <= 0x048Eu) ||
+        (graphic >= 0x0935u && graphic <= 0x096Cu))
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 84.0f, 0.68f);
+        out.offset_x = 4.5f;
+        out.spawn_radius_x = 6.0f;
+        out.spawn_radius_y = 4.0f;
+        out.emit_rate_scale = 1.15f;
+        return out;
+    }
+
+    // 9. Forges & Lava/Fire Tiles:
+    if (graphic == 0x0FB1u || (graphic >= 0x197Au && graphic <= 0x19A9u) ||
+        (graphic >= 0x12EEu && graphic <= 0x134Du) ||
+        (graphic >= 0x343Bu && graphic <= 0x346Cu) ||
+        (graphic >= 0x3547u && graphic <= 0x354Cu))
+    {
+        const int is_forge = (graphic == 0x0FB1u || (graphic >= 0x197Au && graphic <= 0x19A9u));
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(
+            &out, sprite_height_px, is_forge ? 48.0f : 44.0f, is_forge ? 0.35f : 0.45f);
+        out.spawn_radius_x = 7.0f;
+        out.spawn_radius_y = 3.5f;
+        out.emit_rate_scale = 1.20f;
+        return out;
+    }
+
+    // 10. Moongates & Arcane Portals:
+    if (graphic == 0x0F6Cu || graphic == 0x0DDAu || graphic == 0x1FD4u || graphic == 0x1FE7u ||
+        (graphic >= 0x373Au && graphic <= 0x3779u))
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_ARCANE_PORTAL;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 109.0f, 0.40f);
+        out.offset_x = -0.8f;
+        out.spawn_radius_x = 11.0f;
+        out.spawn_radius_y = 22.0f;
+        out.emit_rate_scale = 1.50f;
+        return out;
+    }
+
+    // 11. Magic Fields:
+    if (graphic >= 0x398Cu && graphic <= 0x399Fu)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_OPEN_FIRE;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 56.0f, 0.45f);
+        out.spawn_radius_x = 9.0f;
+        out.spawn_radius_y = 10.0f;
+        out.emit_rate_scale = 1.15f;
+        return out;
+    }
+    if ((graphic >= 0x3914u && graphic <= 0x3929u) ||
+        (graphic >= 0x3946u && graphic <= 0x3964u) ||
+        (graphic >= 0x3967u && graphic <= 0x397Au))
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_ARCANE_PORTAL;
+        out.is_compact = 0u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 56.0f, 0.45f);
+        out.spawn_radius_x = 9.0f;
+        out.spawn_radius_y = 10.0f;
+        out.emit_rate_scale = 1.15f;
+        return out;
+    }
+
+    if (graphic != 0u)
+    {
+        out.archetype = (uint8_t)HD2D_FIXTURE_CANDLE;
+        out.is_compact = 1u;
+        hd2d_p_apply_sprite_anchor(&out, sprite_height_px, 44.0f, 0.28f);
+        out.spawn_radius_x = 3.0f;
+        out.spawn_radius_y = 2.0f;
+        out.emit_rate_scale = 0.45f;
+    }
+    return out;
 }
 
 hd2d_particle_ortho_t hd2d_particles_compute_ortho(
@@ -102,6 +342,49 @@ void hd2d_particles_pool_clear_transient(hd2d_particle_pool_t *pool)
     while (i < pool->count)
     {
         if ((pool->items[i].flags & HD2D_PARTICLE_FLAG_TRANSIENT) != 0u)
+        {
+            pool->count--;
+            if (i < pool->count)
+            {
+                pool->items[i] = pool->items[pool->count];
+            }
+            continue;
+        }
+        i++;
+    }
+    if (pool->write_cursor >= pool->count && pool->count < HD2D_PARTICLES_MAX)
+    {
+        pool->write_cursor = pool->count;
+    }
+}
+
+void hd2d_particles_pool_shift_world(hd2d_particle_pool_t *pool, float dx, float dy)
+{
+    if (pool == NULL || pool->count == 0u || (fabsf(dx) < 1e-6f && fabsf(dy) < 1e-6f))
+    {
+        return;
+    }
+    const uint32_t count = (pool->count <= HD2D_PARTICLES_MAX) ? pool->count : HD2D_PARTICLES_MAX;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        if ((pool->items[i].flags & HD2D_PARTICLE_FLAG_WORLD_PINNED) != 0u)
+        {
+            pool->items[i].x += dx;
+            pool->items[i].y += dy;
+        }
+    }
+}
+
+void hd2d_particles_pool_clear_world_pinned(hd2d_particle_pool_t *pool)
+{
+    if (pool == NULL || pool->count == 0u)
+    {
+        return;
+    }
+    uint32_t i = 0u;
+    while (i < pool->count)
+    {
+        if ((pool->items[i].flags & HD2D_PARTICLE_FLAG_WORLD_PINNED) != 0u)
         {
             pool->count--;
             if (i < pool->count)
@@ -191,6 +474,7 @@ void hd2d_particles_pool_step(hd2d_particle_pool_t *pool, float dt_seconds)
     while (i < pool->count)
     {
         hd2d_particle_t *p = &pool->items[i];
+        const float prev_age = p->age;
         p->age += dt;
         if (p->lifetime <= 0.0f || p->age >= p->lifetime)
         {
@@ -212,26 +496,53 @@ void hd2d_particles_pool_step(hd2d_particle_pool_t *pool, float dt_seconds)
             continue;
         }
 
-        p->vx += p->ax * dt;
-        p->vy += p->ay * dt;
-        if (p->drag > 0.0f)
+        if ((p->flags & HD2D_PARTICLE_FLAG_ORBITAL) != 0u)
         {
-            float damp = 1.0f - p->drag * dt;
-            if (damp < 0.0f)
-            {
-                damp = 0.0f;
-            }
-            p->vx *= damp;
-            p->vy *= damp;
-        }
+            // Closed-orbit Lissajous/elliptical midpoint integration around lantern glass crown.
+            // Swap-remove invariant figure-8 parity via phase > pi.
+            const float rx = p->ax;
+            const float ry = p->ay;
+            const float omega = p->wobble;
+            const float phi = p->phase;
+            const float t_mid = prev_age + 0.5f * dt;
+            const int is_fig8 = (phi > 3.1415926f);
+            const float omega_y = is_fig8 ? (omega * 2.0f) : omega;
+            const float phi_y = is_fig8 ? (phi * 2.0f) : (phi + 0.52f);
 
-        float wobble_vx = 0.0f;
-        if (p->wobble != 0.0f)
-        {
-            wobble_vx = sinf(p->age * 3.2f + p->phase) * p->wobble;
+            p->vx = -rx * omega * sinf(omega * t_mid + phi) +
+                    cosf(t_mid * 7.8f + phi * 3.1f) * 2.2f;
+            p->vy = ry * omega_y * cosf(omega_y * t_mid + phi_y) +
+                    sinf(t_mid * 9.4f + phi * 2.3f) * 1.5f;
+            p->x += p->vx * dt;
+            p->y += p->vy * dt;
         }
-        p->x += (p->vx + wobble_vx) * dt;
-        p->y += p->vy * dt;
+        else
+        {
+            p->vx += p->ax * dt;
+            p->vy += p->ay * dt;
+            if (p->drag > 0.0f)
+            {
+                float damp = 1.0f - p->drag * dt;
+                if (damp < 0.0f)
+                {
+                    damp = 0.0f;
+                }
+                p->vx *= damp;
+                p->vy *= damp;
+            }
+
+            float wobble_vx = 0.0f;
+            float wobble_vy = 0.0f;
+            if (p->wobble != 0.0f)
+            {
+                const float q1 = p->age * 3.1f + p->phase + p->y * 0.035f;
+                const float q2 = p->age * 5.7f - p->phase * 1.3f + p->x * 0.045f;
+                wobble_vx = (sinf(q1) * 0.72f + cosf(q2) * 0.28f) * p->wobble;
+                wobble_vy = (cosf(q1 * 0.85f) * 0.35f) * p->wobble;
+            }
+            p->x += (p->vx + wobble_vx) * dt;
+            p->y += (p->vy + wobble_vy) * dt;
+        }
         i++;
     }
 
@@ -248,8 +559,23 @@ static void hd2d_p_emit_quad(
     float inv_span_y,
     hd2d_particle_vertex_t *out6)
 {
-    const float hx = (p->size_x > 0.25f) ? p->size_x : 0.25f;
-    const float hy = (p->size_y > 0.25f) ? p->size_y : 0.25f;
+    const float life_norm =
+        (p->lifetime > 0.0001f) ? hd2d_p_clampf(p->age / p->lifetime, 0.0f, 1.0f) : 0.5f;
+    float hx = (p->size_x > 0.25f) ? p->size_x : 0.25f;
+    float hy = (p->size_y > 0.25f) ? p->size_y : 0.25f;
+
+    if ((p->flags & HD2D_PARTICLE_FLAG_EXPAND) != 0u)
+    {
+        const float grow = 1.0f + 1.85f * life_norm;
+        hx *= grow;
+        hy *= grow;
+    }
+    if (p->kind == (uint8_t)HD2D_PARTICLE_LANTERN_MOTH)
+    {
+        // Rapid delicate 30 rad/s geometric wing-flutter modulation across both GL3 & Metal 2D.
+        const float flutter = 0.70f + 0.30f * sinf(p->age * 30.0f + p->phase * 7.0f);
+        hx *= flutter;
+    }
 
     // Axis vectors in UO screen space (+X right, +Y down).
     float ax_x = hx;
@@ -262,15 +588,32 @@ static void hd2d_p_emit_quad(
         const float spd2 = p->vx * p->vx + p->vy * p->vy;
         if (spd2 > 1e-4f)
         {
-            const float inv_spd = 1.0f / sqrtf(spd2);
+            const float spd = sqrtf(spd2);
+            const float inv_spd = 1.0f / spd;
             const float dx = p->vx * inv_spd;
             const float dy = p->vy * inv_spd;
+            float stretch_y = hy;
+            if (p->kind == (uint8_t)HD2D_PARTICLE_EMBER)
+            {
+                stretch_y = hd2d_p_clampf(spd * 0.075f, hy * 1.15f, hy * 3.8f);
+            }
             // Local +Y aligns with velocity direction; local +X is perpendicular.
-            ay_x = dx * hy;
-            ay_y = dy * hy;
+            ay_x = dx * stretch_y;
+            ay_y = dy * stretch_y;
             ax_x = -dy * hx;
             ax_y = dx * hx;
         }
+    }
+    else if (p->kind == (uint8_t)HD2D_PARTICLE_HEAT_SMOKE ||
+             p->kind == (uint8_t)HD2D_PARTICLE_ARCANE_MOTE)
+    {
+        const float rot = p->phase + life_norm * 1.1f;
+        const float cs = cosf(rot);
+        const float sn = sinf(rot);
+        ax_x = cs * hx;
+        ax_y = sn * hx;
+        ay_x = -sn * hy;
+        ay_y = cs * hy;
     }
 
     // 4 corners in screen space: TL(-1,-1), BL(-1,+1), BR(+1,+1), TR(+1,-1)
@@ -295,8 +638,6 @@ static void hd2d_p_emit_quad(
         ndc_y[c] = 1.0f - (sy[c] - ortho->top) * inv_span_y;
     }
 
-    const float life_norm =
-        (p->lifetime > 0.0001f) ? hd2d_p_clampf(p->age / p->lifetime, 0.0f, 1.0f) : 0.5f;
     const float kind_f = (float)p->kind;
     const float col[4] = { p->r, p->g, p->b, p->a };
     const float meta[2] = { kind_f, life_norm };
@@ -578,19 +919,30 @@ static const char *kParticleFragBody =
     "    }\n"
     "    else if (kind < 4.5)\n"
     "    {\n"
-    "        // 4: Ember - glowing rising HDR spark (additive, sRGB-encoded for Scene FBO)\n"
-    "        float r = length(vLocal);\n"
-    "        if (r >= 1.0) discard;\n"
-    "        float halo = exp(-r * r * 4.5) * smoothstep(1.0, 0.15, r);\n"
-    "        float hot = smoothstep(0.38, 0.0, r);\n"
-    "        float env = smoothstep(0.0, 0.15, age) * (1.0 - age * age);\n"
-    "        float energy = (halo * 0.60 + hot * 0.75) * env * baseA;\n"
-    "        vec3 linHDR = sanitizeHDR(rgb * energy + vec3(hot * 0.22 * env * baseA));\n"
+    "        // 4: Ember - velocity-stretched incandescent spark w/ blackbody cooling ramp\n"
+    "        float tailProg = clamp((vLocal.y + 1.0) * 0.5, 0.0, 1.0);\n"
+    "        float taper = mix(0.28, 1.0, tailProg);\n"
+    "        float dx = vLocal.x / taper;\n"
+    "        float dy = (vLocal.y - 0.18) * ((vLocal.y > 0.18) ? 1.30 : 0.85);\n"
+    "        float r2 = dx * dx + dy * dy;\n"
+    "        if (r2 >= 1.0) discard;\n"
+    "        float core = exp(-r2 * 14.0);\n"
+    "        float trail = exp(-r2 * 4.0) * smoothstep(1.0, 0.08, sqrt(r2));\n"
+    "        float coolT = clamp(age * 0.92 + (1.0 - tailProg) * 0.24, 0.0, 1.0);\n"
+    "        vec3 cHot = vec3(1.00, 0.96, 0.82);\n"
+    "        vec3 cAmber = vec3(1.00, 0.50, 0.10);\n"
+    "        vec3 cCrimson = vec3(0.76, 0.10, 0.02);\n"
+    "        vec3 bb = (coolT < 0.36) ? mix(cHot, cAmber, coolT / 0.36)\n"
+    "                                 : mix(cAmber, cCrimson, (coolT - 0.36) / 0.64);\n"
+    "        float env = smoothstep(0.0, 0.07, age) * pow(max(1.0 - age, 0.0), 1.30);\n"
+    "        float energy = (trail * 0.68 + core * 0.96) * env * baseA;\n"
+    "        float gain = max(max(rgb.r, max(rgb.g, rgb.b)), 1.0);\n"
+    "        vec3 linHDR = sanitizeHDR(mix(bb * gain, cHot * (gain * 1.4), core * (1.0 - 0.55 * age)) * energy);\n"
     "        vec3 encoded = pow(min(linHDR, vec3(3.2)), vec3(1.0 / 2.2));\n"
     "        xuo_fragColor = vec4(sanitizeHDR(encoded), 1.0);\n"
     "        return;\n"
     "    }\n"
-    "    else\n"
+    "    else if (kind < 5.5)\n"
     "    {\n"
     "        // 5: SpellSpark - high-intensity HDR impact/trail burst (additive, sRGB-encoded)\n"
     "        float r = length(vec2(vLocal.x * 1.15, vLocal.y));\n"
@@ -600,6 +952,64 @@ static const char *kParticleFragBody =
     "        float env = (1.0 - age) * (1.0 - 0.35 * age);\n"
     "        float energy = (core * 0.65 + glint * 0.80) * env * baseA;\n"
     "        vec3 linHDR = sanitizeHDR(rgb * energy + vec3(glint * 0.25 * env * baseA));\n"
+    "        vec3 encoded = pow(min(linHDR, vec3(3.2)), vec3(1.0 / 2.2));\n"
+    "        xuo_fragColor = vec4(sanitizeHDR(encoded), 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    else if (kind < 6.5)\n"
+    "    {\n"
+    "        // 6: HeatSmoke - silky curling warm smoke/heat wisp (alpha batch)\n"
+    "        float r = length(vLocal);\n"
+    "        if (r >= 1.0) discard;\n"
+    "        float lobe1 = sin(vLocal.x * 3.1 + vLocal.y * 2.3) * cos(vLocal.y * 2.6 - vLocal.x * 1.9 + age * 2.2);\n"
+    "        float lobe2 = sin(vLocal.x * 5.0 - vLocal.y * 4.2);\n"
+    "        float wisp = clamp(0.62 + 0.25 * lobe1 + 0.13 * lobe2, 0.15, 1.0);\n"
+    "        float radial = pow(max(0.0, 1.0 - r * r), 2.15);\n"
+    "        float env = smoothstep(0.0, 0.24, age) * smoothstep(1.0, 0.50, age);\n"
+    "        alpha = radial * wisp * env * baseA;\n"
+    "    }\n"
+    "    else if (kind < 7.5)\n"
+    "    {\n"
+    "        // 7: LanternMoth - crisp nocturnal lantern moth w/ fluttering dual wing silhouette\n"
+    "        float r2 = dot(vLocal, vLocal);\n"
+    "        if (r2 >= 1.15) discard;\n"
+    "        float env = smoothstep(0.0, 0.16, age) * smoothstep(1.0, 0.78, age);\n"
+    "        float body = smoothstep(1.0, 0.15, length(vec2(vLocal.x * 4.4, vLocal.y * 1.95)));\n"
+    "        vec2 wp = vec2((abs(vLocal.x) - 0.34) / 0.46, (vLocal.y + 0.06) * 1.55);\n"
+    "        float wings = smoothstep(1.0, 0.18, length(wp)) * 0.88;\n"
+    "        float glint = exp(-r2 * 8.5) * 0.26;\n"
+    "        float shape = clamp(max(body, wings) + glint, 0.0, 1.0);\n"
+    "        vec3 mothCol = mix(rgb, vec3(1.18, 1.04, 0.80) * 1.35, body * 0.60);\n"
+    "        vec3 linHDR = sanitizeHDR(mothCol * shape * env * baseA);\n"
+    "        vec3 encoded = pow(min(linHDR, vec3(2.8)), vec3(1.0 / 2.2));\n"
+    "        xuo_fragColor = vec4(sanitizeHDR(encoded), 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    else if (kind < 8.5)\n"
+    "    {\n"
+    "        // 8: CandleShimmer - serene tiny warm micro-mote right at candle wick\n"
+    "        float r2 = dot(vLocal, vLocal);\n"
+    "        if (r2 >= 1.0) discard;\n"
+    "        float core = exp(-r2 * 11.0);\n"
+    "        float halo = exp(-r2 * 4.5) * smoothstep(1.0, 0.15, sqrt(r2)) * 0.42;\n"
+    "        float env = smoothstep(0.0, 0.20, age) * smoothstep(1.0, 0.65, age);\n"
+    "        vec3 linHDR = sanitizeHDR(rgb * (core * 0.85 + halo) * env * baseA);\n"
+    "        vec3 encoded = pow(min(linHDR, vec3(2.4)), vec3(1.0 / 2.2));\n"
+    "        xuo_fragColor = vec4(sanitizeHDR(encoded), 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    else\n"
+    "    {\n"
+    "        // 9: ArcaneMote - crisp 4-point diamond/star spectral moongate/field mote\n"
+    "        float r2 = dot(vLocal, vLocal);\n"
+    "        if (r2 >= 1.0) discard;\n"
+    "        float starD = pow(abs(vLocal.x), 0.72) + pow(abs(vLocal.y), 0.72);\n"
+    "        float star = exp(-starD * 3.8);\n"
+    "        float core = exp(-r2 * 14.0);\n"
+    "        float halo = exp(-r2 * 4.5) * smoothstep(1.0, 0.15, sqrt(r2)) * 0.35;\n"
+    "        float env = smoothstep(0.0, 0.14, age) * (1.0 - age * age);\n"
+    "        float energy = clamp(star * 0.78 + core * 0.85 + halo, 0.0, 1.0) * env * baseA;\n"
+    "        vec3 linHDR = sanitizeHDR(mix(rgb, rgb * 1.45 + vec3(0.30), core * 0.65) * energy);\n"
     "        vec3 encoded = pow(min(linHDR, vec3(3.2)), vec3(1.0 / 2.2));\n"
     "        xuo_fragColor = vec4(sanitizeHDR(encoded), 1.0);\n"
     "        return;\n"
@@ -644,7 +1054,7 @@ static GLuint hd2d_p_build_program(void)
     }
 
     char vs_src[1024];
-    char fs_src[6144];
+    char fs_src[12288];
     int vs_len = snprintf(vs_src, sizeof(vs_src), "%s\n%s", ver_line, kParticleVertBody);
     int fs_len = snprintf(
         fs_src, sizeof(fs_src), "%s\n%s%s", ver_line, kParticleFragPrecisionHeader, kParticleFragBody);

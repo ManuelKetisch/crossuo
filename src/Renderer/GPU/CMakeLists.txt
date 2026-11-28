@@ -23,6 +23,8 @@ set(xuogpu_src
   ShadowMapPass.cpp
   FroxelVolumetricFog.h
   FroxelVolumetricFog.cpp
+  DioramaAoGiPass.h
+  DioramaAoGiPass.cpp
   DeferredPbrLighting.h
   DeferredPbrLighting.cpp
   GpuParticleCompute.h
@@ -84,6 +86,7 @@ if(XUO_METAL_SHADERS_READY)
     SHADERS
       "kDioramaShadowsMetallib=${_diorama_shader_dir}/diorama_shadows.metal"
       "kDioramaFroxelFogMetallib=${_diorama_shader_dir}/froxel_fog.metal"
+      "kDioramaAoGiMetallib=${_diorama_shader_dir}/diorama_gtao_gi.metal"
       "kDioramaDeferredPbrMetallib=${_diorama_shader_dir}/deferred_pbr.metal"
   )
 

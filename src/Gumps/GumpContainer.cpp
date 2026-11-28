@@ -518,14 +518,7 @@ void CGumpContainer::OnLeftMouseButtonUp()
 
 static bool IsInBackpack(CGameItem *container)
 {
-    for (auto *parent = container; parent; parent = g_World->FindWorldItem(parent->Container))
-    {
-        if (parent->Container == g_PlayerSerial)
-        {
-            return parent->Layer == OL_BACKPACK;
-        }
-    }
-    return false;
+    return g_World != nullptr && g_World->IsPlayerOwnedContainer(container);
 }
 
 bool CGumpContainer::OnLeftMouseButtonDoubleClick()

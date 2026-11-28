@@ -80,6 +80,15 @@ static bool TryClassifyHueTint(uint16_t rawHue, float *outR, float *outG, float 
         return true;
     }
 
+    // Classic UO GetLightColor() golden-amber lamppost/candle hue (0x029A == 666)
+    if (hue == 0x029Au)
+    {
+        *outR = 1.00f;
+        *outG = 0.70f;
+        *outB = 0.26f;
+        return true;
+    }
+
     // Standard UO hue ramp bands (1..100+ repeat across brightness tiers)
     const uint16_t band = (hue <= 100u) ? hue : uint16_t(((hue - 1u) % 100u) + 1u);
 
@@ -892,14 +901,14 @@ HD2DLightClassification HD2DLighting_ClassifyWorldLight(
         c.flickerSpeed = 5.8f;
         matchedExplicit = true;
     }
-    // Street lampposts (steady warm glow)
+    // Street lampposts (rich warm golden-amber pool onto grass, NPCs, and cobblestones)
     else if (graphic >= 0x0B20u && graphic <= 0x0B25u)
     {
         c.r = 1.00f;
-        c.g = 0.66f;
-        c.b = 0.28f;
-        c.radius = 205.0f;
-        c.intensity = 1.55f;
+        c.g = 0.70f;
+        c.b = 0.26f;
+        c.radius = 250.0f;
+        c.intensity = 1.85f;
         c.flickerAmp = 0.03f;
         c.flickerSpeed = 3.5f;
         matchedExplicit = true;
@@ -909,9 +918,9 @@ HD2DLightClassification HD2DLighting_ClassifyWorldLight(
     {
         c.r = 1.00f;
         c.g = 0.62f;
-        c.b = 0.24f;
-        c.radius = 170.0f;
-        c.intensity = 1.50f;
+        c.b = 0.22f;
+        c.radius = 200.0f;
+        c.intensity = 1.75f;
         c.flickerAmp = 0.07f;
         c.flickerSpeed = 5.6f;
         matchedExplicit = true;
@@ -928,21 +937,29 @@ HD2DLightClassification HD2DLighting_ClassifyWorldLight(
     {
         c.r = 1.00f;
         c.g = 0.54f;
-        c.b = 0.18f;
-        c.radius = 195.0f;
-        c.intensity = 1.75f;
+        c.b = 0.16f;
+        c.radius = 225.0f;
+        c.intensity = 1.95f;
         c.flickerAmp = 0.09f;
         c.flickerSpeed = 6.4f;
         matchedExplicit = true;
     }
 
-    // Apply hue tint override when explicit ColoredLighting or dyed light hue is present.
-    if (hueColor != 0u)
+    // Apply hue tint override for genuinely player-dyed light hues; ignore legacy CrossUO
+    // GetLightColor() palette table codes (e.g. 666/60/30/31/40/2/6) on explicitly classified
+    // fixtures so warm golden lampposts/torches/forges are never corrupted to green/crimson.
+    const uint16_t cleanHue = uint16_t(hueColor & 0x3FFFu);
+    const bool isLegacyLightTableCode =
+        (cleanHue == 1u || cleanHue == 2u || cleanHue == 6u || cleanHue == 10u ||
+         cleanHue == 20u || cleanHue == 30u || cleanHue == 31u || cleanHue == 32u ||
+         cleanHue == 40u || cleanHue == 60u || cleanHue == 61u || cleanHue == 62u ||
+         cleanHue == 0x029Au);
+    if (cleanHue != 0u && !(matchedExplicit && isLegacyLightTableCode))
     {
         float hr = 0.0f;
         float hg = 0.0f;
         float hb = 0.0f;
-        if (TryClassifyHueTint(hueColor, &hr, &hg, &hb))
+        if (TryClassifyHueTint(cleanHue, &hr, &hg, &hb))
         {
             if (matchedExplicit)
             {

@@ -31,6 +31,7 @@
 #include <config/assistantconfig.h> // xuoassist::g_AssistantConfig (corpse auto-open)
 #include <core/global.h> // xuoassist::g_LastCorpseObject (the last-corpse tracking)
 #include <core/itemcounters.h>
+#include <core/playerinventory.h>
 #endif
 
 CGameWorld *g_World = nullptr;
@@ -448,6 +449,127 @@ CGameCharacter *CGameWorld::FindWorldCharacter(uint32_t serial)
     return result;
 }
 
+bool CGameWorld::IsAncestorOf(uint32_t potentialAncestorSerial, uint32_t serial) const
+{
+    if (potentialAncestorSerial == 0u || serial == 0u || serial == 0xFFFFFFFFu)
+    {
+        return false;
+    }
+
+    constexpr uint8_t kMaxDepth = 16u;
+    uint32_t visited[kMaxDepth];
+    uint8_t visitedCount = 0u;
+    uint32_t currentSerial = serial;
+
+    for (uint8_t depth = 0u; depth < kMaxDepth; ++depth)
+    {
+        if (currentSerial == potentialAncestorSerial)
+        {
+            return true;
+        }
+        for (uint8_t i = 0u; i < visitedCount; ++i)
+        {
+            if (visited[i] == currentSerial)
+            {
+                return false;
+            }
+        }
+        visited[visitedCount++] = currentSerial;
+
+        const auto it = m_Map.find(currentSerial);
+        if (it == m_Map.end() || it->second == nullptr)
+        {
+            return false;
+        }
+        const uint32_t parentSerial = it->second->Container;
+        if (parentSerial == 0u || parentSerial == 0xFFFFFFFFu)
+        {
+            return false;
+        }
+        currentSerial = parentSerial;
+    }
+
+    return false;
+}
+
+bool CGameWorld::IsPlayerOwnedContainer(const CGameItem *obj) const
+{
+    if (obj == nullptr || g_Player == nullptr || g_PlayerSerial == 0u || obj->NPC || obj->IsCorpse())
+    {
+        return false;
+    }
+
+    const CGameItem *backpack = g_Player->FindLayer(OL_BACKPACK);
+    if (backpack == nullptr || backpack->Serial == 0u)
+    {
+        return false;
+    }
+
+    constexpr uint8_t kMaxDepth = 16u;
+    uint32_t visited[kMaxDepth];
+    uint8_t visitedCount = 0u;
+    const CGameItem *current = obj;
+
+    for (uint8_t depth = 0u; depth < kMaxDepth && current != nullptr; ++depth)
+    {
+        if (current->NPC || current->IsCorpse() || current->Layer == OL_BANK ||
+            current->Graphic == 0x1E5Eu)
+        {
+            return false;
+        }
+
+        if (current->Serial == backpack->Serial)
+        {
+            return current->Container == g_PlayerSerial && current->Layer == OL_BACKPACK;
+        }
+
+        for (uint8_t i = 0u; i < visitedCount; ++i)
+        {
+            if (visited[i] == current->Serial)
+            {
+                return false;
+            }
+        }
+        visited[visitedCount++] = current->Serial;
+
+        const uint32_t parentSerial = current->Container;
+        if (parentSerial == 0u || parentSerial == 0xFFFFFFFFu || parentSerial == g_PlayerSerial)
+        {
+            return false;
+        }
+
+        const auto it = m_Map.find(parentSerial);
+        if (it == m_Map.end() || it->second == nullptr || it->second->NPC || it->second->IsCorpse())
+        {
+            return false;
+        }
+
+        current = static_cast<const CGameItem *>(it->second);
+    }
+
+    return false;
+}
+
+bool CGameWorld::IsPlayerOwnedItem(const CGameItem *obj) const
+{
+    if (obj == nullptr || g_Player == nullptr || g_PlayerSerial == 0u || obj->NPC || obj->IsCorpse())
+    {
+        return false;
+    }
+
+    if (obj->Layer == OL_BANK || obj->Graphic == 0x1E5Eu)
+    {
+        return false;
+    }
+
+    if (obj->Container == g_PlayerSerial)
+    {
+        return true;
+    }
+
+    return IsPlayerOwnedContainer(obj);
+}
+
 void CGameWorld::ReplaceObject(CGameObject *obj, uint32_t newSerial)
 {
     m_Map[obj->Serial] = nullptr;
@@ -489,6 +611,11 @@ void CGameWorld::RemoveFromContainer(CGameObject *obj)
         CGameObject *container = FindWorldObject(containerSerial);
 
 #if defined(XUO_ASSISTANT)
+        const bool wasPlayerOwned =
+            !obj->NPC &&
+            ((containerSerial == g_PlayerSerial && static_cast<const CGameItem *>(obj)->Layer != OL_BANK) ||
+             (container != nullptr && !container->NPC &&
+              IsPlayerOwnedContainer(static_cast<const CGameItem *>(container))));
         if (!obj->NPC && containerSerial >= 0x40000000)
         {
             const bool isContainer =
@@ -506,6 +633,13 @@ void CGameWorld::RemoveFromContainer(CGameObject *obj)
         {
             obj->Container = 0xFFFFFFFF;
         }
+
+#if defined(XUO_ASSISTANT)
+        if (wasPlayerOwned)
+        {
+            xuoassist::PlayerInventory_MarkDirty();
+        }
+#endif
     }
     else
     {
@@ -550,15 +684,32 @@ void CGameWorld::RemoveFromContainer(CGameObject *obj)
 
 void CGameWorld::ClearContainer(CGameObject *obj)
 {
+    if (obj == nullptr)
+    {
+        return;
+    }
+
+    const bool wasPlayerOwned =
+        !obj->NPC && IsPlayerOwnedContainer(static_cast<const CGameItem *>(obj));
     if (!obj->Empty())
     {
         obj->Clear();
     }
+    if (!obj->NPC)
+    {
+        static_cast<CGameItem *>(obj)->ContentsSynced = false;
+    }
 #if defined(XUO_ASSISTANT)
-    if (obj != nullptr && !obj->NPC)
+    if (!obj->NPC)
     {
         xuoassist::ItemCounters_OnContainerChanged(obj->Serial, 0, 0, 0, false, true);
+        if (wasPlayerOwned)
+        {
+            xuoassist::PlayerInventory_MarkDirty();
+        }
     }
+#else
+    (void)wasPlayerOwned;
 #endif
 }
 
@@ -590,6 +741,12 @@ void CGameWorld::PutEquipment(CGameItem *obj, CGameObject *container, int layer)
 {
     PutContainer(obj, container);
     obj->Layer = layer;
+#if defined(XUO_ASSISTANT)
+    if (container != nullptr && container->Serial == g_PlayerSerial && layer != OL_BANK)
+    {
+        xuoassist::PlayerInventory_MarkDirty();
+    }
+#endif
 }
 
 void CGameWorld::MoveToTop(CGameObject *obj)
@@ -1192,9 +1349,16 @@ void CGameWorld::UpdatePlayer(
 
 void CGameWorld::UpdateItemInContainer(CGameObject *obj, CGameObject *container, int x, int y)
 {
+#if defined(XUO_ASSISTANT)
+    const bool wasInPlayerInventory =
+        !obj->NPC && IsPlayerOwnedItem(static_cast<const CGameItem *>(obj));
+#endif
     obj->SetX(x);
     obj->SetY(y);
-    PutContainer(obj, container);
+    if (obj->Container != container->Serial)
+    {
+        PutContainer(obj, container);
+    }
     const uint32_t containerSerial = container->Serial;
 
     CGump *gump = g_GumpManager.UpdateContent(containerSerial, 0, GT_BULLETIN_BOARD);
@@ -1239,6 +1403,11 @@ void CGameWorld::UpdateItemInContainer(CGameObject *obj, CGameObject *container,
         xuoassist::ItemCounters_OnContainerChanged(
             containerSerial, obj->Serial, obj->Graphic, obj->Color, isContainer, false);
     }
+    if (wasInPlayerInventory ||
+        (!container->NPC && IsPlayerOwnedContainer(static_cast<const CGameItem *>(container))))
+    {
+        xuoassist::PlayerInventory_MarkDirty();
+    }
 #endif
 }
 
@@ -1252,6 +1421,12 @@ void CGameWorld::UpdateContainedItem(
     int containerSerial,
     uint16_t color)
 {
+    const uint32_t targetContainerSerial = static_cast<uint32_t>(containerSerial);
+    if (serial == 0u || serial == targetContainerSerial)
+    {
+        return;
+    }
+
     if (g_ObjectInHand.Serial == serial && g_ObjectInHand.Dropped)
     {
         g_ObjectInHand.Clear();
@@ -1261,21 +1436,60 @@ void CGameWorld::UpdateContainedItem(
     // FindWorldObject will just try to find and return null.
     // So if we're updating an item inside a container (the server said so), the container
     // must exist. If it does not exist, we create it right here.
-    // This fixes one issue with new trading system (with the platinum currency) implemented
-    // on RunUO/ServUO 2+, but this will probably fix other hidden issues and hopefully not be
-    // problematic.
-    CGameObject *container = g_World->GetWorldItem(containerSerial);
+    CGameObject *container = g_World->GetWorldItem(targetContainerSerial);
     CGameObject *obj = FindWorldObject(serial);
     assert(container && !container->NPC && "container should not be a mobile - please report this");
-    if (obj != nullptr && (!container->IsCorpse() || ((CGameItem *)obj)->Layer == OL_NONE))
+    if (container == nullptr || container->NPC)
     {
-        RemoveObject(obj);
-        obj = nullptr;
+        return;
+    }
+
+    // Guard against cyclic reparenting (e.g. placing a parent bag inside its own descendant).
+    if (obj != nullptr && IsAncestorOf(serial, targetContainerSerial))
+    {
+        Warning(
+            Client,
+            "ignoring cyclic container move item:0x%08X -> container:0x%08X",
+            serial,
+            targetContainerSerial);
+        return;
+    }
+
+    const bool expectItem = (serial & 0x40000000u) != 0u;
+    if (obj != nullptr)
+    {
+        // Preserve existing CGameItem nodes (including synced nested sub-bag children
+        // and ContentsSynced!) rather than deleting & recreating them on 0x3C / 0x25.
+        const bool kindMismatch = (expectItem && obj->NPC) || (!expectItem && !obj->NPC);
+        if (kindMismatch)
+        {
+            RemoveObject(obj);
+            obj = nullptr;
+        }
+        else if (!obj->NPC)
+        {
+            CGameItem *existingItem = static_cast<CGameItem *>(obj);
+            if (existingItem->MultiBody)
+            {
+                existingItem->ClearMultiItems();
+                existingItem->MultiBody = false;
+            }
+            if (existingItem->Dragged)
+            {
+                g_GumpManager.CloseGump(serial, 0, GT_DRAG);
+                existingItem->Dragged = false;
+            }
+            // Unequipping an item from paperdoll into a non-corpse container must clear its worn layer.
+            if (!container->IsCorpse())
+            {
+                existingItem->Layer = OL_NONE;
+            }
+        }
     }
 
     if (obj == nullptr)
     {
-        if ((serial & 0x40000000) != 0)
+        if (expectItem)
         {
             obj = GetWorldItem(serial);
         }
@@ -1292,7 +1506,7 @@ void CGameWorld::UpdateContainedItem(
     }
 
     obj->MapIndex = g_CurrentMap;
-    obj->Graphic = graphic + graphicIncrement;
+    obj->Graphic = static_cast<uint16_t>(graphic + graphicIncrement);
     obj->OnGraphicChange();
     obj->Color = g_ColorManager.FixColor(color, (color & 0x8000));
     if (count == 0u)
@@ -1300,19 +1514,20 @@ void CGameWorld::UpdateContainedItem(
         count = 1;
     }
     obj->Count = count;
+    obj->SetZ(0);
     UpdateItemInContainer(obj, container, x, y);
     MoveToTop(obj);
 #if defined(XUO_ASSISTANT)
     if (!obj->NPC)
     {
-        xuoassist::g_TradeManager.ObserveFirstOffer(containerSerial, obj->Graphic);
+        xuoassist::g_TradeManager.ObserveFirstOffer(targetContainerSerial, obj->Graphic);
     }
 #endif
 
     Info(
         Client,
         "\t|0x%08X<0x%08X:%04X*%d (%d,%d) %04X",
-        containerSerial,
+        targetContainerSerial,
         serial,
         graphic + graphicIncrement,
         count,

@@ -155,11 +155,12 @@ static const char *kSharpBilinearFragBody =
     "    vec2 safeSrc = max(uSrcSize, vec2(1.0));\n"
     "    vec2 safeDst = max(uDstRect.zw, vec2(1.0));\n"
     "    vec2 scale = max(safeDst / safeSrc, vec2(1.0));\n"
+    "    vec2 sharpScale = max(scale * 0.70, vec2(1.0));\n"
     "    vec2 texelPos = vUV * safeSrc;\n"
     "    vec2 p = texelPos - vec2(0.5);\n"
     "    vec2 base = floor(p);\n"
     "    vec2 f = p - base;\n"
-    "    vec2 w = clamp((f - vec2(0.5)) * scale + vec2(0.5), vec2(0.0), vec2(1.0));\n"
+    "    vec2 w = clamp((f - vec2(0.5)) * sharpScale + vec2(0.5), vec2(0.0), vec2(1.0));\n"
     "    vec2 halfTexel = vec2(0.5) / safeSrc;\n"
     "    vec2 uv = clamp((base + vec2(0.5) + w) / safeSrc, halfTexel, vec2(1.0) - halfTexel);\n"
     "    vec3 col = sanitizeRGB(texture(uSrcTex, uv).rgb);\n"
@@ -748,9 +749,9 @@ int hd2d_upscale_execute(
     }
     if (state->u_eq_eps[filter] >= 0)
     {
-        // Perceptual sRGB tolerance (~6/255) so MMPX diagonal edge detection still fires
-        // cleanly across post-tonemap bloom/vignette gradients without smearing pixel art.
-        glUniform1f(state->u_eq_eps[filter], 0.025f);
+        // Perceptual sRGB tolerance (~11.5/255) so MMPX diagonal edge detection fires
+        // reliably across shaded UO sprites and post-tonemap lighting/haze/vignette gradients.
+        glUniform1f(state->u_eq_eps[filter], 0.045f);
     }
 
     glDrawArrays(GL_TRIANGLES, 0, 3);

@@ -58,7 +58,7 @@ struct ParticleRenderGpuUniforms
     float viewProj[16];
     float targetSizeAndInv[4]; // xy = (width, height), zw = (1/width, 1/height)
     float depthParams[4];      // x = nearZ, y = farZ, z = softFadeWorldUnits, w = enableSoftDepthFade
-    float flags[4];            // x = hasHardwareDepth (1 or 0), y = 0, z = 0, w = 0
+    float flags[4];            // x = hasHardwareDepth (1 or 0), y = simTime, z = logicalToTargetScale, w = 0
 };
 
 } // namespace
@@ -116,10 +116,22 @@ GpuParticleRecord GpuParticle_MakeRecord(const GpuParticleSpawnParams &params)
     rec.velAndMaxLife[2] = params.velZ;
     rec.velAndMaxLife[3] = (params.lifetime > 0.0f) ? params.lifetime : 0.0f;
 
-    rec.physicsParams[0] = params.gravityZ;
-    rec.physicsParams[1] = ClampF(params.drag, 0.0f, 32.0f);
-    rec.physicsParams[2] = ClampF(params.restitution, 0.0f, 1.0f);
-    rec.physicsParams[3] = ClampF(params.friction, 0.0f, 1.0f);
+    if ((params.flags & kGpuParticleFlag_OrbitalMoth) != 0u)
+    {
+        // Orbital lantern moths pack bounded Lissajous/elliptical parameters directly:
+        //   [0]=orbitRx (px), [1]=orbitRy (px), [2]=signedOmega (rad/s), [3]=startPhase (rad).
+        rec.physicsParams[0] = params.gravityZ;
+        rec.physicsParams[1] = params.drag;
+        rec.physicsParams[2] = params.restitution;
+        rec.physicsParams[3] = params.friction;
+    }
+    else
+    {
+        rec.physicsParams[0] = params.gravityZ;
+        rec.physicsParams[1] = ClampF(params.drag, 0.0f, 32.0f);
+        rec.physicsParams[2] = ClampF(params.restitution, 0.0f, 1.0f);
+        rec.physicsParams[3] = ClampF(params.friction, 0.0f, 1.0f);
+    }
 
     rec.visualPacked[0] = GpuParticle_PackUnorm4x8(
         params.colorStart[0], params.colorStart[1], params.colorStart[2], params.colorStart[3]);
@@ -146,6 +158,269 @@ float GpuParticle_DepthZOToWorldZ(float depthZO, float nearZ, float farZ)
     return -nearZ - d * (farZ - nearZ);
 }
 
+WorldFixtureAnchor GpuParticle_ResolveWorldFixtureAnchor(
+    uint16_t graphic,
+    uint8_t lightId,
+    uint8_t lightKind,
+    float spriteWidthPx,
+    float spriteHeightPx)
+{
+    (void)spriteWidthPx;
+    WorldFixtureAnchor out = {};
+
+    // Only world static/item lights emit persistent fixture ambient VFX (spells emit via spell bursts).
+    if (lightKind != 0u)
+    {
+        return out;
+    }
+
+    // Architectural window & doorway light shafts (lightId 3..14) must not spawn sparks or moths.
+    if (lightId >= 3u && lightId <= 14u)
+    {
+        return out;
+    }
+
+    auto applySpriteHeightAnchor = [&](float defaultH, float fTop) {
+        const float h = (spriteHeightPx > 12.0f) ? spriteHeightPx : defaultH;
+        // CrossUO DrawStaticArt: drawTop = DrawY - (H - 20), drawBottom = DrawY + 20.
+        out.offsetY = 20.0f - h * (1.0f - fTop);
+        out.elevationAboveBasePx = h * (1.0f - fTop);
+    };
+
+    // 1. Enclosed Glass Street Lampposts (0x0B20..0x0B25):
+    //    Measured 1x glass crown sits ~22-26% from top (~74-78 px above base -> offsetY ~ -55..-58 px).
+    if (graphic >= 0x0B20u && graphic <= 0x0B25u)
+    {
+        out.archetype = WorldFixtureArchetype::EnclosedLantern;
+        const bool isWidePost = (graphic >= 0x0B24u);
+        const bool isMidVariant = (graphic == 0x0B22u || graphic == 0x0B23u);
+        const float defaultH = isWidePost ? 103.0f : 100.0f;
+        const float fTop = isMidVariant ? 0.22f : (isWidePost ? 0.26f : 0.25f);
+        applySpriteHeightAnchor(defaultH, fTop);
+        out.offsetX = (graphic == 0x0B20u || graphic == 0x0B21u) ? -1.5f : -0.6f;
+        out.spawnRadiusX = 9.0f;
+        out.spawnRadiusY = 5.0f;
+        out.emitRateScale = 1.0f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 2. Hanging / Wall / Standing Glass Lanterns (0x0A15..0x0A25):
+    //    Measured 0x0A15..0x0A17 1x=44x44: glass center at fTop=0.36 -> offsetY=-8.2, offsetX=+8.3.
+    if (graphic >= 0x0A15u && graphic <= 0x0A25u)
+    {
+        out.archetype = WorldFixtureArchetype::EnclosedLantern;
+        applySpriteHeightAnchor(44.0f, 0.36f);
+        if (graphic <= 0x0A19u)
+        {
+            out.offsetX = 8.3f;
+        }
+        else if (graphic <= 0x0A1Eu)
+        {
+            out.offsetX = -8.3f;
+        }
+        else
+        {
+            out.offsetX = 0.0f;
+        }
+        out.spawnRadiusX = 5.5f;
+        out.spawnRadiusY = 3.5f;
+        out.emitRateScale = 0.65f;
+        out.isCompactFixture = true;
+        return out;
+    }
+
+    // 3. Wall Candle Sconces (0x09FB..0x0A04):
+    //    Measured 0x09FD/0x09FE/0x0A02 1x=44x44: candle flame tip sits at ~17% from top -> offsetY=-16.5.
+    if (graphic >= 0x09FBu && graphic <= 0x0A04u)
+    {
+        out.archetype = WorldFixtureArchetype::Candle;
+        applySpriteHeightAnchor(44.0f, 0.17f);
+        out.offsetX = (graphic <= 0x09FFu) ? -3.0f : 1.0f;
+        out.spawnRadiusX = 2.0f;
+        out.spawnRadiusY = 1.5f;
+        out.emitRateScale = 0.70f;
+        out.isCompactFixture = true;
+        return out;
+    }
+
+    // 4. Wall Torches & Handheld/Standing Torches (0x0A05..0x0A0E, 0x0A12..0x0A14, 0x0F6B):
+    //    Measured 0x0A07/0x0A0C 1x=44x44: roaring flame sits at 20% from top -> offsetY=-15.2.
+    if ((graphic >= 0x0A05u && graphic <= 0x0A0Eu) ||
+        (graphic >= 0x0A12u && graphic <= 0x0A14u) || graphic == 0x0F6Bu)
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        const bool isWallTorch = (graphic >= 0x0A05u && graphic <= 0x0A0Eu);
+        applySpriteHeightAnchor(isWallTorch ? 44.0f : 34.0f, 0.20f);
+        if (isWallTorch)
+        {
+            out.offsetX = (graphic <= 0x0A09u) ? 2.5f : -4.5f;
+        }
+        out.spawnRadiusX = 3.5f;
+        out.spawnRadiusY = 2.5f;
+        out.emitRateScale = 0.90f;
+        out.isCompactFixture = true;
+        return out;
+    }
+
+    // 5. Candles & Candelabras:
+    //    Small tabletop candles (0x0A0F..0x0A11, 0x0A28, 0x142C..0x1437, 0x1849..0x185A)
+    //    vs standing/multi-arm candelabras (0x0A26, 0x0A27, 0x0A29, 0x0B1A..0x0B1F, 0x0B26..0x0B28).
+    if ((graphic >= 0x0A0Fu && graphic <= 0x0A11u) || graphic == 0x0A28u ||
+        (graphic >= 0x142Cu && graphic <= 0x1437u) ||
+        (graphic >= 0x1849u && graphic <= 0x185Au))
+    {
+        out.archetype = WorldFixtureArchetype::Candle;
+        applySpriteHeightAnchor(22.0f, 0.22f);
+        out.offsetX = 0.0f;
+        out.spawnRadiusX = 1.8f;
+        out.spawnRadiusY = 1.2f;
+        out.emitRateScale = 0.55f;
+        out.isCompactFixture = true;
+        return out;
+    }
+    if (graphic == 0x0A26u || graphic == 0x0A27u || graphic == 0x0A29u ||
+        (graphic >= 0x0B1Au && graphic <= 0x0B1Fu) ||
+        (graphic >= 0x0B26u && graphic <= 0x0B28u))
+    {
+        out.archetype = WorldFixtureArchetype::Candle;
+        const bool isTallCandelabra = (graphic >= 0x0B1Au && graphic <= 0x0B28u);
+        applySpriteHeightAnchor(isTallCandelabra ? 58.0f : 42.0f, 0.14f);
+        out.offsetX = -0.8f;
+        out.spawnRadiusX = 4.5f;
+        out.spawnRadiusY = 1.8f;
+        out.emitRateScale = 0.75f;
+        out.isCompactFixture = true;
+        return out;
+    }
+
+    // 6. Standing & Pedestal Braziers (0x0E31..0x0E33, 0x19AA..0x19BB, 0x1F2B):
+    //    Measured: 0x19AA (44x92, fTop=0.12 -> -61 px), 0x0E31 (25x49, fTop=0.20 -> -19.2 px),
+    //    0x19BB (44x30, fTop=0.30 -> -1.0 px).
+    if ((graphic >= 0x0E31u && graphic <= 0x0E33u) ||
+        (graphic >= 0x19AAu && graphic <= 0x19BBu) || graphic == 0x1F2Bu)
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        if (graphic == 0x19AAu)
+        {
+            applySpriteHeightAnchor(92.0f, 0.12f);
+            out.offsetX = 0.8f;
+            out.emitRateScale = 1.35f;
+        }
+        else if (graphic >= 0x19ABu && graphic <= 0x19BBu)
+        {
+            applySpriteHeightAnchor(30.0f, 0.30f);
+            out.emitRateScale = 1.15f;
+        }
+        else
+        {
+            applySpriteHeightAnchor(49.0f, 0.20f);
+            out.offsetX = -0.4f;
+            out.emitRateScale = 1.25f;
+        }
+        out.spawnRadiusX = 6.5f;
+        out.spawnRadiusY = 3.0f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 7. Campfires & Fire Pits (0x0DE1..0x0DEA, 0x0FAC):
+    //    Measured 0x0DE3 1x=44x27: flames sit at fTop=0.36 -> offsetY=+2.7 px.
+    if ((graphic >= 0x0DE1u && graphic <= 0x0DEAu) || graphic == 0x0FACu)
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        applySpriteHeightAnchor(27.0f, 0.36f);
+        out.offsetX = 0.6f;
+        out.spawnRadiusX = 7.5f;
+        out.spawnRadiusY = 3.5f;
+        out.emitRateScale = 1.35f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 8. Stone & Brick Fireplaces (0x0475..0x048E, 0x0935..0x096C):
+    //    Measured 0x0953 1x=22x84: hearth flames sit inside lower arch at fTop=0.68 -> offsetY=-6.9 px.
+    if ((graphic >= 0x0475u && graphic <= 0x048Eu) ||
+        (graphic >= 0x0935u && graphic <= 0x096Cu))
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        applySpriteHeightAnchor(84.0f, 0.68f);
+        out.offsetX = 4.5f;
+        out.spawnRadiusX = 6.0f;
+        out.spawnRadiusY = 4.0f;
+        out.emitRateScale = 1.15f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 9. Forges & Lava/Fire Tiles (0x0FB1, 0x197A..0x19A9, 0x12EE..0x134D, 0x343B..0x346C, 0x3547..0x354C):
+    if (graphic == 0x0FB1u || (graphic >= 0x197Au && graphic <= 0x19A9u) ||
+        (graphic >= 0x12EEu && graphic <= 0x134Du) ||
+        (graphic >= 0x343Bu && graphic <= 0x346Cu) ||
+        (graphic >= 0x3547u && graphic <= 0x354Cu))
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        const bool isForge = (graphic == 0x0FB1u || (graphic >= 0x197Au && graphic <= 0x19A9u));
+        applySpriteHeightAnchor(isForge ? 48.0f : 44.0f, isForge ? 0.35f : 0.45f);
+        out.spawnRadiusX = 7.0f;
+        out.spawnRadiusY = 3.5f;
+        out.emitRateScale = 1.20f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 10. Moongates & Arcane Portals (0x0F6C, 0x0DDA, 0x1FD4, 0x1FE7, 0x373A..0x3779):
+    //     Measured 0x0F6C 1x=44x109: glowing portal core centered at fTop=0.40 -> offsetY=-45.4 px.
+    if (graphic == 0x0F6Cu || graphic == 0x0DDAu || graphic == 0x1FD4u || graphic == 0x1FE7u ||
+        (graphic >= 0x373Au && graphic <= 0x3779u))
+    {
+        out.archetype = WorldFixtureArchetype::ArcanePortal;
+        applySpriteHeightAnchor(109.0f, 0.40f);
+        out.offsetX = -0.8f;
+        out.spawnRadiusX = 11.0f;
+        out.spawnRadiusY = 22.0f;
+        out.emitRateScale = 1.50f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // 11. Magic Fields: Fire Field (OpenFire) vs Energy/Paralyze/Poison Fields (ArcanePortal).
+    if (graphic >= 0x398Cu && graphic <= 0x399Fu)
+    {
+        out.archetype = WorldFixtureArchetype::OpenFire;
+        applySpriteHeightAnchor(56.0f, 0.45f);
+        out.spawnRadiusX = 9.0f;
+        out.spawnRadiusY = 10.0f;
+        out.emitRateScale = 1.15f;
+        out.isCompactFixture = false;
+        return out;
+    }
+    if ((graphic >= 0x3914u && graphic <= 0x3929u) ||
+        (graphic >= 0x3946u && graphic <= 0x3964u) ||
+        (graphic >= 0x3967u && graphic <= 0x397Au))
+    {
+        out.archetype = WorldFixtureArchetype::ArcanePortal;
+        applySpriteHeightAnchor(56.0f, 0.45f);
+        out.spawnRadiusX = 9.0f;
+        out.spawnRadiusY = 10.0f;
+        out.emitRateScale = 1.15f;
+        out.isCompactFixture = false;
+        return out;
+    }
+
+    // Fallback for unrecognized world light fixtures: gentle restrained wick shimmer near upper crown.
+    if (graphic != 0u)
+    {
+        out.archetype = WorldFixtureArchetype::Candle;
+        applySpriteHeightAnchor(44.0f, 0.28f);
+        out.spawnRadiusX = 3.0f;
+        out.spawnRadiusY = 2.0f;
+        out.emitRateScale = 0.45f;
+        out.isCompactFixture = true;
+    }
+    return out;
+}
+
 GpuParticlePhysicsStepResult GpuParticle_StepPhysicsWithDepthBounce(
     GpuParticleRecord &particle, float dt, float surfaceDepthZO, float nearZ, float farZ)
 {
@@ -157,7 +432,8 @@ GpuParticlePhysicsStepResult GpuParticle_StepPhysicsWithDepthBounce(
     }
 
     const float safeDt = ClampF(dt, 0.0f, 0.1f);
-    const float nextAge = particle.posAndAge[3] + safeDt;
+    const float prevAge = particle.posAndAge[3];
+    const float nextAge = prevAge + safeDt;
     particle.posAndAge[3] = nextAge;
     if (nextAge >= maxLife)
     {
@@ -166,11 +442,38 @@ GpuParticlePhysicsStepResult GpuParticle_StepPhysicsWithDepthBounce(
         return res;
     }
 
+    const uint32_t flags = (particle.visualPacked[3] >> 16u) & 0xFFFFu;
+    if ((flags & kGpuParticleFlag_OrbitalMoth) != 0u)
+    {
+        // Exact CPU mirror of particles_sim.metal orbital lantern-moth midpoint integration.
+        const float rx = particle.physicsParams[0];
+        const float ry = particle.physicsParams[1];
+        const float omega = particle.physicsParams[2];
+        const float phi = particle.physicsParams[3];
+        const float tMid = prevAge + 0.5f * safeDt;
+        const float omegaY = omega;
+        const float phiY = phi + 0.52f;
+
+        const float vx = -rx * omega * std::sin(omega * tMid + phi) +
+                         std::cos(tMid * 7.8f + phi * 3.1f) * 2.4f;
+        const float vy = ry * omegaY * std::cos(omegaY * tMid + phiY) +
+                         std::sin(tMid * 9.4f + phi * 2.3f) * 1.6f;
+        const float vz = -0.28f * omega * std::sin(omega * tMid + phi);
+
+        particle.posAndAge[0] += vx * safeDt;
+        particle.posAndAge[1] += vy * safeDt;
+        particle.posAndAge[2] += vz * safeDt;
+        particle.velAndMaxLife[0] = vx;
+        particle.velAndMaxLife[1] = vy;
+        particle.velAndMaxLife[2] = vz;
+        res.alive = true;
+        return res;
+    }
+
     const float gravityZ = particle.physicsParams[0];
     const float drag = ClampF(particle.physicsParams[1], 0.0f, 32.0f);
     const float restitution = ClampF(particle.physicsParams[2], 0.0f, 1.0f);
     const float friction = ClampF(particle.physicsParams[3], 0.0f, 1.0f);
-    const uint32_t flags = (particle.visualPacked[3] >> 16u) & 0xFFFFu;
 
     float vx = particle.velAndMaxLife[0];
     float vy = particle.velAndMaxLife[1];
@@ -246,6 +549,7 @@ GpuParticleCompute::GpuParticleCompute()
     , m_allocatedBytes(0ull)
     , m_rngState(0xA341316Cu)
     , m_simTimeSeconds(0.0f)
+    , m_worldFixtureTick(0u)
     , m_pendingSpawnCount(0u)
     , m_ringCursor(0u)
     , m_uploadedSpawnCount(0u)
@@ -253,6 +557,7 @@ GpuParticleCompute::GpuParticleCompute()
     , m_needsInitialPoolClear(true)
     , m_activeLightCount(0u)
 {
+    memset(m_worldFixtureAccum, 0, sizeof(m_worldFixtureAccum));
     memset(m_pendingSpawns, 0, sizeof(m_pendingSpawns));
     memset(m_lightSlots, 0, sizeof(m_lightSlots));
     memset(m_activeLights, 0, sizeof(m_activeLights));
@@ -706,6 +1011,8 @@ void GpuParticleCompute::Release(SDL_GPUDevice *device)
     m_uploadedStartSlot = 0u;
     m_needsInitialPoolClear = true;
     m_activeLightCount = 0u;
+    m_worldFixtureTick = 0u;
+    memset(m_worldFixtureAccum, 0, sizeof(m_worldFixtureAccum));
     memset(m_lightSlots, 0, sizeof(m_lightSlots));
     memset(m_activeLights, 0, sizeof(m_activeLights));
 }
@@ -904,29 +1211,156 @@ uint32_t GpuParticleCompute::EmitPreset(
             }
             case GpuParticlePreset::TorchBrazierSparks:
             {
+                // Crisp velocity-stretched incandescent ember sparks rising through curl turbulence
+                // with physical blackbody thermal cooling (white-gold core -> amber -> crimson tail).
                 p.worldX = worldX + NextRandRange(-5.0f, 5.0f);
-                p.worldY = worldY + NextRandRange(-5.0f, 5.0f);
-                p.worldZ = worldZ + NextRandRange(0.0f, 6.0f);
-                p.velX = NextRandRange(-16.0f, 16.0f);
-                p.velY = -NextRandRange(20.0f, 50.0f);
-                p.velZ = NextRandRange(22.0f, 55.0f);
-                p.gravityZ = -18.0f;
-                p.drag = 0.45f;
-                p.restitution = 0.30f;
+                p.worldY = worldY + NextRandRange(-3.0f, 3.0f);
+                p.worldZ = worldZ + NextRandRange(0.0f, 0.25f);
+                p.velX = NextRandRange(-18.0f, 18.0f);
+                p.velY = -NextRandRange(28.0f, 68.0f);
+                p.velZ = NextRandRange(0.0f, 0.08f);
+                p.gravityZ = 0.0f;
+                p.drag = 0.72f;
+                p.restitution = 0.20f;
                 p.friction = 0.25f;
-                p.colorStart[0] = 1.0f;
-                p.colorStart[1] = 0.72f;
-                p.colorStart[2] = 0.22f;
-                p.colorStart[3] = 1.0f;
+                p.colorStart[0] = 1.00f;
+                p.colorStart[1] = 0.90f;
+                p.colorStart[2] = 0.56f;
+                p.colorStart[3] = 0.95f;
                 p.colorEnd[0] = 0.85f;
-                p.colorEnd[1] = 0.18f;
+                p.colorEnd[1] = 0.16f;
                 p.colorEnd[2] = 0.02f;
                 p.colorEnd[3] = 0.0f;
-                p.sizeStart = NextRandRange(2.0f, 4.0f);
-                p.sizeEnd = 0.8f;
-                p.lifetime = NextRandRange(0.60f, 1.50f);
-                p.emissiveBoost = 3.2f;
+                p.sizeStart = NextRandRange(2.0f, 3.6f);
+                p.sizeEnd = 0.9f;
+                p.lifetime = NextRandRange(0.55f, 1.25f);
+                p.emissiveBoost = 3.6f;
+                p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_VelocityStreak |
+                          kGpuParticleFlag_Turbulence | kGpuParticleFlag_ThermalCool;
+                break;
+            }
+            case GpuParticlePreset::LanternMoths:
+            {
+                // Delicate nocturnal lantern moths & fine golden air motes orbiting the glass crown
+                // along bounded harmonic Lissajous/elliptical trajectories (never the shaft or base).
+                const float rx = NextRandRange(6.5f, 14.5f);
+                const float ry = NextRandRange(3.2f, 7.8f);
+                const float dir = (NextRand01() < 0.5f) ? -1.0f : 1.0f;
+                const float omega = dir * NextRandRange(1.55f, 3.10f);
+                const float phi = angle;
+                const float phiY = phi + 0.52f;
+                p.worldX = worldX + rx * std::cos(phi);
+                p.worldY = worldY + ry * std::sin(phiY);
+                p.worldZ = worldZ + 0.28f * std::cos(phi);
+                p.velX = -rx * omega * std::sin(phi);
+                p.velY = ry * omega * std::cos(phiY);
+                p.velZ = 0.0f;
+                // Pack orbital parameters directly into physicsParams[0..3] via OrbitalMoth flag.
+                p.gravityZ = rx;
+                p.drag = ry;
+                p.restitution = omega;
+                p.friction = phi;
+                p.colorStart[0] = 1.00f;
+                p.colorStart[1] = 0.93f;
+                p.colorStart[2] = 0.68f;
+                p.colorStart[3] = 0.88f;
+                p.colorEnd[0] = 0.96f;
+                p.colorEnd[1] = 0.78f;
+                p.colorEnd[2] = 0.42f;
+                p.colorEnd[3] = 0.72f;
+                const float sz = NextRandRange(2.4f, 4.2f);
+                p.sizeStart = sz;
+                p.sizeEnd = sz * 0.92f;
+                p.lifetime = NextRandRange(2.20f, 4.10f);
+                p.emissiveBoost = 1.75f;
+                p.flags = kGpuParticleFlag_OrbitalMoth | kGpuParticleFlag_AdditiveBlend;
+                break;
+            }
+            case GpuParticlePreset::HeatSmokeWisps:
+            {
+                // Silky, low-opacity expanding warm heat/smoke wisps curling gently above open fires.
+                p.worldX = worldX + NextRandRange(-5.0f, 5.0f);
+                p.worldY = worldY - NextRandRange(2.0f, 6.0f);
+                p.worldZ = worldZ - 0.12f;
+                p.velX = NextRandRange(-7.0f, 7.0f);
+                p.velY = -NextRandRange(12.0f, 24.0f);
+                p.velZ = 0.0f;
+                p.gravityZ = 0.0f;
+                p.drag = 0.55f;
+                p.restitution = 0.0f;
+                p.friction = 0.0f;
+                p.colorStart[0] = 0.56f;
+                p.colorStart[1] = 0.42f;
+                p.colorStart[2] = 0.30f;
+                p.colorStart[3] = NextRandRange(0.11f, 0.17f);
+                p.colorEnd[0] = 0.24f;
+                p.colorEnd[1] = 0.23f;
+                p.colorEnd[2] = 0.26f;
+                p.colorEnd[3] = 0.0f;
+                p.sizeStart = NextRandRange(5.5f, 8.5f);
+                p.sizeEnd = NextRandRange(17.0f, 26.0f);
+                p.lifetime = NextRandRange(1.25f, 2.20f);
+                p.emissiveBoost = 1.0f;
+                p.flags = kGpuParticleFlag_SoftSmoke | kGpuParticleFlag_Turbulence;
+                break;
+            }
+            case GpuParticlePreset::CandleWickMotes:
+            {
+                // Serene, minimal tiny warm micro-shimmer rising gently off candle/candelabra wicks.
+                p.worldX = worldX + NextRandRange(-2.0f, 2.0f);
+                p.worldY = worldY + NextRandRange(-1.5f, 1.0f);
+                p.worldZ = worldZ + 0.05f;
+                p.velX = NextRandRange(-3.5f, 3.5f);
+                p.velY = -NextRandRange(9.0f, 18.0f);
+                p.velZ = 0.0f;
+                p.gravityZ = 0.0f;
+                p.drag = 1.15f;
+                p.restitution = 0.0f;
+                p.friction = 0.0f;
+                p.colorStart[0] = 1.00f;
+                p.colorStart[1] = 0.88f;
+                p.colorStart[2] = 0.52f;
+                p.colorStart[3] = 0.62f;
+                p.colorEnd[0] = 0.96f;
+                p.colorEnd[1] = 0.62f;
+                p.colorEnd[2] = 0.20f;
+                p.colorEnd[3] = 0.0f;
+                p.sizeStart = NextRandRange(1.4f, 2.3f);
+                p.sizeEnd = 0.7f;
+                p.lifetime = NextRandRange(0.55f, 1.00f);
+                p.emissiveBoost = 1.85f;
                 p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_Turbulence;
+                break;
+            }
+            case GpuParticlePreset::ArcaneMoongateWisps:
+            {
+                // Ethereal upward-spiraling diamond-spark arcane motes (cyan/violet/starlight-gold).
+                const float r = NextRandRange(3.0f, 13.0f);
+                p.worldX = worldX + ca * r;
+                p.worldY = worldY + NextRandRange(-16.0f, 16.0f);
+                p.worldZ = worldZ + 0.15f;
+                p.velX = -sa * NextRandRange(8.0f, 20.0f);
+                p.velY = -NextRandRange(16.0f, 38.0f);
+                p.velZ = 0.0f;
+                p.gravityZ = 0.0f;
+                p.drag = 0.60f;
+                p.restitution = 0.0f;
+                p.friction = 0.0f;
+                const bool goldAccent = (NextRand01() < 0.22f);
+                p.colorStart[0] = goldAccent ? 1.00f : 0.48f;
+                p.colorStart[1] = goldAccent ? 0.92f : 0.84f;
+                p.colorStart[2] = goldAccent ? 0.62f : 1.00f;
+                p.colorStart[3] = 0.92f;
+                p.colorEnd[0] = 0.68f;
+                p.colorEnd[1] = 0.36f;
+                p.colorEnd[2] = 1.00f;
+                p.colorEnd[3] = 0.0f;
+                p.sizeStart = NextRandRange(3.0f, 5.2f);
+                p.sizeEnd = 1.0f;
+                p.lifetime = NextRandRange(0.95f, 1.85f);
+                p.emissiveBoost = 3.2f;
+                p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_ArcaneDiamond |
+                          kGpuParticleFlag_Turbulence;
                 break;
             }
             case GpuParticlePreset::WeatherRain:
@@ -1015,6 +1449,10 @@ uint32_t GpuParticleCompute::EmitPreset(
             case GpuParticlePreset::TorchBrazierSparks:
                 EmitPointLight(worldX, worldY, worldZ, 110.0f, 1.0f, 0.55f, 0.16f, 1.8f, 0.40f, 0.15f);
                 break;
+            case GpuParticlePreset::LanternMoths:
+            case GpuParticlePreset::HeatSmokeWisps:
+            case GpuParticlePreset::CandleWickMotes:
+            case GpuParticlePreset::ArcaneMoongateWisps:
             case GpuParticlePreset::WeatherRain:
             case GpuParticlePreset::WeatherSnow:
             default:
@@ -1023,6 +1461,401 @@ uint32_t GpuParticleCompute::EmitPreset(
     }
 
     return emitted;
+}
+
+uint32_t GpuParticleCompute::EmitWorldFixtureParticles(
+    const GpuWorldFixtureLightInput *lights,
+    uint32_t lightCount,
+    const DioramaOrthoCameraState &cam,
+    float worldDepthRef,
+    float dtSec)
+{
+    if (lights == nullptr || lightCount == 0u || dtSec <= 0.0f)
+    {
+        return 0u;
+    }
+
+    const float safeDt = ClampF(dtSec, 0.0f, 0.1f);
+    const float vpW = (cam.viewportWidth > 0) ? float(cam.viewportWidth) : 1280.0f;
+    const float vpH = (cam.viewportHeight > 0) ? float(cam.viewportHeight) : 720.0f;
+    const float s = (std::fabs(cam.sceneScale) > 1e-4f) ? cam.sceneScale : 1.0f;
+    const float baseLeft = float(cam.viewportX);
+    const float baseTop = float(cam.viewportY);
+    const float right = baseLeft + vpW;
+    const float bottom = baseTop + vpH;
+    const float orthoRight = right * s;
+    const float orthoLeft = baseLeft * s - (orthoRight - right);
+    const float orthoBottom = bottom * s;
+    const float orthoTop = baseTop * s - (orthoBottom - bottom);
+
+    static constexpr uint32_t kMaxCategorized = 64u;
+    uint32_t lanternIdx[kMaxCategorized];
+    uint32_t fireIdx[kMaxCategorized];
+    uint32_t candleIdx[kMaxCategorized];
+    uint32_t arcaneIdx[kMaxCategorized];
+    WorldFixtureAnchor lanternAnchor[kMaxCategorized];
+    WorldFixtureAnchor fireAnchor[kMaxCategorized];
+    WorldFixtureAnchor candleAnchor[kMaxCategorized];
+    WorldFixtureAnchor arcaneAnchor[kMaxCategorized];
+    uint32_t lanternCount = 0u;
+    uint32_t fireCount = 0u;
+    uint32_t candleCount = 0u;
+    uint32_t arcaneCount = 0u;
+
+    const uint32_t scanCount = (lightCount > 256u) ? 256u : lightCount;
+    for (uint32_t i = 0u; i < scanCount; ++i)
+    {
+        const GpuWorldFixtureLightInput &lt = lights[i];
+        const WorldFixtureAnchor anchor = GpuParticle_ResolveWorldFixtureAnchor(
+            lt.graphic, lt.lightId, lt.lightKind, lt.spriteWidthPx, lt.spriteHeightPx);
+        if (anchor.archetype == WorldFixtureArchetype::None)
+        {
+            continue;
+        }
+
+        // Cull against the resolved visual lantern/flame anchor (not tile base) so tall
+        // lampposts near the bottom edge still emit moths around their visible glass crown.
+        const float anchorScreenX = lt.screenX + anchor.offsetX;
+        const float anchorScreenY = lt.screenY + anchor.offsetY;
+        if (anchorScreenX < orthoLeft - 48.0f || anchorScreenX > orthoRight + 48.0f ||
+            anchorScreenY < orthoTop - 48.0f || anchorScreenY > orthoBottom + 48.0f)
+        {
+            continue;
+        }
+
+        switch (anchor.archetype)
+        {
+            case WorldFixtureArchetype::EnclosedLantern:
+                if (lanternCount < kMaxCategorized)
+                {
+                    lanternIdx[lanternCount] = i;
+                    lanternAnchor[lanternCount] = anchor;
+                    ++lanternCount;
+                }
+                break;
+            case WorldFixtureArchetype::OpenFire:
+                if (fireCount < kMaxCategorized)
+                {
+                    fireIdx[fireCount] = i;
+                    fireAnchor[fireCount] = anchor;
+                    ++fireCount;
+                }
+                break;
+            case WorldFixtureArchetype::Candle:
+                if (candleCount < kMaxCategorized)
+                {
+                    candleIdx[candleCount] = i;
+                    candleAnchor[candleCount] = anchor;
+                    ++candleCount;
+                }
+                break;
+            case WorldFixtureArchetype::ArcanePortal:
+                if (arcaneCount < kMaxCategorized)
+                {
+                    arcaneIdx[arcaneCount] = i;
+                    arcaneAnchor[arcaneCount] = anchor;
+                    ++arcaneCount;
+                }
+                break;
+            case WorldFixtureArchetype::None:
+            default:
+                break;
+        }
+    }
+
+    auto computeAnchorWorldPos = [&](const GpuWorldFixtureLightInput &lt,
+                                     const WorldFixtureAnchor &anchor,
+                                     float &outWx,
+                                     float &outWy,
+                                     float &outWz) {
+        outWx = lt.screenX + cam.worldOriginPxX + anchor.offsetX;
+        outWy = lt.screenY + cam.worldOriginPxY + anchor.offsetY;
+        const float depthKey =
+            float(int(lt.worldX) + int(lt.worldY)) +
+            (127.0f + float(lt.worldZ) + anchor.elevationAboveBasePx * 0.25f) * 0.01f + 0.85f;
+        outWz = depthKey - worldDepthRef;
+    };
+
+    uint32_t totalEmitted = 0u;
+    ++m_worldFixtureTick;
+
+    // 1. Enclosed Glass Street Lampposts & Hanging Lanterns -> delicate orbiting lantern moths.
+    if (lanternCount > 0u)
+    {
+        const float rate = (lanternCount > 8u) ? 14.0f : (float(lanternCount) * 1.75f);
+        m_worldFixtureAccum[0] += safeDt * rate;
+        uint32_t toSpawn = uint32_t(m_worldFixtureAccum[0]);
+        if (toSpawn > 4u)
+        {
+            toSpawn = 4u;
+        }
+        m_worldFixtureAccum[0] -= float(toSpawn);
+
+        for (uint32_t n = 0u; n < toSpawn; ++n)
+        {
+            const uint32_t pick = (m_worldFixtureTick + n * 7u) % lanternCount;
+            const GpuWorldFixtureLightInput &lt = lights[lanternIdx[pick]];
+            const WorldFixtureAnchor &anc = lanternAnchor[pick];
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wz = 0.0f;
+            computeAnchorWorldPos(lt, anc, wx, wy, wz);
+
+            const float radiusScale = anc.isCompactFixture ? 0.62f : 1.0f;
+            const float rx = NextRandRange(6.5f, 14.5f) * radiusScale;
+            const float ry = NextRandRange(3.2f, 7.6f) * radiusScale;
+            const float dir = (NextRand01() < 0.5f) ? -1.0f : 1.0f;
+            const float omega = dir * NextRandRange(1.55f, 3.10f);
+            const float phi = NextRandRange(0.0f, kTwoPi);
+            const float phiY = phi + 0.52f;
+
+            GpuParticleSpawnParams p = {};
+            p.worldX = wx + rx * std::cos(phi);
+            p.worldY = wy + ry * std::sin(phiY);
+            p.worldZ = wz + 0.25f * std::cos(phi);
+            p.velX = -rx * omega * std::sin(phi);
+            p.velY = ry * omega * std::cos(phiY);
+            p.velZ = 0.0f;
+            p.gravityZ = rx;
+            p.drag = ry;
+            p.restitution = omega;
+            p.friction = phi;
+            p.colorStart[0] = 1.00f;
+            p.colorStart[1] = 0.94f;
+            p.colorStart[2] = 0.72f;
+            p.colorStart[3] = 0.88f;
+            p.colorEnd[0] = 0.96f;
+            p.colorEnd[1] = 0.80f;
+            p.colorEnd[2] = 0.46f;
+            p.colorEnd[3] = 0.72f;
+            const float sz = NextRandRange(2.2f, 3.8f) * (anc.isCompactFixture ? 0.85f : 1.0f);
+            p.sizeStart = sz;
+            p.sizeEnd = sz * 0.90f;
+            p.lifetime = NextRandRange(2.40f, 4.20f);
+            p.emissiveBoost = 1.75f;
+            p.flags = kGpuParticleFlag_OrbitalMoth | kGpuParticleFlag_AdditiveBlend;
+            if (EmitRaw(p))
+            {
+                ++totalEmitted;
+            }
+        }
+    }
+
+    // 2. Open Fire Fixtures (Torches, Braziers, Campfires, Fireplaces, Forges) ->
+    //    velocity-stretched incandescent ember sparks + delicate rising heat/smoke wisps.
+    if (fireCount > 0u)
+    {
+        const float sparkRate = (fireCount > 8u) ? 24.0f : (float(fireCount) * 3.4f);
+        m_worldFixtureAccum[1] += safeDt * sparkRate;
+        uint32_t sparks = uint32_t(m_worldFixtureAccum[1]);
+        if (sparks > 5u)
+        {
+            sparks = 5u;
+        }
+        m_worldFixtureAccum[1] -= float(sparks);
+
+        for (uint32_t n = 0u; n < sparks; ++n)
+        {
+            const uint32_t pick = (m_worldFixtureTick + n * 5u) % fireCount;
+            const GpuWorldFixtureLightInput &lt = lights[fireIdx[pick]];
+            const WorldFixtureAnchor &anc = fireAnchor[pick];
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wz = 0.0f;
+            computeAnchorWorldPos(lt, anc, wx, wy, wz);
+
+            GpuParticleSpawnParams p = {};
+            p.worldX = wx + NextRandRange(-anc.spawnRadiusX, anc.spawnRadiusX);
+            p.worldY = wy + NextRandRange(-anc.spawnRadiusY, anc.spawnRadiusY * 0.6f);
+            p.worldZ = wz + NextRandRange(0.0f, 0.25f);
+            p.velX = NextRandRange(-16.0f, 16.0f);
+            p.velY = -NextRandRange(26.0f, 66.0f) * (anc.isCompactFixture ? 0.80f : 1.0f);
+            p.velZ = NextRandRange(0.0f, 0.06f);
+            p.gravityZ = 0.0f;
+            p.drag = 0.72f;
+            p.restitution = 0.0f;
+            p.friction = 0.0f;
+            p.colorStart[0] = 1.00f;
+            p.colorStart[1] = 0.90f;
+            p.colorStart[2] = 0.56f;
+            p.colorStart[3] = 0.95f;
+            p.colorEnd[0] = 0.85f;
+            p.colorEnd[1] = 0.16f;
+            p.colorEnd[2] = 0.02f;
+            p.colorEnd[3] = 0.0f;
+            p.sizeStart = NextRandRange(1.8f, 3.2f);
+            p.sizeEnd = 0.8f;
+            p.lifetime = NextRandRange(0.55f, 1.25f);
+            p.emissiveBoost = 3.6f;
+            p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_VelocityStreak |
+                      kGpuParticleFlag_Turbulence | kGpuParticleFlag_ThermalCool;
+            if (EmitRaw(p))
+            {
+                ++totalEmitted;
+            }
+        }
+
+        // Delicate rising heat wisps / warm smoke curls above open fires.
+        const float smokeRate = (fireCount > 8u) ? 9.5f : (float(fireCount) * 1.35f);
+        m_worldFixtureAccum[2] += safeDt * smokeRate;
+        uint32_t wisps = uint32_t(m_worldFixtureAccum[2]);
+        if (wisps > 2u)
+        {
+            wisps = 2u;
+        }
+        m_worldFixtureAccum[2] -= float(wisps);
+
+        for (uint32_t n = 0u; n < wisps; ++n)
+        {
+            const uint32_t pick = (m_worldFixtureTick + n * 11u) % fireCount;
+            const GpuWorldFixtureLightInput &lt = lights[fireIdx[pick]];
+            const WorldFixtureAnchor &anc = fireAnchor[pick];
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wz = 0.0f;
+            computeAnchorWorldPos(lt, anc, wx, wy, wz);
+
+            GpuParticleSpawnParams p = {};
+            p.worldX = wx + NextRandRange(-anc.spawnRadiusX * 0.7f, anc.spawnRadiusX * 0.7f);
+            p.worldY = wy - NextRandRange(2.0f, 6.0f);
+            p.worldZ = wz - 0.15f;
+            p.velX = NextRandRange(-6.0f, 6.0f);
+            p.velY = -NextRandRange(12.0f, 22.0f);
+            p.velZ = 0.0f;
+            p.gravityZ = 0.0f;
+            p.drag = 0.55f;
+            p.colorStart[0] = 0.54f;
+            p.colorStart[1] = 0.40f;
+            p.colorStart[2] = 0.28f;
+            p.colorStart[3] = anc.isCompactFixture ? 0.09f : 0.13f;
+            p.colorEnd[0] = 0.24f;
+            p.colorEnd[1] = 0.23f;
+            p.colorEnd[2] = 0.26f;
+            p.colorEnd[3] = 0.0f;
+            p.sizeStart = anc.isCompactFixture ? NextRandRange(4.0f, 6.5f) : NextRandRange(6.0f, 9.0f);
+            p.sizeEnd = anc.isCompactFixture ? NextRandRange(12.0f, 18.0f) : NextRandRange(18.0f, 26.0f);
+            p.lifetime = NextRandRange(1.25f, 2.15f);
+            p.emissiveBoost = 1.0f;
+            p.flags = kGpuParticleFlag_SoftSmoke | kGpuParticleFlag_Turbulence;
+            if (EmitRaw(p))
+            {
+                ++totalEmitted;
+            }
+        }
+    }
+
+    // 3. Candles & Candelabras -> minimal, serene warm wick micro-shimmer (never campfire sparks!).
+    if (candleCount > 0u)
+    {
+        const float rate = (candleCount > 10u) ? 7.0f : (float(candleCount) * 0.85f);
+        m_worldFixtureAccum[3] += safeDt * rate;
+        uint32_t motes = uint32_t(m_worldFixtureAccum[3]);
+        if (motes > 2u)
+        {
+            motes = 2u;
+        }
+        m_worldFixtureAccum[3] -= float(motes);
+
+        for (uint32_t n = 0u; n < motes; ++n)
+        {
+            const uint32_t pick = (m_worldFixtureTick + n * 3u) % candleCount;
+            const GpuWorldFixtureLightInput &lt = lights[candleIdx[pick]];
+            const WorldFixtureAnchor &anc = candleAnchor[pick];
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wz = 0.0f;
+            computeAnchorWorldPos(lt, anc, wx, wy, wz);
+
+            GpuParticleSpawnParams p = {};
+            p.worldX = wx + NextRandRange(-anc.spawnRadiusX, anc.spawnRadiusX);
+            p.worldY = wy + NextRandRange(-anc.spawnRadiusY, anc.spawnRadiusY * 0.5f);
+            p.worldZ = wz + 0.08f;
+            p.velX = NextRandRange(-3.0f, 3.0f);
+            p.velY = -NextRandRange(8.0f, 16.0f);
+            p.velZ = 0.0f;
+            p.gravityZ = 0.0f;
+            p.drag = 1.20f;
+            p.colorStart[0] = 1.00f;
+            p.colorStart[1] = 0.88f;
+            p.colorStart[2] = 0.52f;
+            p.colorStart[3] = 0.58f;
+            p.colorEnd[0] = 0.96f;
+            p.colorEnd[1] = 0.60f;
+            p.colorEnd[2] = 0.22f;
+            p.colorEnd[3] = 0.0f;
+            p.sizeStart = NextRandRange(1.4f, 2.2f);
+            p.sizeEnd = 0.7f;
+            p.lifetime = NextRandRange(0.50f, 0.95f);
+            p.emissiveBoost = 1.75f;
+            p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_Turbulence;
+            if (EmitRaw(p))
+            {
+                ++totalEmitted;
+            }
+        }
+    }
+
+    // 4. Arcane Moongates & Magical Fields -> ethereal upward-spiraling diamond-spark motes.
+    if (arcaneCount > 0u)
+    {
+        const float rate = (arcaneCount > 6u) ? 20.0f : (float(arcaneCount) * 4.5f);
+        m_worldFixtureAccum[4] += safeDt * rate;
+        uint32_t wisps = uint32_t(m_worldFixtureAccum[4]);
+        if (wisps > 4u)
+        {
+            wisps = 4u;
+        }
+        m_worldFixtureAccum[4] -= float(wisps);
+
+        for (uint32_t n = 0u; n < wisps; ++n)
+        {
+            const uint32_t pick = (m_worldFixtureTick + n * 9u) % arcaneCount;
+            const GpuWorldFixtureLightInput &lt = lights[arcaneIdx[pick]];
+            const WorldFixtureAnchor &anc = arcaneAnchor[pick];
+            float wx = 0.0f;
+            float wy = 0.0f;
+            float wz = 0.0f;
+            computeAnchorWorldPos(lt, anc, wx, wy, wz);
+
+            const float ang = NextRandRange(0.0f, kTwoPi);
+            const float ca = std::cos(ang);
+            const float sa = std::sin(ang);
+            const bool goldSpark = (NextRand01() < 0.20f);
+            const float lr = ClampF(lt.r, 0.15f, 1.0f);
+            const float lg = ClampF(lt.g, 0.15f, 1.0f);
+            const float lb = ClampF(lt.b, 0.15f, 1.0f);
+
+            GpuParticleSpawnParams p = {};
+            p.worldX = wx + ca * NextRandRange(2.0f, anc.spawnRadiusX);
+            p.worldY = wy + NextRandRange(-anc.spawnRadiusY, anc.spawnRadiusY);
+            p.worldZ = wz + 0.18f;
+            p.velX = -sa * NextRandRange(8.0f, 20.0f);
+            p.velY = -NextRandRange(16.0f, 36.0f);
+            p.velZ = 0.0f;
+            p.gravityZ = 0.0f;
+            p.drag = 0.60f;
+            p.colorStart[0] = goldSpark ? 1.00f : ClampF(lr * 0.85f + 0.25f, 0.0f, 1.0f);
+            p.colorStart[1] = goldSpark ? 0.92f : ClampF(lg * 0.85f + 0.25f, 0.0f, 1.0f);
+            p.colorStart[2] = goldSpark ? 0.62f : ClampF(lb * 0.85f + 0.25f, 0.0f, 1.0f);
+            p.colorStart[3] = 0.92f;
+            p.colorEnd[0] = ClampF(lr * 0.70f + 0.30f, 0.0f, 1.0f);
+            p.colorEnd[1] = ClampF(lg * 0.45f, 0.0f, 1.0f);
+            p.colorEnd[2] = ClampF(lb * 0.95f + 0.15f, 0.0f, 1.0f);
+            p.colorEnd[3] = 0.0f;
+            p.sizeStart = NextRandRange(2.8f, 4.8f);
+            p.sizeEnd = 1.0f;
+            p.lifetime = NextRandRange(0.95f, 1.80f);
+            p.emissiveBoost = 3.1f;
+            p.flags = kGpuParticleFlag_AdditiveBlend | kGpuParticleFlag_ArcaneDiamond |
+                      kGpuParticleFlag_Turbulence;
+            if (EmitRaw(p))
+            {
+                ++totalEmitted;
+            }
+        }
+    }
+
+    return totalEmitted;
 }
 
 bool GpuParticleCompute::EmitPointLight(
@@ -1350,7 +2183,11 @@ bool GpuParticleCompute::Render(
         return false;
     }
 
+    const glm::mat4 proj = DioramaMotion_BuildOrthoProjection(cam);
     const glm::mat4 viewProj = DioramaMotion_BuildOrthoViewProj(cam);
+    const float orthoSpanX =
+        (std::fabs(proj[0][0]) > 1e-6f) ? (2.0f / std::fabs(proj[0][0])) : float(targetWidth);
+    const float logicalToTargetScale = ClampF(float(targetWidth) / orthoSpanX, 0.5f, 4.0f);
     const bool enableSoftFade = (depthTex != nullptr && depthSampler != nullptr);
 
     ParticleRenderGpuUniforms u = {};
@@ -1364,6 +2201,9 @@ bool GpuParticleCompute::Render(
     u.depthParams[2] = (softFadeWorldUnits > 1e-3f) ? softFadeWorldUnits : 24.0f;
     u.depthParams[3] = enableSoftFade ? 1.0f : 0.0f;
     u.flags[0] = m_hasHardwareDepthTarget ? 1.0f : 0.0f;
+    u.flags[1] = m_simTimeSeconds;
+    u.flags[2] = logicalToTargetScale;
+    u.flags[3] = 0.0f;
 
     SDL_BindGPUGraphicsPipeline(renderPass, m_renderPipeline);
 

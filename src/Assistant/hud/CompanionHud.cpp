@@ -5,6 +5,8 @@
 #if defined(XUO_ASSISTANT)
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 
 #include "Network/ModernProtocol.h"
@@ -323,43 +325,26 @@ void DrawCompanionCard(const CompanionEntry &entry)
         std::snprintf(nameBuf, sizeof(nameBuf), "Companion 0x%X", static_cast<unsigned>(entry.PetSerial));
     }
 
-    ImGui::BeginGroup();
-
-    const ImVec2 cardMin = ImGui::GetCursorScreenPos();
-    const float cardWidth = 248.0f;
-
-    // Header row: clipped companion name on left + right-aligned role badge (never overlaps).
-    const bool roleUnlocked = CompanionHud_IsRoleUnlocked(entry.RoleState);
-    const char *roleText = CompanionHud_RoleBadgeLabel(entry.RoleState);
-    const ImU32 roleColor = roleUnlocked ? ThemePalette::TarnishedGold : ThemePalette::MutedAshText;
-    const float roleWidth = ImGui::CalcTextSize(roleText).x;
-    const float lineH = ImGui::GetTextLineHeight();
-    const float headerGap = 8.0f;
-    const float maxNameWidth = std::max(40.0f, cardWidth - roleWidth - headerGap);
-    const ImVec2 headerMin = ImGui::GetCursorScreenPos();
-
     ImDrawList *dl = ImGui::GetWindowDrawList();
     if (dl != nullptr)
     {
-        dl->PushClipRect(
-            headerMin,
-            ImVec2(headerMin.x + maxNameWidth, headerMin.y + lineH + 2.0f),
-            true);
-        dl->AddText(headerMin, ThemePalette::ParchmentText, nameBuf);
-        dl->PopClipRect();
-
-        const float roleX = headerMin.x + std::max(maxNameWidth + headerGap, cardWidth - roleWidth);
-        dl->AddText(ImVec2(roleX, headerMin.y), roleColor, roleText);
+        dl->ChannelsSplit(2);
+        dl->ChannelsSetCurrent(1);
     }
-    ImGui::Dummy(ImVec2(cardWidth, lineH + 2.0f));
 
-    // Health bar + live status from CGameCharacter when in update range
-    const ImVec2 barMin = ImGui::GetCursorScreenPos();
-    const ImVec2 barMax(barMin.x + cardWidth, barMin.y + 14.0f);
+    const float cardWidth = 264.0f;
+    const float cardPadX = 8.0f;
+    const float cardPadY = 6.0f;
+    const ImVec2 outerOrigin = ImGui::GetCursorScreenPos();
 
+    ImGui::SetCursorScreenPos(ImVec2(outerOrigin.x + cardPadX, outerOrigin.y + cardPadY));
+    ImGui::BeginGroup();
+
+    // Resolve companion vital state & status accent
     float hpFrac = 0.0f;
     ImU32 fillBottom = ThemePalette::HealthBottom;
     ImU32 fillTop = ThemePalette::HealthTop;
+    ImU32 crestCol = ThemePalette::EmeraldAccent;
     char hpLabel[48] = {};
 
     if (petChar == nullptr)
@@ -367,12 +352,14 @@ void DrawCompanionCard(const CompanionEntry &entry)
         std::snprintf(hpLabel, sizeof(hpLabel), "Out of Range");
         fillBottom = ThemePalette::SlotWellBg;
         fillTop = ThemePalette::ObsidianPanel;
+        crestCol = ThemePalette::MutedAshText;
     }
     else if (petChar->IsDead())
     {
-        std::snprintf(hpLabel, sizeof(hpLabel), "Dead");
+        std::snprintf(hpLabel, sizeof(hpLabel), "Slain");
         fillBottom = ThemePalette::SlotWellBg;
         fillTop = ThemePalette::ObsidianPanel;
+        crestCol = ThemePalette::CrimsonAccent;
     }
     else
     {
@@ -397,25 +384,86 @@ void DrawCompanionCard(const CompanionEntry &entry)
         {
             fillBottom = ThemePalette::PoisonBottom;
             fillTop = ThemePalette::PoisonTop;
+            crestCol = ThemePalette::EmeraldAccent;
         }
         else if (petChar->YellowHits())
         {
             fillBottom = ThemePalette::MortalBottom;
             fillTop = ThemePalette::MortalTop;
+            crestCol = ThemePalette::WarmAmberAccent;
         }
     }
 
+    // Header row: heraldic medallion + clipped shadowed name + ornate role pill badge
+    const bool roleUnlocked = CompanionHud_IsRoleUnlocked(entry.RoleState);
+    const char *rawRoleText = CompanionHud_RoleBadgeLabel(entry.RoleState);
+    char roleBadgeBuf[32] = {};
+    {
+        size_t j = 0;
+        for (; rawRoleText[j] != '\0' && j + 1u < sizeof(roleBadgeBuf); ++j)
+        {
+            roleBadgeBuf[j] =
+                static_cast<char>(std::toupper(static_cast<unsigned char>(rawRoleText[j])));
+        }
+        roleBadgeBuf[j] = '\0';
+    }
+    const ImU32 roleAccent = roleUnlocked ? ThemePalette::FiligreeGold : ThemePalette::AgedBronzeDim;
+    const ImVec2 roleBadgeSz = CalcOrnateBadgeSize(roleBadgeBuf, 6.0f, 1.5f);
+    const float lineH = std::max(ImGui::GetTextLineHeight(), roleBadgeSz.y);
+    const float headerGap = 8.0f;
+    const float medOffset = 18.0f;
+    const float maxNameWidth = std::max(44.0f, cardWidth - medOffset - roleBadgeSz.x - headerGap);
+    const ImVec2 headerMin = ImGui::GetCursorScreenPos();
+    const float headerMidY = headerMin.y + lineH * 0.5f;
+
     if (dl != nullptr)
     {
-        DrawVitalBar(dl, barMin, barMax, hpFrac, fillBottom, fillTop, ThemePalette::AgedBronzeDim, hpLabel);
-    }
-    ImGui::Dummy(ImVec2(cardWidth, 16.0f));
+        DrawOrnateMedallion(
+            dl,
+            ImVec2(headerMin.x + 6.5f, headerMidY),
+            6.0f,
+            crestCol,
+            ThemePalette::FiligreeGold,
+            false);
 
-    // Compact directive selector buttons: Aggressive | Defensive | Passive | Dodge | Taunt
-    const float buttonGap = 3.0f;
+        const float nameY = std::floor(headerMidY - ImGui::GetTextLineHeight() * 0.5f);
+        dl->PushClipRect(
+            ImVec2(headerMin.x + medOffset, headerMin.y - 1.0f),
+            ImVec2(headerMin.x + medOffset + maxNameWidth, headerMin.y + lineH + 2.0f),
+            true);
+        dl->AddText(ImVec2(headerMin.x + medOffset + 1.0f, nameY + 1.0f), ThemePalette::TextShadow, nameBuf);
+        dl->AddText(ImVec2(headerMin.x + medOffset, nameY), ThemePalette::IvoryTitle, nameBuf);
+        dl->PopClipRect();
+
+        const float roleX = headerMin.x + cardWidth - roleBadgeSz.x;
+        const float roleY = std::floor(headerMidY - roleBadgeSz.y * 0.5f);
+        DrawOrnateBadge(
+            dl,
+            ImVec2(roleX, roleY),
+            roleBadgeBuf,
+            roleAccent,
+            roleUnlocked ? ThemePalette::HighlightGild : ThemePalette::MutedAshText,
+            6.0f,
+            1.5f);
+    }
+    ImGui::Dummy(ImVec2(cardWidth, lineH + 3.0f));
+    const float bannerBotY = ImGui::GetCursorScreenPos().y;
+
+    // Sculpted companion health bar
+    const ImVec2 barMin = ImGui::GetCursorScreenPos();
+    const ImVec2 barMax(barMin.x + cardWidth, barMin.y + 16.0f);
+    if (dl != nullptr)
+    {
+        DrawOrnateBar(dl, barMin, barMax, hpFrac, fillBottom, fillTop, ThemePalette::BurnishedBrass, hpLabel, true, true);
+    }
+    ImGui::Dummy(ImVec2(cardWidth, 18.0f));
+
+    // Compact beveled directive selector tabs: Agg | Def | Pas | Dodge | Taunt
+    const float buttonGap = 4.0f;
     const float buttonWidth =
         (cardWidth - buttonGap * static_cast<float>(kPetDirectiveCount - 1u)) /
         static_cast<float>(kPetDirectiveCount);
+    const float buttonH = 22.0f;
 
     for (uint8_t d = 0u; d < kPetDirectiveCount; ++d)
     {
@@ -425,56 +473,60 @@ void DrawCompanionCard(const CompanionEntry &entry)
         }
 
         const bool isActive = (entry.Directive == d);
-        if (isActive)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Button, ThemePalette::SlotActiveBg);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ThemePalette::SlotActiveBg);
-            ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::BrightGold);
-            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::BrightGold);
-        }
-        else
-        {
-            ImGui::PushStyleColor(ImGuiCol_Button, ThemePalette::SlotWellBg);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ThemePalette::SlotHoverBg);
-            ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::AgedBronzeDim);
-            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::ParchmentText);
-        }
+        const ImVec2 bMin = ImGui::GetCursorScreenPos();
+        const ImVec2 bMax(bMin.x + buttonWidth, bMin.y + buttonH);
 
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, isActive ? 1.5f : 1.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 3.0f));
+        char btnId[24] = {};
+        std::snprintf(btnId, sizeof(btnId), "##dir%u", static_cast<unsigned>(d));
+        const bool clicked = ImGui::InvisibleButton(btnId, ImVec2(buttonWidth, buttonH));
+        const bool hovered = ImGui::IsItemHovered();
 
-        char btnLabel[24] = {};
-        std::snprintf(btnLabel, sizeof(btnLabel), "%s##dir%u", CompanionHud_DirectiveShortLabel(d), static_cast<unsigned>(d));
-        if (ImGui::Button(btnLabel, ImVec2(buttonWidth, 20.0f)))
+        DrawOrnateTab(
+            dl,
+            bMin,
+            bMax,
+            CompanionHud_DirectiveShortLabel(d),
+            isActive,
+            hovered,
+            ThemePalette::FiligreeGold);
+
+        if (clicked)
         {
             const uint32_t sendTarget =
                 (d == kPetDirectivePassive) ? 0u : entry.TargetSerial;
             TrySendDirectiveCommand(entry.PetSerial, d, sendTarget, g_Ticks);
         }
-        if (ImGui::IsItemHovered())
+        if (hovered)
         {
-            ImGui::SetTooltip("Directive: %s", CompanionHud_DirectiveLabel(d));
+            ImGui::BeginTooltip();
+            DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::FiligreeGold);
+            ImGui::Text("Directive: %s", CompanionHud_DirectiveLabel(d));
+            ImGui::EndTooltip();
         }
-
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor(4);
     }
 
     ImGui::EndGroup();
 
+    const ImVec2 innerMax = ImGui::GetItemRectMax();
+    const ImVec2 cardMax(outerOrigin.x + cardWidth + cardPadX * 2.0f, innerMax.y + cardPadY);
+
     if (dl != nullptr)
     {
-        const ImVec2 cardMax = ImGui::GetItemRectMax();
-        dl->AddRect(
-            ImVec2(cardMin.x - 4.0f, cardMin.y - 3.0f),
-            ImVec2(cardMax.x + 4.0f, cardMax.y + 3.0f),
-            ThemePalette::AgedBronzeDim,
-            3.0f,
-            0,
-            1.0f);
+        dl->ChannelsSetCurrent(0);
+        const ImU32 cardAccent = roleUnlocked ? ThemePalette::FiligreeGold : ThemePalette::BurnishedBrass;
+        DrawOrnatePanel(dl, outerOrigin, cardMax, cardAccent, 4.0f, false, false, false);
+        DrawOrnateHeaderBanner(
+            dl,
+            ImVec2(outerOrigin.x + 2.0f, outerOrigin.y + 2.0f),
+            ImVec2(cardMax.x - 2.0f, std::min(cardMax.y - 2.0f, bannerBotY)),
+            roleUnlocked ? ThemePalette::BurnishedBrass : ThemePalette::AgedBronzeDim);
+        dl->AddRect(outerOrigin, cardMax, BlendColor(ThemePalette::BurnishedBrass, cardAccent, 0.45f), 4.0f, 1.3f);
+        DrawCornerFiligree(dl, outerOrigin, cardMax, ThemePalette::FiligreeGold, ThemePalette::WroughtIron, 8.0f, false);
+        dl->ChannelsMerge();
     }
 
-    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+    ImGui::SetCursorScreenPos(ImVec2(outerOrigin.x, cardMax.y + 6.0f));
+    ImGui::Dummy(ImVec2(cardWidth + cardPadX * 2.0f, 0.0f));
     ImGui::PopID();
 }
 
@@ -564,9 +616,17 @@ void CompanionHud_Draw()
                                       ImGuiWindowFlags_NoFocusOnAppearing |
                                       ImGuiWindowFlags_NoNav;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
     if (ImGui::Begin("Companions##ModernCompanionHud", nullptr, winFlags))
     {
+        DrawOrnateWindowChrome(
+            ImGui::GetWindowDrawList(),
+            ImGui::GetWindowPos(),
+            ImGui::GetWindowSize(),
+            ThemePalette::BurnishedBrass,
+            true,
+            true,
+            true);
         for (size_t i = 0; i < s_CompanionState.Companions.size(); ++i)
         {
             DrawCompanionCard(s_CompanionState.Companions[i]);

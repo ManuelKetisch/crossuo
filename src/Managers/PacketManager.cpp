@@ -46,6 +46,7 @@
 #include <core/inventoryagent.h> // item-move failure notification
 #include <core/potionhands.h>
 #include <core/itemcounters.h>
+#include <core/playerinventory.h>
 #include <core/damagemeter.h>
 #include <core/bandageheal.h>
 #include <core/shopagent.h> // xuoassist::g_ShopAgent (buy-list agent)
@@ -837,6 +838,14 @@ static void EnsureCombatEventProtocolHandlersInstalled()
         {
             g_ConfigManager.ResetVisualViewRange();
         }
+
+        if ((info.EnabledCapFlags & ModernProtocol::Cap_SilentInventorySync) != 0ULL)
+        {
+            Info(Network, "ModernProtocol: silent inventory sync negotiated");
+#if defined(XUO_ASSISTANT)
+            xuoassist::PlayerInventory_MarkDirty();
+#endif
+        }
     });
 
     ModernProtocol::RegisterCapsChangedHandler([](const ModernProtocol::CapsChangeInfo &info) {
@@ -866,6 +875,13 @@ static void EnsureCombatEventProtocolHandlersInstalled()
             }
             g_Game.RemoveRangedObjects();
         }
+
+#if defined(XUO_ASSISTANT)
+        if ((info.RevokedCapFlags & ModernProtocol::Cap_SilentInventorySync) != 0ULL)
+        {
+            xuoassist::PlayerInventory_MarkDirty();
+        }
+#endif
     });
 
     ModernProtocol::RegisterHandler(
@@ -879,6 +895,11 @@ void CPacketManager::OnReadFailed()
     Info(Network, "OnReadFailed. disconnecting.");
     g_AbyssPacket03First = true;
     g_ConnectionManager.Disconnect();
+    ModernProtocol::Reset();
+    m_LastOpenedContainerSerial = 0u;
+#if defined(XUO_ASSISTANT)
+    xuoassist::PlayerInventory_ResetSession();
+#endif
     g_ConfigManager.ResetVisualViewRange();
     g_ObjectPropertiesManager.ClearAll();
     g_CombatTextManager.Clear();
@@ -1106,6 +1127,10 @@ PACKET_HANDLER(ResendCharacterList)
     if (!showingDeleteError)
     {
         ModernProtocol::Reset();
+        m_LastOpenedContainerSerial = 0u;
+#if defined(XUO_ASSISTANT)
+        xuoassist::PlayerInventory_ResetSession();
+#endif
         g_ConfigManager.ResetVisualViewRange();
         g_ObjectPropertiesManager.ClearAll();
         g_CombatTextManager.Clear();
@@ -1336,6 +1361,10 @@ PACKET_HANDLER(EnterWorld)
     }
 
     ModernProtocol::Reset();
+    m_LastOpenedContainerSerial = 0u;
+#if defined(XUO_ASSISTANT)
+    xuoassist::PlayerInventory_ResetSession();
+#endif
     g_ConfigManager.ResetVisualViewRange();
     g_ObjectPropertiesManager.ClearAll();
     g_CombatTextManager.Clear();
@@ -2251,6 +2280,9 @@ PACKET_HANDLER(UpdateObject)
         g_GumpManager.UpdateContent(serial, 0, GT_PAPERDOLL);
         g_Player->UpdateAbilities();
         g_ObjectPropertiesManager.PrefetchEquippedPaperdoll(g_Player);
+#if defined(XUO_ASSISTANT)
+        xuoassist::PlayerInventory_MarkDirty();
+#endif
     }
 }
 
@@ -2286,8 +2318,12 @@ PACKET_HANDLER(EquipItem)
         // cannot, so skip instead of dereferencing null (version-neutral)
         return;
     }
+    const bool wasPlayerOwned = g_World->IsPlayerOwnedItem(obj);
     obj->MapIndex = g_CurrentMap;
-    if ((obj->Graphic != 0u) && obj->Layer != OL_BACKPACK)
+    if ((obj->Graphic != 0u) &&
+        obj->Layer != OL_BACKPACK &&
+        layer != OL_BACKPACK &&
+        !g_World->IsPlayerOwnedContainer(obj))
     {
         obj->Clear();
     }
@@ -2342,6 +2378,15 @@ PACKET_HANDLER(EquipItem)
     {
         g_ObjectPropertiesManager.PrefetchEquippedSerial(serial);
     }
+
+#if defined(XUO_ASSISTANT)
+    if (wasPlayerOwned || (containerSerial == g_PlayerSerial && layer != OL_BANK))
+    {
+        xuoassist::PlayerInventory_MarkDirty();
+    }
+#else
+    (void)wasPlayerOwned;
+#endif
 }
 
 PACKET_HANDLER(UpdateContainedItem)
@@ -2395,6 +2440,16 @@ PACKET_HANDLER(UpdateContainedItem)
 
     g_World->UpdateContainedItem(
         serial, graphic, graphicIncrement, count, x, y, containerSerial, color);
+
+    if (g_TooltipsEnabled)
+    {
+        CGameItem *contItem = g_World->FindWorldItem(containerSerial);
+        if (contItem != nullptr && g_World->IsPlayerOwnedContainer(contItem) &&
+            g_ObjectPropertiesManager.Find(serial) == nullptr)
+        {
+            AddMegaClilocRequest(static_cast<int>(serial));
+        }
+    }
 }
 
 PACKET_HANDLER(UpdateContainedItems)
@@ -2410,7 +2465,86 @@ PACKET_HANDLER(UpdateContainedItems)
     // the 6.0.1.7 wire. Entries are listed up front, so a frame shorter than
     // its own count is malformed; the walk stops instead of applying the
     // zero-filled entries the refused reads would produce.
-    const size_t entrySize = (g_Config.ProtocolClientVersion >= CV_6017) ? 20 : 19;
+    const size_t entrySize = (g_Config.ProtocolClientVersion >= CV_6017) ? 20u : 19u;
+
+    // Empty 0x3C snapshot carries no containerSerial on the wire.
+    if (itemsCount == 0u)
+    {
+        const uint32_t emptyContainerSerial = m_LastOpenedContainerSerial;
+        m_LastOpenedContainerSerial = 0u;
+        if (emptyContainerSerial != 0u)
+        {
+            CGameItem *emptyContainer = g_World->FindWorldItem(emptyContainerSerial);
+            if (emptyContainer != nullptr && !emptyContainer->IsCorpse())
+            {
+                if (g_World->IsPlayerOwnedContainer(emptyContainer))
+                {
+                    std::vector<CGameObject *> staleChildren;
+                    for (CGameObject *child = (CGameObject *)emptyContainer->m_Items;
+                         child != nullptr;
+                         child = (CGameObject *)child->m_Next)
+                    {
+                        staleChildren.push_back(child);
+                    }
+                    for (CGameObject *stale : staleChildren)
+                    {
+                        g_World->RemoveObject(stale);
+                    }
+                    emptyContainer->ContentsSynced = true;
+                    g_GumpManager.UpdateContent(emptyContainerSerial, 0, GT_CONTAINER);
+                    g_GumpManager.UpdateContent(0, 0, GT_RESOURCETRACKER);
+#if defined(XUO_ASSISTANT)
+                    if (g_Player != nullptr && emptyContainer->Layer == OL_BACKPACK &&
+                        emptyContainer->Container == g_PlayerSerial)
+                    {
+                        xuoassist::PlayerInventory_MarkInitialBackpackSync();
+                    }
+                    xuoassist::ItemCounters_OnContainerChanged(
+                        emptyContainerSerial, 0, 0, 0, false, false);
+                    xuoassist::PlayerInventory_MarkDirty();
+#endif
+                }
+                else
+                {
+                    emptyContainer->ContentsSynced = true;
+                }
+            }
+        }
+#if defined(XUO_ASSISTANT)
+        else if (xuoassist::PlayerInventory_HasSilentSync() &&
+                 !xuoassist::PlayerInventory_HasInitialBackpackSync())
+        {
+            CGameItem *backpack = xuoassist::PlayerInventory_GetBackpack();
+            if (backpack != nullptr && backpack->Empty())
+            {
+                backpack->ContentsSynced = true;
+                xuoassist::PlayerInventory_MarkInitialBackpackSync();
+                xuoassist::PlayerInventory_MarkDirty();
+            }
+        }
+#endif
+        return;
+    }
+
+    m_LastOpenedContainerSerial = 0u;
+
+    struct ParsedEntry
+    {
+        uint32_t Serial;
+        uint16_t Graphic;
+        uint8_t GraphicIncrement;
+        uint16_t Count;
+        uint16_t X;
+        uint16_t Y;
+        uint8_t GridIndex;
+        uint32_t ContainerSerial;
+        uint16_t Color;
+    };
+
+    std::vector<ParsedEntry> entries;
+    entries.reserve(itemsCount);
+    std::vector<uint32_t> containerSerials;
+
     for (int i = 0; i < itemsCount; i++)
     {
         if (IsEOF() || Size - Pos() < entrySize)
@@ -2418,77 +2552,240 @@ PACKET_HANDLER(UpdateContainedItems)
             break;
         }
 
-        const uint32_t serial = ReadUInt32BE();
-        const uint16_t graphic = ReadUInt16BE();
-        const uint8_t graphicIncrement = ReadUInt8();
-        uint16_t count = ReadUInt16BE();
-        if (count == 0)
+        ParsedEntry entry{};
+        entry.Serial = ReadUInt32BE();
+        entry.Graphic = ReadUInt16BE();
+        entry.GraphicIncrement = ReadUInt8();
+        entry.Count = ReadUInt16BE();
+        if (entry.Count == 0u)
         {
-            count = 1; // a zero amount renders as 1
+            entry.Count = 1u; // a zero amount renders as 1
         }
-        const uint16_t x = ReadUInt16BE();
-        const uint16_t y = ReadUInt16BE();
+        entry.X = ReadUInt16BE();
+        entry.Y = ReadUInt16BE();
         if (g_Config.ProtocolClientVersion >= CV_6017)
         {
-            Move(1); // Grid Location?
+            entry.GridIndex = ReadUInt8();
+        }
+        entry.ContainerSerial = ReadUInt32BE();
+        entry.Color = ReadUInt16BE();
+
+        if (std::find(containerSerials.begin(), containerSerials.end(), entry.ContainerSerial) ==
+            containerSerials.end())
+        {
+            containerSerials.push_back(entry.ContainerSerial);
+        }
+        entries.push_back(entry);
+    }
+
+    if (entries.empty())
+    {
+        return;
+    }
+
+    for (uint32_t targetContainerSerial : containerSerials)
+    {
+        if (IS_MOBILE(targetContainerSerial))
+        {
+            continue;
         }
 
-        const uint32_t containerSerial = ReadUInt32BE();
-        const uint16_t color = ReadUInt16BE();
-        if (i == 0)
+        CGameObject *containerObj = g_World->FindWorldObject(targetContainerSerial);
+        const bool isCorpse = (containerObj != nullptr && containerObj->IsCorpse());
+        const bool isPlayerOwned =
+            (containerObj != nullptr && !containerObj->NPC && !isCorpse &&
+             g_World->IsPlayerOwnedContainer(static_cast<const CGameItem *>(containerObj)));
+
+        if (isPlayerOwned)
         {
-            CGameObject *container = g_World->FindWorldObject(containerSerial);
-            if (container != nullptr)
+            // Non-destructive reconciliation: keep existing CGameItem nodes and
+            // their synced nested sub-bag children while pruning only direct
+            // children absent from the incoming 0x3C snapshot.
+            std::vector<uint32_t> existingChildSerials;
+            for (CGameObject *child = (CGameObject *)containerObj->m_Items;
+                 child != nullptr;
+                 child = (CGameObject *)child->m_Next)
             {
-                TRACE(Network, "clearing container serial:%08x", containerSerial);
-                if (container->IsCorpse())
+                existingChildSerials.push_back(child->Serial);
+            }
+
+#if defined(XUO_ASSISTANT)
+            std::vector<xuoassist::PlayerInventoryContainerEntry> incomingForContainer;
+            for (const ParsedEntry &e : entries)
+            {
+                if (e.ContainerSerial != targetContainerSerial)
+                {
+                    continue;
+                }
+                xuoassist::PlayerInventoryContainerEntry itemEntry;
+                itemEntry.Serial = e.Serial;
+                itemEntry.Graphic = e.Graphic;
+                itemEntry.GraphicIncrement = e.GraphicIncrement;
+                itemEntry.Count = e.Count;
+                itemEntry.X = e.X;
+                itemEntry.Y = e.Y;
+                itemEntry.GridIndex = e.GridIndex;
+                itemEntry.ContainerSerial = e.ContainerSerial;
+                itemEntry.Color = e.Color;
+                incomingForContainer.push_back(itemEntry);
+            }
+
+            const xuoassist::PlayerInventoryReconcilePlan plan =
+                xuoassist::PlayerInventory_PlanContainerReconcile(
+                    targetContainerSerial, existingChildSerials, incomingForContainer);
+
+            for (uint32_t removedSerial : plan.RemovedSerials)
+            {
+                CGameObject *stale = g_World->FindWorldObject(removedSerial);
+                if (stale != nullptr && stale->Container == targetContainerSerial)
+                {
+                    g_World->RemoveObject(stale);
+                }
+            }
+
+            for (const xuoassist::PlayerInventoryContainerEntry &e : plan.UpsertEntries)
+            {
+                TRACE(
+                    Network,
+                    "- reconcile container:%08x item:%08x graphic:%04x %04x count:%d x:%d y:%d color:%04x",
+                    e.ContainerSerial,
+                    e.Serial,
+                    e.Graphic,
+                    e.GraphicIncrement,
+                    e.Count,
+                    e.X,
+                    e.Y,
+                    e.Color);
+                g_World->UpdateContainedItem(
+                    e.Serial,
+                    e.Graphic,
+                    e.GraphicIncrement,
+                    e.Count,
+                    e.X,
+                    e.Y,
+                    static_cast<int>(e.ContainerSerial),
+                    e.Color);
+                if (g_TooltipsEnabled && g_ObjectPropertiesManager.Find(e.Serial) == nullptr)
+                {
+                    AddMegaClilocRequest(static_cast<int>(e.Serial));
+                }
+            }
+#else
+            std::vector<uint32_t> incomingSerials;
+            for (const ParsedEntry &e : entries)
+            {
+                if (e.ContainerSerial == targetContainerSerial &&
+                    e.Serial != 0u && e.Serial != targetContainerSerial)
+                {
+                    incomingSerials.push_back(e.Serial);
+                }
+            }
+            for (uint32_t existingSerial : existingChildSerials)
+            {
+                if (std::find(incomingSerials.begin(), incomingSerials.end(), existingSerial) ==
+                    incomingSerials.end())
+                {
+                    CGameObject *stale = g_World->FindWorldObject(existingSerial);
+                    if (stale != nullptr && stale->Container == targetContainerSerial)
+                    {
+                        g_World->RemoveObject(stale);
+                    }
+                }
+            }
+            for (const ParsedEntry &e : entries)
+            {
+                if (e.ContainerSerial != targetContainerSerial)
+                {
+                    continue;
+                }
+                g_World->UpdateContainedItem(
+                    e.Serial,
+                    e.Graphic,
+                    e.GraphicIncrement,
+                    e.Count,
+                    e.X,
+                    e.Y,
+                    static_cast<int>(e.ContainerSerial),
+                    e.Color);
+                if (g_TooltipsEnabled && g_ObjectPropertiesManager.Find(e.Serial) == nullptr)
+                {
+                    AddMegaClilocRequest(static_cast<int>(e.Serial));
+                }
+            }
+#endif
+
+            CGameItem *containerItem = g_World->FindWorldItem(targetContainerSerial);
+            if (containerItem != nullptr)
+            {
+                containerItem->ContentsSynced = true;
+                if (g_TooltipsEnabled &&
+                    g_ObjectPropertiesManager.Find(targetContainerSerial) == nullptr)
+                {
+                    AddMegaClilocRequest(static_cast<int>(targetContainerSerial));
+                }
+                g_GumpManager.UpdateContent(targetContainerSerial, 0, GT_CONTAINER);
+                g_GumpManager.UpdateContent(0, 0, GT_RESOURCETRACKER);
+#if defined(XUO_ASSISTANT)
+                if (g_Player != nullptr && containerItem->Layer == OL_BACKPACK &&
+                    containerItem->Container == g_PlayerSerial)
+                {
+                    xuoassist::PlayerInventory_MarkInitialBackpackSync();
+                }
+                xuoassist::PlayerInventory_MarkDirty();
+#endif
+            }
+        }
+        else
+        {
+            if (containerObj != nullptr)
+            {
+                TRACE(Network, "clearing container serial:%08x", targetContainerSerial);
+                if (isCorpse)
                 {
                     TRACE(Network, "container is a corpse");
-                    container->ClearUnequipped();
+                    containerObj->ClearUnequipped();
                 }
                 else
                 {
-                    TRACE(Network, "contaienr cleared");
-                    container->Clear();
+                    TRACE(Network, "container cleared");
+                    containerObj->Clear();
                 }
+            }
 
-                /*if ((*(int(__thiscall **)(CGameContainer *))((int(__thiscall **)(_DWORD))containerObj1->GameObject.VTable
-					+ 12))(containerObj1))
-				{
-					if (containerObj1->GameObject.Parent)
-					{
-						if ((*((int(**)(void))containerObj1->GameObject.Parent->VTable + 9))())
-						{
-							v3 = containerObj1->GameObject.Parent;
-							if (v3->field_B8)
-							{
-								if ((*(int(**)(void))(*(_DWORD *)v3->field_B8 + 380))())
-								{
-									v4 = containerObj1->GameObject.Parent->field_B8;
-									if (v4)
-										(**(void(__stdcall ***)(_DWORD))v4)(1);
-								}
-							}
-						}
-					}
-					sub_5A6FE0(containerObj1);
-				}*/
+            for (const ParsedEntry &e : entries)
+            {
+                if (e.ContainerSerial != targetContainerSerial)
+                {
+                    continue;
+                }
+                TRACE(
+                    Network,
+                    "- update container:%08x item:%08x graphic:%04x %04x count:%d x:%d y:%d color:%04x",
+                    e.ContainerSerial,
+                    e.Serial,
+                    e.Graphic,
+                    e.GraphicIncrement,
+                    e.Count,
+                    e.X,
+                    e.Y,
+                    e.Color);
+                g_World->UpdateContainedItem(
+                    e.Serial,
+                    e.Graphic,
+                    e.GraphicIncrement,
+                    e.Count,
+                    e.X,
+                    e.Y,
+                    static_cast<int>(e.ContainerSerial),
+                    e.Color);
+            }
+
+            CGameItem *containerItem = g_World->FindWorldItem(targetContainerSerial);
+            if (containerItem != nullptr)
+            {
+                containerItem->ContentsSynced = true;
             }
         }
-
-        TRACE(
-            Network,
-            "- update container:%08x item:%08x graphic:%04x %04x count:%d x:%d y:%d color:%04x",
-            containerSerial,
-            serial,
-            graphic,
-            graphicIncrement,
-            count,
-            x,
-            y,
-            color);
-        g_World->UpdateContainedItem(
-            serial, graphic, graphicIncrement, count, x, y, containerSerial, color);
     }
 }
 
@@ -2527,6 +2824,18 @@ PACKET_HANDLER(DenyMoveItem)
                     g_ObjectInHand.Color);
 
                 g_GumpManager.UpdateContent(g_ObjectInHand.Container, 0, GT_CONTAINER);
+#if defined(XUO_ASSISTANT)
+                CGameItem *restored = g_World->FindWorldItem(g_ObjectInHand.Serial);
+                if (restored != nullptr && g_World->IsPlayerOwnedContainer(restored))
+                {
+                    if (restored->GetStaticData() != nullptr && restored->IsContainer() &&
+                        !xuoassist::PlayerInventory_IsProtectedSubContainer(restored))
+                    {
+                        xuoassist::PlayerInventory_RequestSilentSync(restored->Serial);
+                    }
+                    xuoassist::PlayerInventory_MarkDirty();
+                }
+#endif
             }
             else
             {
@@ -3624,7 +3933,11 @@ PACKET_HANDLER(OpenContainer)
             /*if (gumpid != 0xFFFF)*/ obj->Opened = true;
             if (!obj->IsCorpse() && gumpid != 0xFFFF)
             {
-                g_World->ClearContainer(obj);
+                m_LastOpenedContainerSerial = serial;
+                if (!g_World->IsPlayerOwnedContainer(obj))
+                {
+                    g_World->ClearContainer(obj);
+                }
             }
 
             if (gumpid == 0xFFFF)
@@ -6296,6 +6609,13 @@ PACKET_HANDLER(MegaCliloc)
 
     g_ObjectPropertiesManager.Add(
         serial, CObjectProperty(serial, clilocRevision, name, data, std::move(properties)));
+#if defined(XUO_ASSISTANT)
+    if (obj != nullptr && !obj->NPC &&
+        g_World->IsPlayerOwnedItem(static_cast<const CGameItem *>(obj)))
+    {
+        xuoassist::PlayerInventory_MarkDirty();
+    }
+#endif
     if (obj != nullptr && g_ToolTip.m_Object == obj)
     {
         g_ObjectPropertiesManager.Reset();
@@ -8416,6 +8736,11 @@ PACKET_HANDLER(BuyReply)
 
 PACKET_HANDLER(Logout)
 {
+    ModernProtocol::Reset();
+    m_LastOpenedContainerSerial = 0u;
+#if defined(XUO_ASSISTANT)
+    xuoassist::PlayerInventory_ResetSession();
+#endif
     g_ObjectPropertiesManager.ClearAll();
     g_CombatTextManager.Clear();
     g_Game.LogOut();

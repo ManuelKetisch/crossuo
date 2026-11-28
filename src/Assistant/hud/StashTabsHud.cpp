@@ -5,6 +5,7 @@
 #if defined(XUO_ASSISTANT)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -639,6 +640,12 @@ void StashTabsHud_Draw()
 
     if (ImGui::Begin("Bank Stash##ModernStashTabs", nullptr, winFlags))
     {
+        ImDrawList *winDl = ImGui::GetWindowDrawList();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winSize = ImGui::GetWindowSize();
+        DrawOrnateWindowChrome(winDl, winPos, winSize, ThemePalette::FiligreeGold, true, true, true);
+        DrawOrnateResizeCue(winDl, winPos, winSize, false);
+
         // 1) Action bar: Create / Rename / Delete / Sync
         const bool canCreate = s_StashState.Tabs.size() < kStashMaxTabs;
         if (!canCreate)
@@ -742,7 +749,7 @@ void StashTabsHud_Draw()
         // Inline Create Tab strip
         if (s_CreatePopupOpen)
         {
-            ImGui::Separator();
+            OrnateSeparator(ThemePalette::AgedBronzeDim, 4.0f);
             ImGui::SetNextItemWidth(170.0f);
             const bool enterPressed = ImGui::InputTextWithHint(
                 "##NewStashTabName",
@@ -779,7 +786,7 @@ void StashTabsHud_Draw()
         // Inline Rename Tab strip
         if (s_RenameActive && selectedTab != nullptr)
         {
-            ImGui::Separator();
+            OrnateSeparator(ThemePalette::AgedBronzeDim, 4.0f);
             ImGui::SetNextItemWidth(170.0f);
             const bool enterPressed = ImGui::InputTextWithHint(
                 "##RenameStashTabName",
@@ -814,9 +821,9 @@ void StashTabsHud_Draw()
             }
         }
 
-        ImGui::Separator();
+        OrnateSeparator(ThemePalette::BurnishedBrass, 4.5f);
 
-        // 2) Path of Exile 2-style Tab Bar (supports drag-drop directly onto tab headers!)
+        // 2) Beveled Britannia Stash Tab Bar (supports drag-drop directly onto tab headers!)
         if (s_StashState.Tabs.empty())
         {
             ImGui::TextDisabled("No bank stash tabs yet. Click '+ New Tab' to organize your bank.");
@@ -824,44 +831,50 @@ void StashTabsHud_Draw()
         else
         {
             const float availW = ImGui::GetContentRegionAvail().x;
+            const float tabH = 24.0f;
             float rowX = 0.0f;
             for (size_t i = 0; i < s_StashState.Tabs.size(); ++i)
             {
                 const StashTabInfo &tab = s_StashState.Tabs[i];
                 const bool isSelected = (static_cast<int>(i) == s_StashState.SelectedTabIndex);
                 const ImVec2 labelSize = ImGui::CalcTextSize(tab.Name.c_str());
-                const float btnW = labelSize.x + 18.0f;
+                const float btnW = std::max(54.0f, labelSize.x + 22.0f);
 
                 if (i > 0u && rowX + btnW + 6.0f <= availW)
                 {
-                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::SameLine(0.0f, 5.0f);
                 }
                 else
                 {
                     rowX = 0.0f;
                 }
-                rowX += btnW + 4.0f;
+                rowX += btnW + 5.0f;
 
                 ImGui::PushID(static_cast<int>(tab.ContainerSerial));
-                if (isSelected)
-                {
-                    ImGui::PushStyleColor(
-                        ImGuiCol_Button,
-                        ImGui::ColorConvertU32ToFloat4(ThemePalette::SlotActiveBg));
-                    ImGui::PushStyleColor(
-                        ImGuiCol_Border,
-                        ImGui::ColorConvertU32ToFloat4(ThemePalette::TarnishedGold));
-                }
+                const ImVec2 tMin = ImGui::GetCursorScreenPos();
+                const ImVec2 tMax(tMin.x + btnW, tMin.y + tabH);
+                const bool tabClicked = ImGui::InvisibleButton("##stashTabBtn", ImVec2(btnW, tabH));
+                const bool tabHovered = ImGui::IsItemHovered(
+                    cursorState.Enabled ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem
+                                        : ImGuiHoveredFlags_None);
 
-                if (ImGui::SmallButton(tab.Name.c_str()))
+                DrawOrnateTab(
+                    winDl,
+                    tMin,
+                    tMax,
+                    tab.Name.c_str(),
+                    isSelected,
+                    tabHovered,
+                    ThemePalette::FiligreeGold);
+
+                if (tabClicked)
                 {
                     s_StashState.SelectedTabIndex = static_cast<int>(i);
                     s_RenameActive = false;
                 }
 
                 // Allow dropping a held cursor item straight onto any tab header via stock 0x08 DropItem!
-                if (cursorState.Enabled &&
-                    ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                if (cursorState.Enabled && tabHovered &&
                     (ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
                      ImGui::IsMouseReleased(ImGuiMouseButton_Left)))
                 {
@@ -872,10 +885,6 @@ void StashTabsHud_Draw()
                     }
                 }
 
-                if (isSelected)
-                {
-                    ImGui::PopStyleColor(2);
-                }
                 ImGui::PopID();
             }
         }
@@ -894,10 +903,10 @@ void StashTabsHud_Draw()
             g_Game.DoubleClick(selectedTab->ContainerSerial);
         }
 
-        ImGui::Separator();
+        OrnateSeparator(ThemePalette::BurnishedBrass, 4.5f);
 
         // 3) Scrollable Hued Item Grid for active BankTabBag
-        const float footerHeight = ImGui::GetFrameHeightWithSpacing() + 6.0f;
+        const float footerHeight = ImGui::GetFrameHeightWithSpacing() + 14.0f;
         const float gridHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerHeight);
 
         std::vector<StashGridItem> bagItems;
@@ -915,7 +924,7 @@ void StashTabsHud_Draw()
             }
             else
             {
-                const float slotSize = 50.0f;
+                const float slotSize = 52.0f;
                 const float slotPad = 5.0f;
                 const float regionW = ImGui::GetContentRegionAvail().x;
                 const int cols = std::max(1, static_cast<int>((regionW + slotPad) / (slotSize + slotPad)));
@@ -953,14 +962,8 @@ void StashTabsHud_Draw()
                             s_HoveredSerial = entry.Serial;
                         }
 
-                        const ImU32 bgCol =
-                            active ? ThemePalette::SlotActiveBg
-                                   : (hovered ? ThemePalette::SlotHoverBg : ThemePalette::SlotWellBg);
-                        const ImU32 borderCol =
-                            hovered ? ThemePalette::TarnishedGold
-                                    : (entry.IsContainer ? ThemePalette::AgedBronze : ThemePalette::AgedBronzeDim);
-
-                        DrawBeveledFrame(dl, pMin, pMax, bgCol, borderCol, 3.0f, hovered ? 1.6f : 1.15f);
+                        const ImU32 slotAccent = entry.IsContainer ? ThemePalette::FiligreeGold : 0u;
+                        DrawOrnateSlotWell(dl, pMin, pMax, slotAccent, hovered, active, false, 3.5f);
 
                         const ImTextureRef thumb = AssetGrid_AcquireThumbHued(
                             AssetTextureKind::Static,
@@ -972,29 +975,28 @@ void StashTabsHud_Draw()
                         {
                             dl->AddImage(
                                 thumb,
-                                ImVec2(pMin.x + 5.0f, pMin.y + 5.0f),
-                                ImVec2(pMax.x - 5.0f, pMax.y - 5.0f));
+                                ImVec2(pMin.x + 6.0f, pMin.y + 6.0f),
+                                ImVec2(pMax.x - 6.0f, pMax.y - 6.0f));
                         }
 
                         if (entry.IsContainer)
                         {
-                            dl->AddText(
-                                ImVec2(pMin.x + 3.0f, pMin.y + 1.0f),
-                                ThemePalette::TarnishedGold,
-                                "+");
+                            // Subtle gilded corner diamond indicator for nested bag containers
+                            const float dx = pMin.x + 7.0f;
+                            const float dy = pMin.y + 7.0f;
+                            dl->AddQuadFilled(
+                                ImVec2(dx, dy - 3.0f),
+                                ImVec2(dx + 3.0f, dy),
+                                ImVec2(dx, dy + 3.0f),
+                                ImVec2(dx - 3.0f, dy),
+                                ThemePalette::HighlightGild);
                         }
 
                         if (entry.Count > 1u)
                         {
                             char cntBuf[16] = {};
                             GridInventory_FormatStackCount(entry.Count, cntBuf, sizeof(cntBuf));
-                            const ImVec2 cntSize = ImGui::CalcTextSize(cntBuf);
-                            const ImVec2 cntPos(pMax.x - cntSize.x - 3.0f, pMax.y - cntSize.y - 1.0f);
-                            dl->AddText(
-                                ImVec2(cntPos.x + 1.0f, cntPos.y + 1.0f),
-                                ThemePalette::TextShadow,
-                                cntBuf);
-                            dl->AddText(cntPos, ThemePalette::BrightGold, cntBuf);
+                            DrawOrnateQuantityPill(dl, pMax, cntBuf, ThemePalette::BrightGold);
                         }
 
                         // Canonical stock 0x07/0x08 drag-drop & targeting ONLY (zero custom item-move RPCs!)
@@ -1038,6 +1040,14 @@ void StashTabsHud_Draw()
 
                         if (ImGui::BeginPopupContextItem("##stashCellCtx"))
                         {
+                            DrawOrnateWindowChrome(
+                                ImGui::GetWindowDrawList(),
+                                ImGui::GetWindowPos(),
+                                ImGui::GetWindowSize(),
+                                ThemePalette::BurnishedBrass,
+                                true,
+                                false,
+                                true);
                             if (ImGui::MenuItem(entry.IsContainer ? "Open Container" : "Use Item"))
                             {
                                 g_Game.DoubleClick(entry.Serial);
@@ -1073,21 +1083,33 @@ void StashTabsHud_Draw()
         }
         ImGui::EndChild();
 
-        ImGui::Separator();
+        OrnateSeparator(ThemePalette::AgedBronzeDim, 4.0f);
 
-        // 4) Footer
+        // 4) Ornate Footer
         if (selectedTab != nullptr)
         {
-            ImGui::Text(
-                "%s  |  %u items",
-                selectedTab->Name.c_str(),
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::IvoryTitle),
+                "%s",
+                selectedTab->Name.c_str());
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(ThemePalette::StatValueGold),
+                "%u items",
                 static_cast<unsigned>(bagItems.size()));
-            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::SameLine(0.0f, 12.0f);
         }
-        ImGui::TextDisabled(
-            "%u / %u tabs",
+        char tabCapBuf[24] = {};
+        std::snprintf(
+            tabCapBuf,
+            sizeof(tabCapBuf),
+            "%u / %u TABS",
             static_cast<unsigned>(s_StashState.Tabs.size()),
             static_cast<unsigned>(kStashMaxTabs));
+        const ImVec2 badgePos = ImGui::GetCursorScreenPos();
+        const ImVec2 badgeSz = DrawOrnateBadge(
+            winDl, badgePos, tabCapBuf, ThemePalette::BurnishedBrass, ThemePalette::WarmParchment, 6.0f, 1.5f);
+        ImGui::Dummy(badgeSz);
     }
     ImGui::End();
 }

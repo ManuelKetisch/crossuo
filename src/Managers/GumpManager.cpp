@@ -1129,17 +1129,18 @@ void CGumpManager::OnRightMouseButtonUp(bool blocked)
             {
                 case GT_CONTAINER:
                 {
-                    CGameItem *obj = g_World->FindWorldItem(gump->Serial);
+                    CGameItem *obj = g_World != nullptr ? g_World->FindWorldItem(gump->Serial) : nullptr;
 
                     if (obj != nullptr)
                     {
-                        // Snapshot open player container positions before Clear()
-                        // destroys child CGameItem objects and closes nested bags.
+                        // Snapshot open player container positions before closing/clearing.
                         for (CGump *openGump = (CGump *)m_Items; openGump != nullptr;
                              openGump = (CGump *)openGump->m_Next)
                         {
                             RememberContainerGumpPosition(openGump);
                         }
+
+                        const bool isPlayerOwned = g_World->IsPlayerOwnedContainer(obj);
 
                         if (obj->IsCorpse())
                         {
@@ -1154,13 +1155,23 @@ void CGumpManager::OnRightMouseButtonUp(bool blocked)
 
                                 gi = next;
                             }
+                            obj->ContentsSynced = false;
                         }
-                        else
+                        else if (!isPlayerOwned)
                         {
+                            // Non-player containers (world chests, vendor boxes, bank box, trade windows):
+                            // clear world children on gump close to avoid memory bloat.
                             obj->Clear();
+                            obj->ContentsSynced = false;
                         }
 
+                        // Player-owned containers (OL_BACKPACK and nested sub-bags) retain both
+                        // obj->m_Items AND obj->ContentsSynced when their UI gump closes!
                         obj->Opened = false;
+                        CloseGump(gump->Serial, 0, GT_CONTAINER);
+                    }
+                    else
+                    {
                         CloseGump(gump->Serial, 0, GT_CONTAINER);
                     }
 
@@ -2124,7 +2135,7 @@ void CGumpManager::Save(TextFileWriter &writer)
                     }
 
                     topobj = topobj->GetTopObject();
-                    if (topobj->Serial != g_PlayerSerial)
+                    if (topobj == nullptr || topobj->Serial != g_PlayerSerial)
                     {
                         break;
                     }

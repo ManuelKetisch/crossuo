@@ -12,6 +12,11 @@
 #include "Renderer/RenderCommands.h"
 #include "Renderer/HD2DPassHost.h"
 #include "Renderer/HD2DLighting.h"
+#if defined(XUO_SDL_GPU)
+#include "Renderer/GPU/HD2DGpuPipelines.h"
+#include "Renderer/GPU/GpuParticleCompute.h"
+#endif
+#include "CrossUO.h"
 #include <external/gfx/hd2d_particles.h>
 #include "GameObjects/GamePlayer.h"
 #include "Utility/PerfMarker.h"
@@ -44,6 +49,14 @@ void CWeather::Reset()
     LastAmbientTick = 0;
     DustSpawnAccum = 0.0f;
     EmberSpawnAccum = 0.0f;
+    MothSpawnAccum = 0.0f;
+    SmokeSpawnAccum = 0.0f;
+    CandleSpawnAccum = 0.0f;
+    ArcaneSpawnAccum = 0.0f;
+    HasLastCamOrigin = false;
+    LastCamOriginX = 0.0f;
+    LastCamOriginY = 0.0f;
+    FixtureEmitSeq = 0u;
 
     m_Effects.clear();
     hd2d_particles_pool_clear(hd2d_particles_global_pool());
@@ -337,6 +350,55 @@ void CWeather::DrawHD2D(int x, int y)
         dt = HD2D_PARTICLES_MAX_DT;
     }
 
+    // Smooth-camera world-space lock for persistent fixture particles (keeps orbiting moths,
+    // embers, heat wisps, and moongate motes rock-solid on their fixtures while walking/running).
+    size_t lightCount = 0;
+    const HD2DPointLight *lights = HD2DLighting_GetLights(&lightCount);
+    {
+        float camOriginX = float(g_RenderBounds.WindowDrawOffsetX);
+        float camOriginY = float(g_RenderBounds.WindowDrawOffsetY);
+        if (lights != nullptr && lightCount > 0u)
+        {
+            // Recover exact sub-pixel smooth camera origin from any static world light
+            // (static light satisfies screen == (worldPx - WindowDrawOffset) + smoothCamFrac).
+            for (size_t i = 0u; i < lightCount; ++i)
+            {
+                const HD2DPointLight &lt = lights[i];
+                if (lt.kind != HD2DLightKind_World)
+                {
+                    continue;
+                }
+                const float worldPxX = float((int(lt.worldX) - int(lt.worldY)) * 22);
+                const float worldPxY =
+                    float((int(lt.worldX) + int(lt.worldY)) * 22 - int(lt.worldZ) * 4);
+                const float candX = worldPxX - lt.screenX;
+                const float candY = worldPxY - lt.screenY;
+                if (fabsf(candX - camOriginX) <= 1.5f && fabsf(candY - camOriginY) <= 1.5f)
+                {
+                    camOriginX = candX;
+                    camOriginY = candY;
+                    break;
+                }
+            }
+        }
+        if (HasLastCamOrigin)
+        {
+            const float dCamX = camOriginX - LastCamOriginX;
+            const float dCamY = camOriginY - LastCamOriginY;
+            if (fabsf(dCamX) + fabsf(dCamY) > 240.0f)
+            {
+                hd2d_particles_pool_clear_world_pinned(pool);
+            }
+            else if (fabsf(dCamX) > 1e-5f || fabsf(dCamY) > 1e-5f)
+            {
+                hd2d_particles_pool_shift_world(pool, -dCamX, -dCamY);
+            }
+        }
+        LastCamOriginX = camOriginX;
+        LastCamOriginY = camOriginY;
+        HasLastCamOrigin = true;
+    }
+
     hd2d_particles_pool_step(pool, dt);
 
     const int viewW = g_ConfigManager.GameWindowWidth;
@@ -402,61 +464,303 @@ void CWeather::DrawHD2D(int x, int y)
         hd2d_particles_pool_spawn(pool, &mote);
     }
 
-    // 2. Rising warm HDR embers near active flame/torch world light sources (world-pinned).
-    size_t lightCount = 0;
-    const HD2DPointLight *lights = HD2DLighting_GetLights(&lightCount);
-    if (lights != nullptr && lightCount > 0)
+    // 2. Fixture-accurate world VFX (orbiting lantern moths on glass lampposts, velocity-stretched
+    //    incandescent fire embers + rising heat wisps on torches/braziers/campfires/fireplaces,
+    //    serene wick micro-motes on candles, and diamond arcane motes on moongates/fields).
+    //    On Tier B Metal, MOD-042 GpuParticleCompute renders these directly in Stage 7 into linear
+    //    HDR tierBLitColorTex AFTER DeferredPbrLighting with D32_FLOAT occlusion — skip 2D duplicates.
+    bool tierBGpuParticlesActive = false;
+#if defined(XUO_SDL_GPU)
+    if (HD2DGpuPipelines_GetActiveRendererTier() == kDioramaRendererTierB_Diorama)
     {
-        size_t flameIndices[64];
-        size_t flameCount = 0;
-        for (size_t i = 0; i < lightCount && flameCount < 64u; ++i)
+        GpuParticleCompute *gpuP = HD2DGpuPipelines_GetGpuParticleCompute();
+        tierBGpuParticlesActive = (gpuP != nullptr && gpuP->IsInitialized() && gpuP->IsAllocated());
+    }
+#endif
+    if (tierBGpuParticlesActive)
+    {
+        hd2d_particles_pool_clear_world_pinned(pool);
+    }
+    else if (lights != nullptr && lightCount > 0u)
+    {
+        static constexpr size_t kMaxCat = 64u;
+        size_t lanternIdx[kMaxCat];
+        size_t fireIdx[kMaxCat];
+        size_t candleIdx[kMaxCat];
+        size_t arcaneIdx[kMaxCat];
+        hd2d_fixture_anchor_t lanternAnc[kMaxCat];
+        hd2d_fixture_anchor_t fireAnc[kMaxCat];
+        hd2d_fixture_anchor_t candleAnc[kMaxCat];
+        hd2d_fixture_anchor_t arcaneAnc[kMaxCat];
+        size_t lanternCount = 0u;
+        size_t fireCount = 0u;
+        size_t candleCount = 0u;
+        size_t arcaneCount = 0u;
+
+        for (size_t i = 0u; i < lightCount; ++i)
         {
             const HD2DPointLight &lt = lights[i];
-            if (lt.kind == HD2DLightKind_World && lt.r > 0.72f && lt.g > 0.24f && lt.b < 0.48f &&
-                lt.screenX >= ortho.left - 32.0f && lt.screenX <= ortho.right + 32.0f &&
-                lt.screenY >= ortho.top - 32.0f && lt.screenY <= ortho.bottom + 32.0f)
+            if (lt.kind != HD2DLightKind_World)
             {
-                flameIndices[flameCount++] = i;
+                continue;
+            }
+            const CSize dims = (lt.graphic != 0u) ? g_Game.GetStaticArtDimension(lt.graphic) : CSize();
+            const hd2d_fixture_anchor_t anc = hd2d_particles_resolve_fixture_anchor(
+                lt.graphic, lt.lightId, lt.kind, float(dims.Width), float(dims.Height));
+            if (anc.archetype == HD2D_FIXTURE_NONE)
+            {
+                continue;
+            }
+            const float ax = lt.screenX + anc.offset_x;
+            const float ay = lt.screenY + anc.offset_y;
+            if (ax < ortho.left - 48.0f || ax > ortho.right + 48.0f ||
+                ay < ortho.top - 48.0f || ay > ortho.bottom + 48.0f)
+            {
+                continue;
+            }
+            if (anc.archetype == HD2D_FIXTURE_ENCLOSED_LANTERN && lanternCount < kMaxCat)
+            {
+                lanternIdx[lanternCount] = i;
+                lanternAnc[lanternCount] = anc;
+                ++lanternCount;
+            }
+            else if (anc.archetype == HD2D_FIXTURE_OPEN_FIRE && fireCount < kMaxCat)
+            {
+                fireIdx[fireCount] = i;
+                fireAnc[fireCount] = anc;
+                ++fireCount;
+            }
+            else if (anc.archetype == HD2D_FIXTURE_CANDLE && candleCount < kMaxCat)
+            {
+                candleIdx[candleCount] = i;
+                candleAnc[candleCount] = anc;
+                ++candleCount;
+            }
+            else if (anc.archetype == HD2D_FIXTURE_ARCANE_PORTAL && arcaneCount < kMaxCat)
+            {
+                arcaneIdx[arcaneCount] = i;
+                arcaneAnc[arcaneCount] = anc;
+                ++arcaneCount;
             }
         }
 
-        if (flameCount > 0)
+        ++FixtureEmitSeq;
+
+        // 2a. Enclosed glass street lampposts & hanging lanterns -> orbiting nocturnal lantern moths.
+        if (lanternCount > 0u)
         {
-            const float emberRate = (flameCount > 6u) ? 16.0f : (float(flameCount) * 2.5f);
+            const float mothRate = (lanternCount > 8u) ? 14.0f : (float(lanternCount) * 1.75f);
+            MothSpawnAccum += dt * mothRate;
+            int toSpawn = int(MothSpawnAccum);
+            if (toSpawn > 4)
+            {
+                toSpawn = 4;
+            }
+            MothSpawnAccum -= float(toSpawn);
+
+            for (int m = 0; m < toSpawn; ++m)
+            {
+                const size_t pick = (FixtureEmitSeq + size_t(m) * 7u) % lanternCount;
+                const HD2DPointLight &lt = lights[lanternIdx[pick]];
+                const hd2d_fixture_anchor_t &anc = lanternAnc[pick];
+                const float rScale = anc.is_compact ? 0.62f : 1.0f;
+                const float rx = (6.5f + float(RandomInt(80)) * 0.1f) * rScale;
+                const float ry = (3.2f + float(RandomInt(44)) * 0.1f) * rScale;
+                const float dir = (RandomInt(2) == 0) ? -1.0f : 1.0f;
+                const float omega = dir * (1.55f + float(RandomInt(155)) * 0.01f);
+                const float phi = float(RandomInt(360)) * 0.017453292f;
+                const float phiY = (phi > 3.1415926f) ? (phi * 2.0f) : (phi + 0.52f);
+
+                hd2d_particle_t moth = {};
+                moth.x = lt.screenX + anc.offset_x + rx * cosf(phi);
+                moth.y = lt.screenY + anc.offset_y + ry * sinf(phiY);
+                moth.vx = -rx * omega * sinf(phi);
+                moth.vy = ry * omega * cosf(phiY);
+                moth.ax = rx;
+                moth.ay = ry;
+                moth.wobble = omega;
+                moth.phase = phi;
+                const float sz = (1.5f + float(RandomInt(11)) * 0.09f) * (anc.is_compact ? 0.85f : 1.0f);
+                moth.size_x = sz * 1.30f;
+                moth.size_y = sz * 0.95f;
+                moth.r = 1.45f;
+                moth.g = 1.32f;
+                moth.b = 0.96f;
+                moth.a = 0.86f;
+                moth.age = 0.0f;
+                moth.lifetime = 2.4f + float(RandomInt(180)) * 0.01f;
+                moth.kind = uint8_t(HD2D_PARTICLE_LANTERN_MOTH);
+                moth.flags = HD2D_PARTICLE_FLAG_WORLD_PINNED | HD2D_PARTICLE_FLAG_ORBITAL |
+                             HD2D_PARTICLE_FLAG_ORIENT_VEL;
+                hd2d_particles_pool_spawn(pool, &moth);
+            }
+        }
+
+        // 2b. Open fire fixtures -> velocity-stretched blackbody ember sparks + soft rising heat wisps.
+        if (fireCount > 0u)
+        {
+            const float emberRate = (fireCount > 8u) ? 24.0f : (float(fireCount) * 3.4f);
             EmberSpawnAccum += dt * emberRate;
             int embersToSpawn = int(EmberSpawnAccum);
-            if (embersToSpawn > 4)
+            if (embersToSpawn > 5)
             {
-                embersToSpawn = 4;
+                embersToSpawn = 5;
             }
             EmberSpawnAccum -= float(embersToSpawn);
 
             for (int e = 0; e < embersToSpawn; ++e)
             {
-                const HD2DPointLight &lt = lights[flameIndices[size_t(RandomInt(int(flameCount)))]];
+                const size_t pick = (FixtureEmitSeq + size_t(e) * 5u) % fireCount;
+                const HD2DPointLight &lt = lights[fireIdx[pick]];
+                const hd2d_fixture_anchor_t &anc = fireAnc[pick];
+
                 hd2d_particle_t ember = {};
-                ember.x = lt.screenX + float(RandomInt(15) - 7);
-                ember.y = lt.screenY - 6.0f + float(RandomInt(7) - 3);
-                ember.vx = float(RandomInt(15) - 7);
-                ember.vy = float(-18 - RandomInt(18));
-                ember.ay = -4.0f;
-                const float sz = 2.0f + float(RandomInt(12)) * 0.12f;
-                ember.size_x = sz;
-                ember.size_y = sz;
-                // Calibrated linear HDR gain (shader sRGB-encodes into Scene FBO so
-                // pow(raw, 2.2) exceeds 1.15 Karis bloom threshold without hue shift).
-                ember.r = lt.r * 1.55f;
-                ember.g = lt.g * 1.45f;
-                ember.b = lt.b * 1.25f;
-                ember.a = 0.88f;
+                const float rx = (float(RandomInt(201)) * 0.01f - 1.0f) * anc.spawn_radius_x;
+                const float ry = (float(RandomInt(201)) * 0.01f - 1.0f) * anc.spawn_radius_y;
+                ember.x = lt.screenX + anc.offset_x + rx;
+                ember.y = lt.screenY + anc.offset_y + ry;
+                ember.vx = float(RandomInt(33) - 16);
+                ember.vy = -float(26 + RandomInt(40)) * (anc.is_compact ? 0.80f : 1.0f);
+                ember.ay = -14.0f;
+                ember.size_x = 0.95f + float(RandomInt(8)) * 0.08f;
+                ember.size_y = 2.2f + float(RandomInt(14)) * 0.12f;
+                ember.r = 1.95f;
+                ember.g = 1.45f;
+                ember.b = 0.65f;
+                ember.a = 0.92f;
                 ember.age = 0.0f;
-                ember.lifetime = 0.75f + float(RandomInt(60)) * 0.01f;
+                ember.lifetime = 0.55f + float(RandomInt(70)) * 0.01f;
                 ember.phase = float(RandomInt(360)) * 0.017453292f;
-                ember.wobble = 8.0f + float(RandomInt(9));
-                ember.drag = 0.45f;
+                ember.wobble = 14.0f + float(RandomInt(12));
+                ember.drag = 0.72f;
                 ember.kind = uint8_t(HD2D_PARTICLE_EMBER);
-                ember.flags = HD2D_PARTICLE_FLAG_NONE;
+                ember.flags = HD2D_PARTICLE_FLAG_WORLD_PINNED | HD2D_PARTICLE_FLAG_ORIENT_VEL;
                 hd2d_particles_pool_spawn(pool, &ember);
+            }
+
+            const float smokeRate = (fireCount > 8u) ? 9.5f : (float(fireCount) * 1.35f);
+            SmokeSpawnAccum += dt * smokeRate;
+            int wisps = int(SmokeSpawnAccum);
+            if (wisps > 2)
+            {
+                wisps = 2;
+            }
+            SmokeSpawnAccum -= float(wisps);
+
+            for (int w = 0; w < wisps; ++w)
+            {
+                const size_t pick = (FixtureEmitSeq + size_t(w) * 11u) % fireCount;
+                const HD2DPointLight &lt = lights[fireIdx[pick]];
+                const hd2d_fixture_anchor_t &anc = fireAnc[pick];
+
+                hd2d_particle_t wisp = {};
+                const float rx = (float(RandomInt(201)) * 0.01f - 1.0f) * anc.spawn_radius_x * 0.7f;
+                wisp.x = lt.screenX + anc.offset_x + rx;
+                wisp.y = lt.screenY + anc.offset_y - 3.0f - float(RandomInt(4));
+                wisp.vx = float(RandomInt(13) - 6);
+                wisp.vy = -float(12 + RandomInt(11));
+                wisp.ay = -6.0f;
+                const float sz = anc.is_compact ? (2.6f + float(RandomInt(12)) * 0.1f)
+                                                : (3.6f + float(RandomInt(16)) * 0.1f);
+                wisp.size_x = sz;
+                wisp.size_y = sz;
+                wisp.r = 0.52f;
+                wisp.g = 0.40f;
+                wisp.b = 0.30f;
+                wisp.a = anc.is_compact ? 0.09f : 0.13f;
+                wisp.age = 0.0f;
+                wisp.lifetime = 1.25f + float(RandomInt(90)) * 0.01f;
+                wisp.phase = float(RandomInt(360)) * 0.017453292f;
+                wisp.wobble = 9.0f + float(RandomInt(6));
+                wisp.drag = 0.55f;
+                wisp.kind = uint8_t(HD2D_PARTICLE_HEAT_SMOKE);
+                wisp.flags = HD2D_PARTICLE_FLAG_WORLD_PINNED | HD2D_PARTICLE_FLAG_EXPAND;
+                hd2d_particles_pool_spawn(pool, &wisp);
+            }
+        }
+
+        // 2c. Candles & candelabras -> minimal serene warm micro-mote right at the wick.
+        if (candleCount > 0u)
+        {
+            const float cRate = (candleCount > 10u) ? 7.0f : (float(candleCount) * 0.85f);
+            CandleSpawnAccum += dt * cRate;
+            int motes = int(CandleSpawnAccum);
+            if (motes > 2)
+            {
+                motes = 2;
+            }
+            CandleSpawnAccum -= float(motes);
+
+            for (int c = 0; c < motes; ++c)
+            {
+                const size_t pick = (FixtureEmitSeq + size_t(c) * 3u) % candleCount;
+                const HD2DPointLight &lt = lights[candleIdx[pick]];
+                const hd2d_fixture_anchor_t &anc = candleAnc[pick];
+
+                hd2d_particle_t cm = {};
+                cm.x = lt.screenX + anc.offset_x + (float(RandomInt(201)) * 0.01f - 1.0f) * anc.spawn_radius_x;
+                cm.y = lt.screenY + anc.offset_y + (float(RandomInt(101)) * 0.01f - 0.5f) * anc.spawn_radius_y;
+                cm.vx = float(RandomInt(7) - 3);
+                cm.vy = -float(8 + RandomInt(9));
+                const float sz = 0.9f + float(RandomInt(7)) * 0.08f;
+                cm.size_x = sz;
+                cm.size_y = sz;
+                cm.r = 1.55f;
+                cm.g = 1.25f;
+                cm.b = 0.65f;
+                cm.a = 0.58f;
+                cm.age = 0.0f;
+                cm.lifetime = 0.50f + float(RandomInt(45)) * 0.01f;
+                cm.phase = float(RandomInt(360)) * 0.017453292f;
+                cm.wobble = 3.5f;
+                cm.drag = 1.20f;
+                cm.kind = uint8_t(HD2D_PARTICLE_CANDLE_SHIMMER);
+                cm.flags = HD2D_PARTICLE_FLAG_WORLD_PINNED;
+                hd2d_particles_pool_spawn(pool, &cm);
+            }
+        }
+
+        // 2d. Arcane moongates & magical fields -> upward-spiraling diamond-spark spectral motes.
+        if (arcaneCount > 0u)
+        {
+            const float aRate = (arcaneCount > 6u) ? 20.0f : (float(arcaneCount) * 4.5f);
+            ArcaneSpawnAccum += dt * aRate;
+            int awisps = int(ArcaneSpawnAccum);
+            if (awisps > 4)
+            {
+                awisps = 4;
+            }
+            ArcaneSpawnAccum -= float(awisps);
+
+            for (int a = 0; a < awisps; ++a)
+            {
+                const size_t pick = (FixtureEmitSeq + size_t(a) * 9u) % arcaneCount;
+                const HD2DPointLight &lt = lights[arcaneIdx[pick]];
+                const hd2d_fixture_anchor_t &anc = arcaneAnc[pick];
+
+                const float ang = float(RandomInt(360)) * 0.017453292f;
+                const bool goldAccent = (RandomInt(5) == 0);
+                hd2d_particle_t am = {};
+                am.x = lt.screenX + anc.offset_x + cosf(ang) * (2.0f + float(RandomInt(int(anc.spawn_radius_x))));
+                am.y = lt.screenY + anc.offset_y + (float(RandomInt(201)) * 0.01f - 1.0f) * anc.spawn_radius_y;
+                am.vx = -sinf(ang) * float(8 + RandomInt(12));
+                am.vy = -float(16 + RandomInt(20));
+                am.ay = -10.0f;
+                const float sz = 1.6f + float(RandomInt(12)) * 0.11f;
+                am.size_x = sz;
+                am.size_y = sz;
+                am.r = goldAccent ? 1.85f : (lt.r * 1.65f + 0.35f);
+                am.g = goldAccent ? 1.70f : (lt.g * 1.65f + 0.35f);
+                am.b = goldAccent ? 1.05f : (lt.b * 1.65f + 0.35f);
+                am.a = 0.88f;
+                am.age = 0.0f;
+                am.lifetime = 0.95f + float(RandomInt(85)) * 0.01f;
+                am.phase = ang;
+                am.wobble = 14.0f;
+                am.drag = 0.60f;
+                am.kind = uint8_t(HD2D_PARTICLE_ARCANE_MOTE);
+                am.flags = HD2D_PARTICLE_FLAG_WORLD_PINNED;
+                hd2d_particles_pool_spawn(pool, &am);
             }
         }
     }

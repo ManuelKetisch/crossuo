@@ -261,6 +261,18 @@ bool Dispatcher::SendHello(uint64_t requestedCapFlags, uint8_t requestedViewRang
     return true;
 }
 
+bool Dispatcher::SendInventorySyncRequest(uint32_t containerSerial) const
+{
+    if (!HasCap(Cap_SilentInventorySync))
+    {
+        return false;
+    }
+
+    uint8_t payload[InventorySyncPayloadBytes];
+    WriteU32BE(payload, containerSerial);
+    return SendFrame(Op_InventorySync, payload, InventorySyncPayloadBytes);
+}
+
 bool Dispatcher::HandlePacket(const uint8_t *data, size_t len)
 {
     if (data == nullptr || len < HeaderSize)
@@ -529,6 +541,11 @@ bool SendFrame(uint8_t op, const uint8_t *payload, size_t payloadLen)
 bool SendHello(uint64_t requestedCapFlags, uint8_t requestedViewRange)
 {
     return DefaultDispatcher().SendHello(requestedCapFlags, requestedViewRange);
+}
+
+bool SendInventorySyncRequest(uint32_t containerSerial)
+{
+    return DefaultDispatcher().SendInventorySyncRequest(containerSerial);
 }
 
 bool HandlePacket(const uint8_t *data, size_t len)

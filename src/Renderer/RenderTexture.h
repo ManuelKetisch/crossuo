@@ -46,6 +46,7 @@ struct CRenderTexture
     float StandaloneU = 1.0f;
     float StandaloneV = 1.0f;
     uint64_t TrackedStandaloneVramBytes = 0;
+    int32_t StandaloneLruIndex = -1;
 
     void Draw_Tooltip(int x, int y, int width, int height);
     virtual void Draw(int x, int y, bool checktrans = false);

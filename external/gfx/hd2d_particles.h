@@ -18,8 +18,8 @@ extern "C" {
 #define HD2D_PARTICLES_MAX_DT 0.1f
 
 // Procedural particle shapes & blend partition:
-//   0..3 -> Alpha-blended batch (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-//   4..5 -> Additive HDR batch  (GL_ONE, GL_ONE; peak RGB > 1.15 for MOD-009 bloom)
+//   Alpha-blended batch (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA): 0..3, 6
+//   Additive HDR batch  (GL_ONE, GL_ONE; peak RGB > 1.15 for MOD-009 bloom): 4..5, 7..9
 typedef enum hd2d_particle_kind_t
 {
     HD2D_PARTICLE_RAIN_STREAK = 0,
@@ -27,7 +27,11 @@ typedef enum hd2d_particle_kind_t
     HD2D_PARTICLE_SNOW = 2,
     HD2D_PARTICLE_DUST_MOTE = 3,
     HD2D_PARTICLE_EMBER = 4,
-    HD2D_PARTICLE_SPELL_SPARK = 5
+    HD2D_PARTICLE_SPELL_SPARK = 5,
+    HD2D_PARTICLE_HEAT_SMOKE = 6,
+    HD2D_PARTICLE_LANTERN_MOTH = 7,
+    HD2D_PARTICLE_CANDLE_SHIMMER = 8,
+    HD2D_PARTICLE_ARCANE_MOTE = 9
 } hd2d_particle_kind_t;
 
 // Particle behavior flags.
@@ -36,8 +40,37 @@ typedef enum hd2d_particle_kind_t
 #define HD2D_PARTICLE_FLAG_TRANSIENT 0x01u
 // Rain streak spawns an expanding ground ripple splash when its lifetime expires.
 #define HD2D_PARTICLE_FLAG_SPAWN_SPLASH 0x02u
-// Orient quad along velocity vector (used by rain streaks and fast spell sparks).
+// Orient quad along velocity vector (used by rain streaks, fire embers, moths & spell sparks).
 #define HD2D_PARTICLE_FLAG_ORIENT_VEL 0x04u
+// World-space locked particle shifted smoothly by camera delta each frame.
+#define HD2D_PARTICLE_FLAG_WORLD_PINNED 0x08u
+// Closed-orbit Lissajous/elliptical lantern moth path (ax=rx, ay=ry, wobble=signedOmega, phase=phi).
+#define HD2D_PARTICLE_FLAG_ORBITAL 0x10u
+// Smoothly expand quad radius over lifetime (rising heat wisps / soft smoke curls).
+#define HD2D_PARTICLE_FLAG_EXPAND 0x20u
+
+// World light fixture visual archetype & pixel-exact sprite anchor offset.
+typedef enum hd2d_fixture_archetype_t
+{
+    HD2D_FIXTURE_NONE = 0,
+    HD2D_FIXTURE_ENCLOSED_LANTERN = 1,
+    HD2D_FIXTURE_OPEN_FIRE = 2,
+    HD2D_FIXTURE_CANDLE = 3,
+    HD2D_FIXTURE_ARCANE_PORTAL = 4
+} hd2d_fixture_archetype_t;
+
+typedef struct hd2d_fixture_anchor_t
+{
+    uint8_t archetype;             // hd2d_fixture_archetype_t
+    uint8_t is_compact;            // 1 for small hanging lanterns / candles / handheld torches
+    uint8_t _pad[2];
+    float offset_x;                // Logical 1x UO px offset from DrawX
+    float offset_y;                // Logical 1x UO px offset from DrawY (negative = UP)
+    float elevation_above_base_px; // True vertical height above sprite base (logical px)
+    float spawn_radius_x;          // Horizontal emission radius (logical px)
+    float spawn_radius_y;          // Vertical emission radius (logical px)
+    float emit_rate_scale;         // Relative emission rate multiplier
+} hd2d_fixture_anchor_t;
 
 // Single simulated or transient particle in UO logical screen coordinates.
 typedef struct hd2d_particle_t
@@ -138,6 +171,15 @@ typedef struct hd2d_particles_gpu_t
 // Pure-math helper: returns 1 if kind belongs to the additive HDR batch, 0 for alpha batch.
 int hd2d_particle_kind_is_additive(uint8_t kind);
 
+// Pure-math helper: resolve pixel-exact logical 1x UO anchor offset & visual archetype
+// for any world light fixture (matching CrossUO DrawStaticArt: drawTop = DrawY - (H - 20)).
+hd2d_fixture_anchor_t hd2d_particles_resolve_fixture_anchor(
+    uint16_t graphic,
+    uint8_t light_id,
+    uint8_t light_kind,
+    float sprite_width_px,
+    float sprite_height_px);
+
 // Pure-math helper: compute exact ortho bounds matching HD2DPassHost ApplyWorldViewParamsCallback().
 hd2d_particle_ortho_t hd2d_particles_compute_ortho(
     float viewport_x,
@@ -150,6 +192,11 @@ hd2d_particle_ortho_t hd2d_particles_compute_ortho(
 void hd2d_particles_pool_init(hd2d_particle_pool_t *pool);
 void hd2d_particles_pool_clear(hd2d_particle_pool_t *pool);
 void hd2d_particles_pool_clear_transient(hd2d_particle_pool_t *pool);
+// Shift all HD2D_PARTICLE_FLAG_WORLD_PINNED particles by (dx, dy) in logical screen pixels
+// so world-anchored effects (lamppost moths, brazier embers) stay locked across camera movement.
+void hd2d_particles_pool_shift_world(hd2d_particle_pool_t *pool, float dx, float dy);
+// Clear only world-pinned particles (e.g. on map teleport or large camera discontinuity).
+void hd2d_particles_pool_clear_world_pinned(hd2d_particle_pool_t *pool);
 
 // Spawn a particle into the fixed-capacity pool (ring-buffer eviction when full).
 // Returns 1 if written, 0 on invalid arguments.

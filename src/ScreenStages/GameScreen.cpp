@@ -7,6 +7,7 @@
 #include "../Misc.h" // RandomInt
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <SDL3/SDL_rect.h>
 #include <SDL3/SDL_timer.h>
 #include <climits> // INT_MAX
@@ -18,6 +19,7 @@
 #include "ScreenshotBuilder.h"
 #include <xuocore/uodata.h>
 #include "../Config.h"
+#include "../ArtReplacer.h"
 #include "../Macro.h"
 #include "../Target.h"
 #include "../Weather.h"
@@ -185,6 +187,9 @@ struct Pass1bSmoothCamFracArgs
     float fracX = 0.0f;
     float fracY = 0.0f;
 };
+static_assert(
+    sizeof(Pass1bSmoothCamFracArgs) == sizeof(float) * 2u,
+    "Pass1bSmoothCamFracArgs must remain a packed float[2] for SDL_GPU MOD018_Pass1bCamFrac");
 
 static Pass1bSmoothCamFracArgs s_pass1bCamFrac = {};
 
@@ -234,10 +239,16 @@ static inline uint32_t MixHashU32(uint32_t h, uint32_t v)
     return h;
 }
 
-static uint32_t ComputeMapBlockSignature(CMapBlock *mb, int patchesCount)
+static uint32_t ComputeMapBlockSignature(
+    CMapBlock *mb,
+    int patchesCount,
+    uint32_t neighborLoadedMask = 0u,
+    bool *outHasMulti = nullptr)
 {
     uint32_t h = 2166136261u;
     h = MixHashU32(h, uint32_t(patchesCount));
+    h = MixHashU32(h, neighborLoadedMask);
+    bool hasMulti = false;
     for (int lx = 0; lx < 8; ++lx)
     {
         for (int ly = 0; ly < 8; ++ly)
@@ -246,6 +257,10 @@ static uint32_t ComputeMapBlockSignature(CMapBlock *mb, int patchesCount)
             {
                 if (ro->IsStaticObject() || ro->IsMultiObject())
                 {
+                    if (ro->IsMultiObject())
+                    {
+                        hasMulti = true;
+                    }
                     CRenderStaticObject *rso = ro->StaticGroupObjectPtr();
                     const uint16_t gfx = (rso != nullptr) ? rso->RenderGraphic : ro->Graphic;
                     h = MixHashU32(
@@ -256,8 +271,28 @@ static uint32_t ComputeMapBlockSignature(CMapBlock *mb, int patchesCount)
             }
         }
     }
+    if (outHasMulti != nullptr)
+    {
+        *outHasMulti = hasMulti;
+    }
     return h;
 }
+
+struct DioramaBlockSigCacheEntry
+{
+    CMapBlock *blockPtr = nullptr;
+    int patchesCount = -1;
+    uint32_t neighborLoadedMask = 0u;
+    uint32_t signature = 0u;
+    uint64_t lastVerifiedFrame = 0ull;
+    bool hasMulti = false;
+};
+
+static std::unordered_map<uint64_t, DioramaBlockSigCacheEntry> s_dioramaBlockSigCache;
+static uint64_t s_dioramaSigFrame = 0ull;
+static int s_dioramaSigLastMap = -1;
+static uint32_t s_dioramaSigLastTeleportGen = 0u;
+static DioramaChunkInput s_dioramaReusableChunkInput;
 
 static int8_t SampleBlockLandZ(int map, int worldX, int worldY, int8_t fallbackZ)
 {
@@ -390,8 +425,34 @@ static void SyncDioramaWorldChunks(
     HD2DGpuPipelines_BeginDioramaVisibleChunks(
         static_cast<uint8_t>(actualMap), int32_t(maxDrawZ), g_NoDrawRoof);
 
+    const int mapBlockWidth = g_MapBlockSize[actualMap].Width;
     const int mapBlockHeight = g_MapBlockSize[actualMap].Height;
     const uint32_t maxBlockIndex = g_MapManager.MaxBlockIndex;
+    const int patchesCount = g_MapManager.PatchesCount;
+    const bool editingCustomHouse = (g_CustomHouseGump != nullptr);
+
+    ++s_dioramaSigFrame;
+    if (actualMap != s_dioramaSigLastMap || teleportGen != s_dioramaSigLastTeleportGen ||
+        s_dioramaBlockSigCache.size() > 1024u)
+    {
+        s_dioramaBlockSigCache.clear();
+        s_dioramaSigLastMap = actualMap;
+        s_dioramaSigLastTeleportGen = teleportGen;
+    }
+
+    const auto isNeighborBlockLoaded = [&](int nbx, int nby) -> bool {
+        if (nbx < 0 || nby < 0 || nbx >= mapBlockWidth || nby >= mapBlockHeight)
+        {
+            return false;
+        }
+        const uint32_t nIdx = uint32_t(nbx * mapBlockHeight + nby);
+        if (nIdx >= maxBlockIndex)
+        {
+            return false;
+        }
+        CMapBlock *nmb = g_MapManager.GetBlock(nIdx);
+        return (nmb != nullptr && nmb->Loaded);
+    };
 
     for (int bx = g_RenderBounds.MinBlockX; bx <= g_RenderBounds.MaxBlockX; ++bx)
     {
@@ -408,25 +469,68 @@ static void SyncDioramaWorldChunks(
                 continue;
             }
 
+            uint32_t neighborLoadedMask = 0u;
+            if (isNeighborBlockLoaded(bx + 1, by))
+            {
+                neighborLoadedMask |= 1u << 0u;
+            }
+            if (isNeighborBlockLoaded(bx, by + 1))
+            {
+                neighborLoadedMask |= 1u << 1u;
+            }
+            if (isNeighborBlockLoaded(bx + 1, by + 1))
+            {
+                neighborLoadedMask |= 1u << 2u;
+            }
+
             const DioramaChunkKey key = { static_cast<uint8_t>(actualMap), int32_t(bx),
                                           int32_t(by) };
-            const uint32_t sig = ComputeMapBlockSignature(mb, g_MapManager.PatchesCount);
+
+            // Memoize ComputeMapBlockSignature across frames so dense Britain does not walk
+            // 15,000+ static linked-list nodes every frame; re-verify immediately on block,
+            // patch, neighbor, or custom-house changes, and periodically for dynamic multis.
+            const uint64_t cacheKey =
+                (uint64_t(uint32_t(bx)) << 32u) | uint64_t(uint32_t(by));
+            DioramaBlockSigCacheEntry &cacheEntry = s_dioramaBlockSigCache[cacheKey];
+            const bool needsRehash =
+                (cacheEntry.blockPtr != mb) ||
+                (cacheEntry.patchesCount != patchesCount) ||
+                (cacheEntry.neighborLoadedMask != neighborLoadedMask) ||
+                editingCustomHouse ||
+                (cacheEntry.hasMulti &&
+                 (s_dioramaSigFrame - cacheEntry.lastVerifiedFrame) >= 8ull) ||
+                (!cacheEntry.hasMulti &&
+                 ((uint64_t(bx * 31 + by) + s_dioramaSigFrame) & 63ull) == 0ull);
+            if (needsRehash)
+            {
+                bool blockHasMulti = false;
+                cacheEntry.signature =
+                    ComputeMapBlockSignature(mb, patchesCount, neighborLoadedMask, &blockHasMulti);
+                cacheEntry.blockPtr = mb;
+                cacheEntry.patchesCount = patchesCount;
+                cacheEntry.neighborLoadedMask = neighborLoadedMask;
+                cacheEntry.hasMulti = blockHasMulti;
+                cacheEntry.lastVerifiedFrame = s_dioramaSigFrame;
+            }
+            const uint32_t sig = cacheEntry.signature;
             if (!HD2DGpuPipelines_NeedsDioramaChunkBuild(key, sig))
             {
                 continue;
             }
 
-            DioramaChunkInput input;
+            DioramaChunkInput &input = s_dioramaReusableChunkInput;
             input.key = key;
             input.maxDrawZ = int32_t(maxDrawZ);
             input.noDrawRoof = g_NoDrawRoof;
             input.contentSignature = sig;
+            input.statics.clear();
 
             for (int lx = 0; lx < kDioramaChunkTiles; ++lx)
             {
                 for (int ly = 0; ly < kDioramaChunkTiles; ++ly)
                 {
                     DioramaLandCell &cell = input.land[lx][ly];
+                    cell = DioramaLandCell{};
                     CLandObject *land = mb->GetLand(lx, ly);
                     if (land == nullptr || land->NoDrawTile || land->Ignored())
                     {
@@ -1550,18 +1654,18 @@ void CGameScreen::AddOffsetCharacterTileToRenderList(CGameObject *obj, bool useO
          (!character->m_Steps.empty() && ((character->m_Steps.back().Direction & 7) == 6 ||
                                           (character->m_Steps.back().Direction & 7) == 2)));
 
-    std::vector<std::pair<int, int>> coordinates;
+    const int coordinates[8][2] = {
+        { characterX + 1, characterY - 1 },
+        { characterX + 1, characterY - 2 },
+        { characterX + 2, characterY - 2 },
+        { characterX - 1, characterY + 2 },
+        { characterX, characterY + 1 },
+        { characterX + 1, characterY },
+        { characterX + 2, characterY - 1 },
+        { characterX + 1, characterY + 1 },
+    };
 
-    coordinates.push_back(std::pair<int, int>(characterX + 1, characterY - 1));
-    coordinates.push_back(std::pair<int, int>(characterX + 1, characterY - 2));
-    coordinates.push_back(std::pair<int, int>(characterX + 2, characterY - 2));
-    coordinates.push_back(std::pair<int, int>(characterX - 1, characterY + 2));
-    coordinates.push_back(std::pair<int, int>(characterX, characterY + 1));
-    coordinates.push_back(std::pair<int, int>(characterX + 1, characterY));
-    coordinates.push_back(std::pair<int, int>(characterX + 2, characterY - 1));
-    coordinates.push_back(std::pair<int, int>(characterX + 1, characterY + 1));
-
-    const auto size = (int)coordinates.size();
+    const int size = 8;
 
     int maxZ = obj->PriorityZ;
 
@@ -1570,14 +1674,14 @@ void CGameScreen::AddOffsetCharacterTileToRenderList(CGameObject *obj, bool useO
 
     for (int i = 0; i < size; i++)
     {
-        int x = coordinates[i].first;
+        int x = coordinates[i][0];
 
         if (x < g_RenderBounds.RealMinRangeX || x > g_RenderBounds.RealMaxRangeX)
         {
             continue;
         }
 
-        int y = coordinates[i].second;
+        int y = coordinates[i][1];
 
         if (y < g_RenderBounds.RealMinRangeY || y > g_RenderBounds.RealMaxRangeY)
         {
@@ -1621,6 +1725,9 @@ void CGameScreen::CalculateGameWindowBounds()
     {
         g_Game.ChangeSeason(ST_DESOLATION, DEATH_MUSIC_INDEX);
     }
+
+    const int oldPlayerX = g_RenderBounds.PlayerX;
+    const int oldPlayerY = g_RenderBounds.PlayerY;
 
     g_RenderBounds.PlayerX = g_Player->GetX();
     g_RenderBounds.PlayerY = g_Player->GetY();
@@ -1863,6 +1970,7 @@ void CGameScreen::CalculateGameWindowBounds()
 
     if (UpdateDrawPos || oldDrawOffsetX != g_RenderBounds.WindowDrawOffsetX ||
         oldDrawOffsetY != g_RenderBounds.WindowDrawOffsetY ||
+        oldPlayerX != g_RenderBounds.PlayerX || oldPlayerY != g_RenderBounds.PlayerY ||
         std::fabs(oldGlobalScale - g_GlobalScale) > 1e-6f)
     {
         UpdateDrawPos = true;
@@ -2246,6 +2354,26 @@ static float ComputeWorldObjectDepthKey(
     return (float(dx + dy) - worldDepthRef) + (127.0f + priorityZ) * 0.01f;
 }
 
+static std::vector<int> s_hd2dLandIndices;
+static std::vector<int> s_hd2dFlatFloorIndices;
+static std::vector<int> s_hd2dUprightIndices;
+static bool s_hd2dDeferredStaticCasters = false;
+
+static inline bool HasNearbyWaterTileForReflection(int16_t cx, int16_t cy)
+{
+    for (int dy = 0; dy <= 3; ++dy)
+    {
+        for (int dx = -1; dx <= 3; ++dx)
+        {
+            if (HD2DWater_HasTileAt(int16_t(int(cx) + dx), int16_t(int(cy) + dy)))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void CGameScreen::RunHD2DPrePass()
@@ -2260,6 +2388,11 @@ void CGameScreen::RunHD2DPrePass()
 
     const bool hd2dActive = HD2DPassHost_IsActive();
     const bool collectLights = UseLight || hd2dActive;
+    s_hd2dDeferredStaticCasters = false;
+#if defined(XUO_SDL_GPU)
+    s_hd2dDeferredStaticCasters = HD2DGpuPipelines_IsTierBDioramaWorldActive();
+#endif
+
     if (hd2dActive)
     {
         HD2DLightingContext lightCtx;
@@ -2281,12 +2414,34 @@ void CGameScreen::RunHD2DPrePass()
         HD2DLighting_BeginFrame(lightCtx);
     }
 
+    // Single-pass classification of m_RenderList into land, flat-floor, and upright lists
+    // eliminates 3 redundant full scans and repeated LandObjectPtr/IsPass1aFlatStaticObject checks.
+    s_hd2dLandIndices.clear();
+    s_hd2dFlatFloorIndices.clear();
+    s_hd2dUprightIndices.clear();
+    const bool smoothCam = IsSmoothCameraEnabled();
+
     for (int i = 0; i < m_RenderListCount; i++)
     {
         CRenderWorldObject *obj = m_RenderList[i].Object;
-        if (obj == nullptr || obj->LandObjectPtr() != nullptr)
+        if (obj == nullptr)
         {
             continue;
+        }
+        if (obj->LandObjectPtr() != nullptr)
+        {
+            s_hd2dLandIndices.push_back(i);
+            continue;
+        }
+
+        const bool isFlatStatic = IsPass1aFlatStaticObject(obj);
+        if (isFlatStatic)
+        {
+            s_hd2dFlatFloorIndices.push_back(i);
+        }
+        else
+        {
+            s_hd2dUprightIndices.push_back(i);
         }
 
         if (obj->IsGameObject())
@@ -2297,7 +2452,6 @@ void CGameScreen::RunHD2DPrePass()
                 CGameCharacter *gc = go->GameCharacterPtr();
                 if (gc != nullptr)
                 {
-                    const bool smoothCam = IsSmoothCameraEnabled();
                     const float mox = smoothCam ? gc->FloatOffsetX : static_cast<float>(gc->OffsetX);
                     const float moy = smoothCam ? gc->FloatOffsetY : static_cast<float>(gc->OffsetY);
                     const float moz = smoothCam ? gc->FloatOffsetZ : static_cast<float>(gc->OffsetZ);
@@ -2353,7 +2507,7 @@ void CGameScreen::RunHD2DPrePass()
                         }
                     }
 
-                    if (!item->IsCorpse() && !IsPass1aFlatStaticObject(obj) &&
+                    if (!item->IsCorpse() && !isFlatStatic &&
                         item->GetStaticData() != nullptr &&
                         (item->GetStaticHeight() > 0 || item->IsWall() || item->IsFoliage()))
                     {
@@ -2390,7 +2544,11 @@ void CGameScreen::RunHD2DPrePass()
                 AddLight(rso, rso, rso->DrawX, rso->DrawY);
             }
 
-            if (!IsPass1aFlatStaticObject(obj) && obj->m_DrawTextureColor[3] != 0 &&
+            // In Tier B Diorama, 3D shadow maps handle all static/foliage shadows; Pass 1b
+            // only uses static/foliage casters for shoreline water reflections (added lazily
+            // right before Pass 1b only when water tiles are actually on screen).
+            if (!s_hd2dDeferredStaticCasters && !isFlatStatic &&
+                obj->m_DrawTextureColor[3] != 0 &&
                 !(g_NoDrawRoof && rso->IsRoof()) &&
                 (rso->GetStaticHeight() > 0 || rso->IsWall() || rso->IsFoliage()))
             {
@@ -2572,20 +2730,12 @@ void CGameScreen::DrawGameWindowHD2D(const HD2DFrameDesc &frameDesc)
             SetModelViewTranslationCmd{ { camOffX, camOffY, 0.0f } });
     }
 
-    // Pass 1a-land: all CLandObject ground tiles (batched together) + surface recording.
-    for (int i = 0; i < m_RenderListCount; i++)
+    // Pass 1a-land: all CLandObject ground tiles (partitioned in RunHD2DPrePass) + surface recording.
+    for (size_t li = 0u; li < s_hd2dLandIndices.size(); ++li)
     {
-        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        RENDER_OBJECT_DATA &rod = m_RenderList[s_hd2dLandIndices[li]];
         CRenderWorldObject *obj = rod.Object;
-        if (obj == nullptr)
-        {
-            continue;
-        }
         CLandObject *land = obj->LandObjectPtr();
-        if (land == nullptr)
-        {
-            continue;
-        }
 
         g_OutOfRangeColor = rod.GrayColor;
         g_UseCircleTrans = (g_ConfigManager.UseCircleTrans && obj->TranparentTest(playerZPlus5));
@@ -2640,15 +2790,11 @@ void CGameScreen::DrawGameWindowHD2D(const HD2DFrameDesc &frameDesc)
         }
     }
 
-    // Pass 1a-floor: flat floor statics/decals + surface recording.
-    for (int i = 0; i < m_RenderListCount; i++)
+    // Pass 1a-floor: flat floor statics/decals (partitioned in RunHD2DPrePass) + surface recording.
+    for (size_t fi = 0u; fi < s_hd2dFlatFloorIndices.size(); ++fi)
     {
-        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        RENDER_OBJECT_DATA &rod = m_RenderList[s_hd2dFlatFloorIndices[fi]];
         CRenderWorldObject *obj = rod.Object;
-        if (!IsPass1aFlatStaticObject(obj))
-        {
-            continue;
-        }
 
         g_OutOfRangeColor = rod.GrayColor;
         g_UseCircleTrans = (g_ConfigManager.UseCircleTrans && obj->TranparentTest(playerZPlus5));
@@ -2696,6 +2842,55 @@ void CGameScreen::DrawGameWindowHD2D(const HD2DFrameDesc &frameDesc)
             flatCorners);
     }
 
+#if defined(XUO_SDL_GPU)
+    // If Tier B deferred static/foliage shadow casters in RunHD2DPrePass(), add only those
+    // actually adjacent to visible water tiles for Pass 1b shoreline reflections (or all if
+    // Tier B became inactive mid-frame).
+    if (s_hd2dDeferredStaticCasters)
+    {
+        const bool needWaterOnly = tierBActive;
+        const bool wantShorelineReflections =
+            (!needWaterOnly) ||
+            (HD2DWater_GetTileCount() > 0u && HD2DWater_AreReflectionsEnabled());
+        if (wantShorelineReflections)
+        {
+            for (size_t ui = 0u; ui < s_hd2dUprightIndices.size(); ++ui)
+            {
+                CRenderWorldObject *obj = m_RenderList[s_hd2dUprightIndices[ui]].Object;
+                if (obj == nullptr || obj->IsGameObject())
+                {
+                    continue;
+                }
+                CRenderStaticObject *rso = obj->StaticGroupObjectPtr();
+                if (rso == nullptr || rso->GetStaticData() == nullptr ||
+                    obj->m_DrawTextureColor[3] == 0 || (g_NoDrawRoof && rso->IsRoof()) ||
+                    !(rso->GetStaticHeight() > 0 || rso->IsWall() || rso->IsFoliage()))
+                {
+                    continue;
+                }
+                if (needWaterOnly &&
+                    !HasNearbyWaterTileForReflection(int16_t(rso->GetX()), int16_t(rso->GetY())))
+                {
+                    continue;
+                }
+                const CSize dims = g_Game.GetStaticArtDimension(rso->RenderGraphic);
+                HD2DShadowCaster caster = {};
+                caster.worldX = float(rso->GetX());
+                caster.worldY = float(rso->GetY());
+                caster.worldZ = float(rso->GetZ());
+                caster.halfWidth = (dims.Width > 0) ? (float(dims.Width) * 0.5f) : 16.0f;
+                caster.height = (dims.Height > 0)
+                                    ? float(dims.Height)
+                                    : float(rso->GetStaticHeight() * 4);
+                caster.spriteId = uint32_t(rso->RenderGraphic);
+                caster.kind = rso->IsFoliage() ? HD2DShadowCasterKind_TreeFoliage
+                                               : HD2DShadowCasterKind_Static;
+                HD2DPassHost_AddShadowCaster(caster);
+            }
+        }
+    }
+#endif
+
     // Pass 1b: Ground overlays (telegraphs, stencil directional shadows & contact AO).
     // HD2DShadows and HD2DWater read state.projection directly without modelTranslation, so
     // fold (m_SmoothCamFracX, m_SmoothCamFracY) into state.projection via P * T(fracX, fracY, 0)
@@ -2724,14 +2919,10 @@ void CGameScreen::DrawGameWindowHD2D(const HD2DFrameDesc &frameDesc)
     }
 
     // Pass 1c: Upright statics, walls, roofs, bridges, foliage, mobiles, and translucent FX.
-    for (int i = 0; i < m_RenderListCount; i++)
+    for (size_t ui = 0u; ui < s_hd2dUprightIndices.size(); ++ui)
     {
-        RENDER_OBJECT_DATA &rod = m_RenderList[i];
+        RENDER_OBJECT_DATA &rod = m_RenderList[s_hd2dUprightIndices[ui]];
         CRenderWorldObject *obj = rod.Object;
-        if (obj == nullptr || obj->LandObjectPtr() != nullptr || IsPass1aFlatStaticObject(obj))
-        {
-            continue;
-        }
 
         if (suppress2DTerrainAndWalls && !obj->IsGameObject())
         {
@@ -3626,8 +3817,26 @@ void CGameScreen::Render()
             frameDesc.visualPreset = HD2DPassHost_GetVisualPreset();
             frameDesc.ghostTint = isGhost;
             frameDesc.deathScreen = (deathScreenTimer != 0u);
-            frameDesc.usePhysicalRes = false; // Phase 1 logical-art resolution
             frameDesc.pixelScale = g_GameWindow.GetPixelDensity();
+            const bool hasHdWorldArt = art_replacer_has_any_kind(ART_REPLACER_ART) ||
+                                       art_replacer_has_any_kind(ART_REPLACER_TEXMAP) ||
+                                       art_replacer_has_any_kind(ART_REPLACER_LAND);
+#if defined(XUO_ASSISTANT)
+            const bool wantSpatialPixelArt2x =
+                (xuoassist::g_ModernConfig.RendererTier ==
+                 static_cast<int>(xuoassist::ModernRendererTier::TierB_Diorama))
+                    ? (xuoassist::g_ModernConfig.UpscalerMode ==
+                       static_cast<int>(xuoassist::ModernUpscalerMode::MMpx))
+                    : (xuoassist::g_ModernConfig.UpscaleFilter ==
+                       static_cast<int>(xuoassist::ModernUpscaleFilter::MMpx));
+#else
+            const bool wantSpatialPixelArt2x = false;
+#endif
+            // Render HD 4x world art at physical HiDPI resolution so Retina displays preserve
+            // full 4x texture/normal detail (and halve minification shimmer while moving),
+            // while keeping MMpx at 1x logical -> 2x spatial pixel-art reconstruction.
+            frameDesc.usePhysicalRes =
+                (frameDesc.pixelScale > 1.01f) && hasHdWorldArt && !wantSpatialPixelArt2x;
 
             if (HD2DPassHost_BeginFrame(frameDesc) && HD2DPassHost_BeginWorldPass(frameDesc))
             {
