@@ -5969,7 +5969,7 @@ PACKET_HANDLER(CharacterAnimation)
         // the client refuses to animate characters held in a container;
         // the requested action plays raw here - anim.def group replaces are
         // applied later, during group resolution
-        if (obj->Container == 0)
+        if (obj->Container == 0xFFFFFFFF)
         {
             if (!repeat && repeatMode == CGameCharacter::OffHandSwingRepeatMode)
             {
