@@ -33,12 +33,15 @@ std::array<ServerMarkerMap, MAX_MAPS_COUNT> s_Markers;
 std::vector<Place> s_Places;
 std::set<astr_t> s_HiddenCategories;
 std::set<astr_t> s_HiddenCollections;
+std::vector<astr_t> s_Icons;
+std::map<astr_t, astr_t> s_CategoryIcons;
 DisplaySettings s_Settings;
 PartyRally s_Rally;
 std::vector<PartyPosition> s_Distress;
 std::vector<astr_t> s_PartyChat;
 fs_path s_Profile;
 constexpr size_t MaxLines = 16000;
+constexpr size_t MaxIcons = 64;
 constexpr size_t MaxFileBytes = 4 * 1024 * 1024;
 
 void InvalidateClassicAtlas()
@@ -321,6 +324,22 @@ bool ValidText(const astr_t &text)
            std::none_of(text.begin(), text.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
 
+bool IconNameValid(const astr_t &name)
+{
+    if (name.size() < 5 || name.size() > 96 || !ValidText(name) || name.front() == '.' ||
+        name.find_first_of(R"(/\:*?"<>|)") != astr_t::npos)
+    {
+        return false;
+    }
+    const auto suffix = str_lower(name.substr(name.size() - 4));
+    return suffix == ".ico" || suffix == ".cur";
+}
+
+fs_path IconFolder()
+{
+    return fs_path_join(fs_directory(s_Profile), "atlas-icons");
+}
+
 bool Valid(const Place &place)
 {
     return place.Facet >= 0 && place.Facet < MAX_MAPS_COUNT &&
@@ -328,7 +347,8 @@ bool Valid(const Place &place)
            place.X < g_MapSize[place.Facet].Width && place.Y < g_MapSize[place.Facet].Height &&
            ValidText(place.Name) && ValidText(place.Category) && ValidText(place.Collection) &&
            place.FontSize >= 8 && place.FontSize <= 32 &&
-           place.MaxTilesPerPixel >= 1 && place.MaxTilesPerPixel <= 64;
+           place.MaxTilesPerPixel >= 1 && place.MaxTilesPerPixel <= 64 &&
+           (place.Icon.empty() || IconNameValid(place.Icon));
 }
 
 bool ReadFile(const fs_path &path, astr_t &contents)
@@ -403,14 +423,28 @@ void WritePlace(std::ostream &stream, const Place &place)
     stream << "place " << place.Facet << ' ' << place.X << ' ' << place.Y << ' '
            << place.Graphic << ' ' << place.Color << ' ' << place.FontSize << ' '
            << place.MaxTilesPerPixel << ' ' << std::quoted(place.Name) << ' '
-           << std::quoted(place.Category) << ' ' << std::quoted(place.Collection) << '\n';
+           << std::quoted(place.Category) << ' ' << std::quoted(place.Collection);
+    if (!place.Icon.empty())
+    {
+        stream << ' ' << std::quoted(place.Icon);
+    }
+    stream << '\n';
 }
 
 bool ReadPlace(std::istream &stream, Place &place)
 {
-    return bool(stream >> place.Facet >> place.X >> place.Y >> place.Graphic >> place.Color >>
-                place.FontSize >> place.MaxTilesPerPixel >> std::quoted(place.Name) >>
-                std::quoted(place.Category) >> std::quoted(place.Collection)) && Valid(place);
+    if (!(stream >> place.Facet >> place.X >> place.Y >> place.Graphic >> place.Color >>
+          place.FontSize >> place.MaxTilesPerPixel >> std::quoted(place.Name) >>
+          std::quoted(place.Category) >> std::quoted(place.Collection)))
+    {
+        return false;
+    }
+    stream >> std::ws;
+    if (!stream.eof() && !(stream >> std::quoted(place.Icon)))
+    {
+        return false;
+    }
+    return Valid(place);
 }
 
 uint16_t CategoryGraphic(const astr_t &category)
@@ -485,6 +519,8 @@ void BindProfile(const fs_path &desktopPath)
     s_Places.clear();
     s_HiddenCategories.clear();
     s_HiddenCollections.clear();
+    s_Icons.clear();
+    s_CategoryIcons.clear();
     s_Settings = {};
     astr_t contents;
     if (!fs_path_is_file(s_Profile) || !ReadFile(s_Profile, contents))
@@ -506,7 +542,8 @@ void BindProfile(const fs_path &desktopPath)
         if (key == "view")
         {
             row >> s_Settings.Icons >> s_Settings.Labels >> s_Settings.Compass >>
-                s_Settings.Cursor >> s_Settings.Sextant >> s_Settings.GameExtent >> s_Settings.Houses >> s_Settings.RememberHouses;
+                s_Settings.Cursor >> s_Settings.Sextant >> s_Settings.GameExtent >> s_Settings.Houses >> s_Settings.RememberHouses >>
+                s_Settings.Desktop >> s_Settings.Topmost >> s_Settings.Compact;
         }
         else if (key == "hide-category" || key == "hide-collection")
         {
@@ -514,6 +551,24 @@ void BindProfile(const fs_path &desktopPath)
             if (row >> std::quoted(name) && ValidText(name))
             {
                 (key == "hide-category" ? s_HiddenCategories : s_HiddenCollections).insert(name);
+            }
+        }
+        else if (key == "icon" && s_Icons.size() < MaxIcons)
+        {
+            astr_t name;
+            if (row >> std::quoted(name) && IconNameValid(name) &&
+                std::find(s_Icons.begin(), s_Icons.end(), name) == s_Icons.end())
+            {
+                s_Icons.push_back(name);
+            }
+        }
+        else if (key == "category-icon")
+        {
+            astr_t category, name;
+            if (row >> std::quoted(category) >> std::quoted(name) && ValidText(category) &&
+                IconNameValid(name) && s_CategoryIcons.size() < MaxLines)
+            {
+                s_CategoryIcons.emplace(std::move(category), std::move(name));
             }
         }
         else if (key == "place" && s_Places.size() < MaxLines)
@@ -738,6 +793,94 @@ bool ExportPlaces(const fs_path &path, const astr_t &collection)
     return WriteFile(path, stream.str(), false);
 }
 
+bool ImportIcon(const fs_path &path)
+{
+    const auto full = fs_path_str(path);
+    const auto slash = full.find_last_of("/\\");
+    const auto name = full.substr(slash == astr_t::npos ? 0 : slash + 1);
+    if (fs_path_empty(s_Profile) || !IconNameValid(name) || s_Icons.size() >= MaxIcons ||
+        std::find(s_Icons.begin(), s_Icons.end(), name) != s_Icons.end())
+    {
+        return false;
+    }
+
+    astr_t bytes;
+    IconImage decoded;
+    if (!ReadFile(path, bytes) ||
+        !DecodeIcon(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), decoded))
+    {
+        return false;
+    }
+
+    const auto directory = IconFolder();
+    const auto target = fs_path_join(directory, name);
+    if (!fs_path_create(fs_directory(s_Profile)) || !fs_path_create(directory) ||
+        !WriteFile(target, bytes, false))
+    {
+        return false;
+    }
+    s_Icons.push_back(name);
+    if (Save())
+    {
+        return true;
+    }
+    s_Icons.pop_back();
+    fs_del(target);
+    return false;
+}
+
+bool LoadIcon(const astr_t &name, IconImage &image)
+{
+    astr_t bytes;
+    return !fs_path_empty(s_Profile) && IconNameValid(name) &&
+           std::find(s_Icons.begin(), s_Icons.end(), name) != s_Icons.end() &&
+           ReadFile(fs_path_join(IconFolder(), name), bytes) &&
+           DecodeIcon(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), image);
+}
+
+const std::vector<astr_t> &ImportedIcons()
+{
+    return s_Icons;
+}
+
+const astr_t &CategoryIcon(const astr_t &category)
+{
+    static const astr_t Default;
+    const auto found = s_CategoryIcons.find(category);
+    return found != s_CategoryIcons.end() ? found->second : Default;
+}
+
+bool SetCategoryIcon(const astr_t &category, const astr_t &name)
+{
+    if (!ValidText(category) || (!name.empty() &&
+        std::find(s_Icons.begin(), s_Icons.end(), name) == s_Icons.end()))
+    {
+        return false;
+    }
+    const auto previous = CategoryIcon(category);
+    if (name.empty())
+    {
+        s_CategoryIcons.erase(category);
+    }
+    else
+    {
+        s_CategoryIcons[category] = name;
+    }
+    if (Save())
+    {
+        return true;
+    }
+    if (previous.empty())
+    {
+        s_CategoryIcons.erase(category);
+    }
+    else
+    {
+        s_CategoryIcons[category] = previous;
+    }
+    return false;
+}
+
 DisplaySettings &Settings()
 {
     return s_Settings;
@@ -753,7 +896,8 @@ bool Save()
     stream << "Atlas 1\nview " << s_Settings.Icons << ' ' << s_Settings.Labels << ' '
            << s_Settings.Compass << ' ' << s_Settings.Cursor << ' ' << s_Settings.Sextant << ' '
            << s_Settings.GameExtent << ' ' << s_Settings.Houses << ' '
-           << s_Settings.RememberHouses << '\n';
+           << s_Settings.RememberHouses << ' ' << s_Settings.Desktop << ' '
+           << s_Settings.Topmost << ' ' << s_Settings.Compact << '\n';
     for (const auto &name : s_HiddenCategories)
     {
         stream << "hide-category " << std::quoted(name) << '\n';
@@ -761,6 +905,15 @@ bool Save()
     for (const auto &name : s_HiddenCollections)
     {
         stream << "hide-collection " << std::quoted(name) << '\n';
+    }
+    for (const auto &name : s_Icons)
+    {
+        stream << "icon " << std::quoted(name) << '\n';
+    }
+    for (const auto &category : s_CategoryIcons)
+    {
+        stream << "category-icon " << std::quoted(category.first) << ' '
+               << std::quoted(category.second) << '\n';
     }
     for (const auto &place : s_Places)
     {

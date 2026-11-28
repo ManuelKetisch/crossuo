@@ -8,6 +8,7 @@
 
 #include "mapwindow.h"
 #include "atlas_tools.h"
+#include <SDL3/SDL.h>
 
 #if defined(XUO_ASSISTANT)
 
@@ -45,8 +46,9 @@ int s_CenterX = 507;
 int s_CenterY = 840;
 bool s_CenterValid = false;
 bool s_FitFacet = false;
-bool s_Compact = false;
+bool s_ShowShortcuts = false;
 uint32_t s_FollowMember = 0;
+astr_t s_FollowLegacy;
 CPoint2Di s_ContextPoint;
 bool s_ContextOnMap = false;
 
@@ -85,6 +87,25 @@ void MapWindow_Open()
     g_AssistantMapOpen = true;
 }
 
+bool MapWindow_DesktopActive()
+{
+    return g_AssistantMapOpen && Atlas::Settings().Desktop && ImGui::GetCurrentContext() &&
+           (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+}
+
+void MapWindow_SetDesktop(bool detached)
+{
+    auto &settings = Atlas::Settings();
+    settings.Desktop = detached;
+    if (!detached)
+    {
+        auto *viewport = ImGui::GetMainViewport();
+        ImGui::SetWindowPos("Atlas###AssistantMap",
+            ImVec2(viewport->WorkPos.x + 32, viewport->WorkPos.y + 56), ImGuiCond_Always);
+    }
+    Atlas::Save();
+}
+
 void MapWindow_Locate(int facet, int x, int y)
 {
     if (facet < 0 || facet >= MAX_MAPS_COUNT)
@@ -93,6 +114,7 @@ void MapWindow_Locate(int facet, int x, int y)
     }
     s_FitFacet = false;
     s_FollowMember = 0;
+    s_FollowLegacy.clear();
     g_MapSettings.Facet = static_cast<uint32_t>(facet);
     g_MapSettings.FollowPlayer = false;
     s_CenterX = std::max(0, std::min(x, g_MapSize[facet].Width - 1));
@@ -104,6 +126,7 @@ void MapWindow_Locate(int facet, int x, int y)
 
 void MapWindow_Follow(uint32_t serial)
 {
+    s_FollowLegacy.clear();
     if (serial == g_PlayerSerial)
     {
         s_FollowMember = 0;
@@ -119,6 +142,15 @@ void MapWindow_Follow(uint32_t serial)
     MapWindow_Open();
 }
 
+void MapWindow_FollowLegacy(const astr_t &name)
+{
+    s_FollowLegacy = name;
+    s_FollowMember = 0;
+    g_MapSettings.FollowPlayer = false;
+    s_FitFacet = false;
+    MapWindow_Open();
+}
+
 // The window geometry attributes (Map.ini window_x/y/width/height) stay in
 // the format and are honored for the first placement below; ongoing geometry
 // lives in the ImGui window ini like every other assistant window (the
@@ -130,8 +162,9 @@ void MapWindow_Shutdown()
     s_CenterValid = false;
     s_TrackActive = false;
     s_FitFacet = false;
-    s_Compact = false;
+    s_ShowShortcuts = false;
     s_FollowMember = 0;
+    s_FollowLegacy.clear();
     AtlasTools_Reset();
     s_Overlays.clear();
     AssMap_Shutdown(); // drop the radar block memo + hash (idempotent)
@@ -200,6 +233,7 @@ bool g_AssistantMapOpen = false;
 void MapWindow_Draw(bool *open)
 {
     AtlasTools_ObserveStructures();
+    AtlasTools_UpdateLegacyLink();
     if (open != nullptr && !*open)
     {
         return;
@@ -219,9 +253,30 @@ void MapWindow_Draw(bool *open)
             ImGuiCond_Once);
     }
 
-    const ImGuiWindowFlags windowFlags = s_Compact
-        ? ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar
-        : ImGuiWindowFlags_None;
+    auto &desktop = Atlas::Settings();
+    auto *mainViewport = ImGui::GetMainViewport();
+    if (desktop.Desktop)
+    {
+        ImGuiWindowClass windowClass;
+        windowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge |
+            ImGuiViewportFlags_NoFocusOnAppearing |
+            (desktop.Topmost ? ImGuiViewportFlags_TopMost : 0);
+        if (desktop.Compact)
+        {
+            windowClass.ViewportFlagsOverrideSet |= ImGuiViewportFlags_NoDecoration;
+        }
+        ImGui::SetNextWindowClass(&windowClass);
+    }
+    else
+    {
+        ImGui::SetNextWindowViewport(mainViewport->ID);
+    }
+
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking;
+    if (desktop.Compact)
+    {
+        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar;
+    }
     if (!ImGui::Begin("Atlas###AssistantMap", open, windowFlags))
     {
         ImGui::End();
@@ -229,7 +284,48 @@ void MapWindow_Draw(bool *open)
         return;
     }
 
-    if (!s_Compact)
+    auto *atlasViewport = ImGui::GetWindowViewport();
+    if (atlasViewport != mainViewport && atlasViewport->PlatformHandle)
+    {
+        auto *window = SDL_GetWindowFromID(static_cast<SDL_WindowID>(
+            reinterpret_cast<uintptr_t>(atlasViewport->PlatformHandle)));
+        if (window)
+        {
+            const auto flags = SDL_GetWindowFlags(window);
+            if (((flags & SDL_WINDOW_ALWAYS_ON_TOP) != 0) != desktop.Topmost)
+            {
+                SDL_SetWindowAlwaysOnTop(window, desktop.Topmost);
+            }
+            if (((flags & SDL_WINDOW_BORDERLESS) != 0) != desktop.Compact)
+            {
+                SDL_SetWindowBordered(window, !desktop.Compact);
+            }
+        }
+    }
+
+    if (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+        {
+            s_ContextOnMap = false;
+            ImGui::OpenPopup("Atlas view");
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_F1, false))
+        {
+            s_ShowShortcuts = !s_ShowShortcuts;
+        }
+        if (ImGui::GetIO().KeyCtrl)
+        {
+            if (ImGui::IsKeyPressed(ImGuiKey_E, false)) AtlasTools_OpenPlaces(AtlasTab::Places);
+            if (ImGui::IsKeyPressed(ImGuiKey_F, false)) AtlasTools_OpenPlaces(AtlasTab::Layers);
+            if (ImGui::IsKeyPressed(ImGuiKey_P, false)) AtlasTools_OpenPlaces(AtlasTab::Players);
+            if (ImGui::IsKeyPressed(ImGuiKey_K, false)) AtlasTools_OpenPlaces(AtlasTab::Link);
+            if (ImGui::IsKeyPressed(ImGuiKey_T, false)) MapWindow_OnAction(OMA_ROTATE_MAP, 0);
+            if (ImGui::IsKeyPressed(ImGuiKey_M, false)) s_FitFacet = !s_FitFacet;
+        }
+    }
+
+    if (!desktop.Compact)
     {
         if (ImGui::Button("Places"))
         {
@@ -316,6 +412,24 @@ void MapWindow_Draw(bool *open)
             }
         }
     }
+    if (!s_FitFacet && !s_FollowLegacy.empty())
+    {
+        const auto &link = AtlasTools_LegacyLink();
+        const auto peer = std::find_if(link.Players.begin(), link.Players.end(), [](const Uoam::Player &entry) {
+            return entry.Name == s_FollowLegacy;
+        });
+        if (peer != link.Players.end())
+        {
+            map = peer->Facet;
+            s_CenterX = peer->X;
+            s_CenterY = peer->Y;
+            followingMember = true;
+        }
+        else if (!link.Connected)
+        {
+            s_FollowLegacy.clear();
+        }
+    }
     if (map < 0 || map >= MAX_MAPS_COUNT)
     {
         map = g_CurrentMap;
@@ -346,6 +460,20 @@ void MapWindow_Draw(bool *open)
     ImGui::InvisibleButton("##map_canvas", canvasSize, ImGuiButtonFlags_MouseButtonLeft);
     const bool canvasHovered = ImGui::IsItemHovered();
     const bool canvasActive = ImGui::IsItemActive();
+    if (canvasHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+    {
+        desktop.Compact = !desktop.Compact;
+        if (desktop.Compact &&
+            (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
+        {
+            desktop.Topmost = true;
+            MapWindow_SetDesktop(true);
+        }
+        else
+        {
+            Atlas::Save();
+        }
+    }
 
     if (canvasActive && !s_FitFacet)
     {
@@ -366,6 +494,7 @@ void MapWindow_Draw(bool *open)
         {
             g_MapSettings.FollowPlayer = false;
             s_FollowMember = 0;
+            s_FollowLegacy.clear();
             g_MapSettings.Facet = static_cast<uint32_t>(map);
         }
         int wx;
@@ -730,14 +859,38 @@ void MapWindow_Draw(bool *open)
             {
                 AtlasTools_SetDestination(map, s_ContextPoint.X, s_ContextPoint.Y, "Destination");
             }
+            if (ImGui::MenuItem("Copy coordinates"))
+            {
+                const auto coordinates = Atlas::FormatCoordinates(map, s_ContextPoint.X,
+                    s_ContextPoint.Y, Atlas::Settings().Sextant);
+                ImGui::SetClipboardText(coordinates.c_str());
+            }
         }
         if (ImGui::MenuItem("Places and search"))
         {
             AtlasTools_OpenPlaces();
         }
-        if (ImGui::MenuItem(s_Compact ? "Show window controls" : "Compact map"))
+        if (ImGui::BeginMenu("Desktop"))
         {
-            s_Compact = !s_Compact;
+            const bool native = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+            if (ImGui::MenuItem(desktop.Desktop ? "Return to game window" : "Open separate desktop window",
+                nullptr, false, native))
+            {
+                MapWindow_SetDesktop(!desktop.Desktop);
+            }
+            if (ImGui::MenuItem("Always on top", nullptr, &desktop.Topmost, native))
+            {
+                MapWindow_SetDesktop(desktop.Topmost || desktop.Desktop);
+            }
+            if (ImGui::MenuItem("Compact window", nullptr, &desktop.Compact))
+            {
+                Atlas::Save();
+            }
+            if (ImGui::MenuItem("Keyboard shortcuts", "F1"))
+            {
+                s_ShowShortcuts = true;
+            }
+            ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Layers"))
         {
@@ -864,6 +1017,16 @@ void MapWindow_Draw(bool *open)
     ImGui::End();
     ImGui::PopStyleVar();
     AtlasTools_DrawPlaces(map, view.CX, view.CY);
+    if (s_ShowShortcuts)
+    {
+        if (ImGui::Begin("Atlas keyboard shortcuts", &s_ShowShortcuts, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::TextUnformatted("Ctrl+E  Places\nCtrl+F  Layers\nCtrl+P  Players\nCtrl+K  UOAM link"
+                "\nCtrl+T  Rotate map\nCtrl+M  Fit facet\nEsc  View menu"
+                "\nDouble-click map  Compact desktop window");
+        }
+        ImGui::End();
+    }
 }
 
 // The original Map::OnActionSelect: the context-menu -> settings
@@ -881,6 +1044,7 @@ void MapWindow_OnAction(uint32_t type, uint32_t extra)
             {
                 g_MapSettings.Facet = extra;
                 s_FollowMember = 0;
+                s_FollowLegacy.clear();
                 s_CenterValid = false;
                 wantUpdateImage = true;
             }
@@ -888,7 +1052,7 @@ void MapWindow_OnAction(uint32_t type, uint32_t extra)
         }
         case OMA_FOLLOW_CHARACTER:
         {
-            if (g_MapSettings.FollowPlayer && s_FollowMember == 0)
+            if (g_MapSettings.FollowPlayer && s_FollowMember == 0 && s_FollowLegacy.empty())
             {
                 g_MapSettings.FollowPlayer = false;
             }

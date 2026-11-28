@@ -279,7 +279,7 @@ static bool init_imgui()
             RenderGPUDevice_GetDevice(),
             uint32_t(RenderGPUDevice_GetSwapchainFormat()),
             uint32_t(RenderGPUDevice_GetDepthStencilFormat()),
-            /*enable_viewports=*/false);
+            /*enable_viewports=*/true);
     }
     else
 #endif
@@ -523,6 +523,12 @@ void AssistantWindow_FrameTick()
         }
     }
 #endif
+
+    if (s_imguiInitialized && at_game_stage() && g_GameWindow.IsMinimizedWindow() &&
+        xuoassist::MapWindow_DesktopActive())
+    {
+        AssistantWindow_DrawOverlay();
+    }
 
     // in-game only (ADR D10): logout, disconnect or back-to-main-menu shuts the
     // overlay host down, no matter whether its windows are docked or popped out;

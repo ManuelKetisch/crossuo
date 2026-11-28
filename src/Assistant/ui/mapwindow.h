@@ -21,6 +21,9 @@ void MapWindow_Draw(bool *open);
 void MapWindow_Open();
 void MapWindow_Locate(int facet, int x, int y);
 void MapWindow_Follow(uint32_t serial);
+void MapWindow_FollowLegacy(const astr_t &name);
+void MapWindow_SetDesktop(bool detached);
+bool MapWindow_DesktopActive();
 
 // The window visibility flag (assistantui.cpp draws the window while the
 // assistant is visible, gated by this).

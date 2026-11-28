@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../Point.h"
+#include "AtlasIconFile.h"
 #include <common/fs.h>
 #include <common/str.h>
 #include <cstddef>
@@ -73,6 +74,7 @@ struct Place
     uint32_t Color = 0xFFFFFFFF;
     int FontSize = 14;
     int MaxTilesPerPixel = 16;
+    astr_t Icon;
 };
 
 struct DisplaySettings
@@ -85,6 +87,9 @@ struct DisplaySettings
     bool GameExtent = false;
     bool Houses = true;
     bool RememberHouses = false;
+    bool Desktop = false;
+    bool Topmost = false;
+    bool Compact = false;
 };
 
 void BindProfile(const fs_path &desktopPath);
@@ -98,6 +103,11 @@ bool RemovePlace(size_t index);
 void RememberHouses(int facet, const std::vector<CPoint2Di> &houses);
 int ImportPlaces(const fs_path &path);
 bool ExportPlaces(const fs_path &path, const astr_t &collection);
+bool ImportIcon(const fs_path &path);
+bool LoadIcon(const astr_t &name, IconImage &image);
+const std::vector<astr_t> &ImportedIcons();
+const astr_t &CategoryIcon(const astr_t &category);
+bool SetCategoryIcon(const astr_t &category, const astr_t &name);
 DisplaySettings &Settings();
 bool Save();
 

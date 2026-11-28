@@ -80,6 +80,13 @@ struct ImGui_ImplSDLGPU3_FrameData
     uint32_t               IndexBufferSize = 0;
 };
 
+struct ImGui_ImplSDLGPU3_ViewportData
+{
+    SDL_Window* Window = nullptr;
+    SDL_GPUGraphicsPipeline* Pipeline = nullptr;
+    ImGui_ImplSDLGPU3_FrameData FrameData;
+};
+
 struct ImGui_ImplSDLGPU3_Data
 {
     ImGui_ImplSDLGPU3_InitInfo InitInfo;
@@ -350,6 +357,165 @@ void ImGui_ImplSDLGPU3_UpdateTexture(ImTextureData* tex)
     }
 }
 
+static SDL_GPUGraphicsPipeline* ImGui_ImplSDLGPU3_CreatePipeline(
+    ImGui_ImplSDLGPU3_Data* bd, SDL_GPUTextureFormat color_format, SDL_GPUTextureFormat depth_format)
+{
+    SDL_GPUVertexBufferDescription vbDesc = {};
+    vbDesc.slot = 0;
+    vbDesc.pitch = sizeof(ImDrawVert);
+    vbDesc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    vbDesc.instance_step_rate = 0;
+
+    SDL_GPUVertexAttribute attrs[3] = {};
+    attrs[0].location = 0;
+    attrs[0].buffer_slot = 0;
+    attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attrs[0].offset = (Uint32)offsetof(ImDrawVert, pos);
+
+    attrs[1].location = 1;
+    attrs[1].buffer_slot = 0;
+    attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attrs[1].offset = (Uint32)offsetof(ImDrawVert, uv);
+
+    attrs[2].location = 2;
+    attrs[2].buffer_slot = 0;
+    attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    attrs[2].offset = (Uint32)offsetof(ImDrawVert, col);
+
+    SDL_GPUColorTargetDescription colorDesc = {};
+    colorDesc.format = color_format;
+    colorDesc.blend_state.enable_blend = true;
+    colorDesc.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    colorDesc.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorDesc.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorDesc.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    colorDesc.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    colorDesc.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    colorDesc.blend_state.color_write_mask =
+        SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
+        SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
+
+    SDL_GPUGraphicsPipelineCreateInfo pipInfo = {};
+    pipInfo.vertex_shader = bd->VertexShader;
+    pipInfo.fragment_shader = bd->FragmentShader;
+    pipInfo.vertex_input_state.vertex_buffer_descriptions = &vbDesc;
+    pipInfo.vertex_input_state.num_vertex_buffers = 1;
+    pipInfo.vertex_input_state.vertex_attributes = attrs;
+    pipInfo.vertex_input_state.num_vertex_attributes = 3;
+    pipInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipInfo.multisample_state.sample_count = bd->InitInfo.MSAASamples;
+    pipInfo.depth_stencil_state.enable_depth_test = false;
+    pipInfo.depth_stencil_state.enable_depth_write = false;
+    pipInfo.depth_stencil_state.enable_stencil_test = false;
+    pipInfo.target_info.color_target_descriptions = &colorDesc;
+    pipInfo.target_info.num_color_targets = 1;
+    if (depth_format != SDL_GPU_TEXTUREFORMAT_INVALID)
+    {
+        pipInfo.target_info.has_depth_stencil_target = true;
+        pipInfo.target_info.depth_stencil_format = depth_format;
+    }
+
+    return SDL_CreateGPUGraphicsPipeline(bd->InitInfo.Device, &pipInfo);
+}
+
+static void ImGui_ImplSDLGPU3_ReleaseFrame(
+    SDL_GPUDevice* device, ImGui_ImplSDLGPU3_FrameData& frame)
+{
+    if (frame.VertexBuffer) SDL_ReleaseGPUBuffer(device, frame.VertexBuffer);
+    if (frame.IndexBuffer) SDL_ReleaseGPUBuffer(device, frame.IndexBuffer);
+    if (frame.VertexTransferBuffer) SDL_ReleaseGPUTransferBuffer(device, frame.VertexTransferBuffer);
+    if (frame.IndexTransferBuffer) SDL_ReleaseGPUTransferBuffer(device, frame.IndexTransferBuffer);
+    frame = {};
+}
+
+static ImGui_ImplSDLGPU3_FrameData& ImGui_ImplSDLGPU3_GetFrame(
+    ImGui_ImplSDLGPU3_Data* bd, const ImDrawData* draw_data)
+{
+    auto* viewport = draw_data->OwnerViewport;
+    auto* data = viewport && viewport != ImGui::GetMainViewport()
+        ? static_cast<ImGui_ImplSDLGPU3_ViewportData*>(viewport->RendererUserData) : nullptr;
+    return data ? data->FrameData : bd->MainWindowFrameData;
+}
+
+static void ImGui_ImplSDLGPU3_CreateViewport(ImGuiViewport* viewport)
+{
+    auto* bd = ImGui_ImplSDLGPU3_GetBackendData();
+    auto* window = SDL_GetWindowFromID(static_cast<SDL_WindowID>(
+        reinterpret_cast<uintptr_t>(viewport->PlatformHandle)));
+    if (!window || !SDL_ClaimWindowForGPUDevice(bd->InitInfo.Device, window))
+        return;
+
+    auto* data = IM_NEW(ImGui_ImplSDLGPU3_ViewportData)();
+    data->Window = window;
+    if (SDL_WindowSupportsGPUPresentMode(
+            bd->InitInfo.Device, window, SDL_GPU_PRESENTMODE_MAILBOX))
+    {
+        SDL_SetGPUSwapchainParameters(bd->InitInfo.Device, window,
+            SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_MAILBOX);
+    }
+    data->Pipeline = ImGui_ImplSDLGPU3_CreatePipeline(bd,
+        SDL_GetGPUSwapchainTextureFormat(bd->InitInfo.Device, window), SDL_GPU_TEXTUREFORMAT_INVALID);
+    if (data->Pipeline == nullptr)
+    {
+        SDL_ReleaseWindowFromGPUDevice(bd->InitInfo.Device, window);
+        IM_DELETE(data);
+        return;
+    }
+    viewport->RendererUserData = data;
+}
+
+static void ImGui_ImplSDLGPU3_DestroyViewport(ImGuiViewport* viewport)
+{
+    auto* data = static_cast<ImGui_ImplSDLGPU3_ViewportData*>(viewport->RendererUserData);
+    if (data == nullptr)
+        return;
+    auto* bd = ImGui_ImplSDLGPU3_GetBackendData();
+    if (bd->InitInfo.Device)
+    {
+        ImGui_ImplSDLGPU3_ReleaseFrame(bd->InitInfo.Device, data->FrameData);
+        SDL_ReleaseGPUGraphicsPipeline(bd->InitInfo.Device, data->Pipeline);
+        SDL_ReleaseWindowFromGPUDevice(bd->InitInfo.Device, data->Window);
+    }
+    IM_DELETE(data);
+    viewport->RendererUserData = nullptr;
+}
+
+static void ImGui_ImplSDLGPU3_RenderViewport(ImGuiViewport* viewport, void*)
+{
+    auto* bd = ImGui_ImplSDLGPU3_GetBackendData();
+    auto* data = static_cast<ImGui_ImplSDLGPU3_ViewportData*>(viewport->RendererUserData);
+    if (!data || !bd->InitInfo.Device || !viewport->DrawData)
+        return;
+
+    SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(bd->InitInfo.Device);
+    if (!commands)
+        return;
+    SDL_GPUTexture* texture = nullptr;
+    uint32_t width = 0, height = 0;
+    if (!SDL_AcquireGPUSwapchainTexture(commands, data->Window, &texture, &width, &height) || !texture)
+    {
+        SDL_CancelGPUCommandBuffer(commands);
+        return;
+    }
+
+    ImGui_ImplSDLGPU3_PrepareDrawData(viewport->DrawData, commands);
+    SDL_GPUColorTargetInfo target = {};
+    target.texture = texture;
+    target.clear_color = { 0.03f, 0.04f, 0.05f, 1.0f };
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    if (auto* pass = SDL_BeginGPURenderPass(commands, &target, 1, nullptr))
+    {
+        ImGui_ImplSDLGPU3_RenderDrawData(viewport->DrawData, commands, pass,
+            data->Pipeline, width, height);
+        SDL_EndGPURenderPass(pass);
+    }
+    SDL_SubmitGPUCommandBuffer(commands);
+}
+
 void ImGui_ImplSDLGPU3_CreateDeviceObjects()
 {
     ImGui_ImplSDLGPU3_Data* bd = ImGui_ImplSDLGPU3_GetBackendData();
@@ -402,65 +568,8 @@ void ImGui_ImplSDLGPU3_CreateDeviceObjects()
     if (bd->VertexShader == nullptr || bd->FragmentShader == nullptr)
         return;
 
-    SDL_GPUVertexBufferDescription vbDesc = {};
-    vbDesc.slot = 0;
-    vbDesc.pitch = sizeof(ImDrawVert);
-    vbDesc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-    vbDesc.instance_step_rate = 0;
-
-    SDL_GPUVertexAttribute attrs[3] = {};
-    attrs[0].location = 0;
-    attrs[0].buffer_slot = 0;
-    attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[0].offset = (Uint32)offsetof(ImDrawVert, pos);
-
-    attrs[1].location = 1;
-    attrs[1].buffer_slot = 0;
-    attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[1].offset = (Uint32)offsetof(ImDrawVert, uv);
-
-    attrs[2].location = 2;
-    attrs[2].buffer_slot = 0;
-    attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
-    attrs[2].offset = (Uint32)offsetof(ImDrawVert, col);
-
-    SDL_GPUColorTargetDescription colorDesc = {};
-    colorDesc.format = bd->InitInfo.ColorTargetFormat;
-    colorDesc.blend_state.enable_blend = true;
-    colorDesc.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    colorDesc.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    colorDesc.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    colorDesc.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-    colorDesc.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    colorDesc.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    colorDesc.blend_state.color_write_mask =
-        SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-        SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
-
-    SDL_GPUGraphicsPipelineCreateInfo pipInfo = {};
-    pipInfo.vertex_shader = bd->VertexShader;
-    pipInfo.fragment_shader = bd->FragmentShader;
-    pipInfo.vertex_input_state.vertex_buffer_descriptions = &vbDesc;
-    pipInfo.vertex_input_state.num_vertex_buffers = 1;
-    pipInfo.vertex_input_state.vertex_attributes = attrs;
-    pipInfo.vertex_input_state.num_vertex_attributes = 3;
-    pipInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-    pipInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    pipInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    pipInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-    pipInfo.multisample_state.sample_count = bd->InitInfo.MSAASamples;
-    pipInfo.depth_stencil_state.enable_depth_test = false;
-    pipInfo.depth_stencil_state.enable_depth_write = false;
-    pipInfo.depth_stencil_state.enable_stencil_test = false;
-    pipInfo.target_info.color_target_descriptions = &colorDesc;
-    pipInfo.target_info.num_color_targets = 1;
-    if (bd->InitInfo.DepthStencilFormat != SDL_GPU_TEXTUREFORMAT_INVALID)
-    {
-        pipInfo.target_info.has_depth_stencil_target = true;
-        pipInfo.target_info.depth_stencil_format = bd->InitInfo.DepthStencilFormat;
-    }
-
-    bd->Pipeline = SDL_CreateGPUGraphicsPipeline(device, &pipInfo);
+    bd->Pipeline = ImGui_ImplSDLGPU3_CreatePipeline(
+        bd, bd->InitInfo.ColorTargetFormat, bd->InitInfo.DepthStencilFormat);
 }
 
 void ImGui_ImplSDLGPU3_DestroyDeviceObjects()
@@ -480,13 +589,7 @@ void ImGui_ImplSDLGPU3_DestroyDeviceObjects()
 
     if (device != nullptr)
     {
-        ImGui_ImplSDLGPU3_FrameData& fd = bd->MainWindowFrameData;
-        if (fd.VertexBuffer != nullptr)         { SDL_ReleaseGPUBuffer(device, fd.VertexBuffer); fd.VertexBuffer = nullptr; }
-        if (fd.VertexTransferBuffer != nullptr) { SDL_ReleaseGPUTransferBuffer(device, fd.VertexTransferBuffer); fd.VertexTransferBuffer = nullptr; }
-        if (fd.IndexBuffer != nullptr)          { SDL_ReleaseGPUBuffer(device, fd.IndexBuffer); fd.IndexBuffer = nullptr; }
-        if (fd.IndexTransferBuffer != nullptr)  { SDL_ReleaseGPUTransferBuffer(device, fd.IndexTransferBuffer); fd.IndexTransferBuffer = nullptr; }
-        fd.VertexBufferSize = 0;
-        fd.IndexBufferSize = 0;
+        ImGui_ImplSDLGPU3_ReleaseFrame(device, bd->MainWindowFrameData);
 
         if (bd->TexTransferBuffer != nullptr) { SDL_ReleaseGPUTransferBuffer(device, bd->TexTransferBuffer); bd->TexTransferBuffer = nullptr; }
         bd->TexTransferBufferSize = 0;
@@ -512,6 +615,14 @@ bool ImGui_ImplSDLGPU3_Init(ImGui_ImplSDLGPU3_InitInfo* info)
     io.BackendRendererName = "imgui_impl_sdlgpu3";
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    {
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasViewports;
+        auto& platform = ImGui::GetPlatformIO();
+        platform.Renderer_CreateWindow = ImGui_ImplSDLGPU3_CreateViewport;
+        platform.Renderer_DestroyWindow = ImGui_ImplSDLGPU3_DestroyViewport;
+        platform.Renderer_RenderWindow = ImGui_ImplSDLGPU3_RenderViewport;
+    }
 
     bd->InitInfo = *info;
     ImGui_ImplSDLGPU3_CreateDeviceObjects();
@@ -561,11 +672,13 @@ void ImGui_ImplSDLGPU3_Shutdown()
         return;
 
     ImGuiIO& io = ImGui::GetIO();
+    ImGui::DestroyPlatformWindows();
     ImGui_ImplSDLGPU3_DestroyDeviceObjects();
 
     io.BackendRendererName = nullptr;
     io.BackendRendererUserData = nullptr;
-    io.BackendFlags &= ~(ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures);
+    io.BackendFlags &= ~(ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures |
+                         ImGuiBackendFlags_RendererHasViewports);
     IM_DELETE(bd);
 }
 
@@ -600,7 +713,7 @@ void ImGui_ImplSDLGPU3_PrepareDrawData(ImDrawData* draw_data, SDL_GPUCommandBuff
 
     const uint32_t vtxBytes = (uint32_t)(draw_data->TotalVtxCount * (int)sizeof(ImDrawVert));
     const uint32_t idxBytes = (uint32_t)(draw_data->TotalIdxCount * (int)sizeof(ImDrawIdx));
-    ImGui_ImplSDLGPU3_FrameData& fd = bd->MainWindowFrameData;
+    ImGui_ImplSDLGPU3_FrameData& fd = ImGui_ImplSDLGPU3_GetFrame(bd, draw_data);
 
     if (!ImGui_ImplSDLGPU3_EnsureBuffer(
             bd->InitInfo.Device,
@@ -730,7 +843,7 @@ void ImGui_ImplSDLGPU3_RenderDrawData(
         return;
 
     SDL_GPUGraphicsPipeline* activePipeline = (pipeline != nullptr) ? pipeline : bd->Pipeline;
-    ImGui_ImplSDLGPU3_FrameData& fd = bd->MainWindowFrameData;
+    ImGui_ImplSDLGPU3_FrameData& fd = ImGui_ImplSDLGPU3_GetFrame(bd, draw_data);
     if (activePipeline == nullptr || fd.VertexBuffer == nullptr || fd.IndexBuffer == nullptr)
         return;
 

@@ -156,6 +156,7 @@ set(gumps_src
   Gumps/GumpTip.cpp
   Gumps/GumpWorldMap.cpp
   Gumps/AtlasPlaces.cpp
+  Gumps/AtlasIconFile.cpp
   Gumps/GumpResourceTracker.cpp
   Gumps/GumpToolbar.cpp
 )

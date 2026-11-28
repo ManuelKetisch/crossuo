@@ -74,6 +74,7 @@ set(XUOASSIST_SRCS
   "ui/scriptpicker.cpp"
   "ui/tabscripts.cpp"
   "managers/assmap.cpp"
+  "managers/atlas_legacy.cpp"
   "managers/mapsettings.cpp"
   "ui/mapwindow.cpp"
   "ui/atlas_tools.cpp"

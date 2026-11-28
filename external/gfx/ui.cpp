@@ -286,9 +286,7 @@ ui_context ui_init_sdlgpu(
         return {};
     }
 
-    // Multi-viewport platform windows are not enabled on the SDL_GPU backend yet.
-    (void)enable_viewports;
-    ui_setup_common_context(win, false);
+    ui_setup_common_context(win, enable_viewports);
 
     if (!ImGui_ImplSDL3_InitForSDLGPU(win.window))
     {
@@ -312,7 +310,7 @@ ui_context ui_init_sdlgpu(
 
     ui_context ctx;
     ctx.win = &win;
-    ctx.viewports_enabled = false;
+    ctx.viewports_enabled = enable_viewports;
     ctx.use_sdlgpu = true;
     ui_load_default_fonts(ctx);
     return ctx;
@@ -392,6 +390,11 @@ void ui_draw(ui_context &ui)
         // SDL_GPU rendering is split into two explicit command-buffer phases:
         // ui_sdlgpu_prepare() before the swapchain render pass and
         // ui_sdlgpu_render() inside the swapchain render pass.
+        if (ui.viewports_enabled)
+        {
+            ImGui::UpdatePlatformWindows();
+            ImGui::RenderPlatformWindowsDefault();
+        }
         return;
     }
 #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL2) || defined(USE_GL1)

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "AssetTextureCache.h"
+#include <array>
+#include <cstring>
 #include "external/gfx/imgui/imgui.h"
 
 #if defined(XUO_ASSISTANT)
@@ -148,10 +150,10 @@ bool AssetTextureCache_Contains(const AssetTextureKey &key)
     return s_Entries.find(key) != s_Entries.end();
 }
 
-ImTextureRef
-AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDecodeFn &decode)
+template <typename Pixel, typename Decode, typename Upload>
+ImTextureRef AcquirePixels(const AssetTextureKey &key, Decode decode, Upload upload)
 {
-    if (ImGui::GetCurrentContext() == nullptr || !decode)
+    if (ImGui::GetCurrentContext() == nullptr)
     {
         return ImTextureRef();
     }
@@ -188,9 +190,9 @@ AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDeco
     // decode only on a cache miss
     const int w = key.Width;
     const int h = key.Height;
-    std::vector<uint16_t> pixels16;
+    std::vector<Pixel> pixels;
     if (w <= 0 || h <= 0 || w > ASSET_TEXTURE_MAX_DIM || h > ASSET_TEXTURE_MAX_DIM ||
-        !decode(pixels16) || pixels16.size() != (size_t)w * h)
+        !decode(pixels) || pixels.size() != (size_t)w * h)
     {
         // cache the miss with a frame stamp so failures are not re-decoded
         // every frame (but are retried after a while)
@@ -210,12 +212,7 @@ AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDeco
     // the create upload carries the pixels: fill before registration and do
     // NOT downgrade the status afterwards (the backend asserts if a texture is
     // never created - see assmap.cpp)
-    AssetViewer_Convert16ToRgba32(
-        pixels16.data(),
-        (uint32_t *)tex->GetPixels(),
-        (uint32_t)((size_t)w * h),
-        key.Hue,
-        key.PartialHue);
+    upload(pixels, tex->GetPixels());
     ImGui::RegisterUserTexture(tex);
 
     CacheEntry entry;
@@ -225,6 +222,30 @@ AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDeco
     s_Bytes += entry.Bytes;
     s_Entries.emplace(key, entry);
     return tex->GetTexRef();
+}
+
+ImTextureRef
+AssetTextureCache_AcquireLazy(const AssetTextureKey &key, const AssetTextureDecodeFn &decode)
+{
+    return decode ? AcquirePixels<uint16_t>(key, decode, [&](const auto &pixels, auto *output) {
+        AssetViewer_Convert16ToRgba32(pixels.data(), reinterpret_cast<uint32_t *>(output),
+            static_cast<uint32_t>(pixels.size()), key.Hue, key.PartialHue);
+    }) : ImTextureRef();
+}
+
+ImTextureRef AssetTextureCache_AcquireRgba(const AssetTextureKey &key, const uint8_t *rgba)
+{
+    if (rgba == nullptr)
+    {
+        return ImTextureRef();
+    }
+    return AcquirePixels<std::array<uint8_t, 4>>(key, [&](auto &pixels) {
+        pixels.resize(size_t(key.Width) * key.Height);
+        memcpy(pixels.data(), rgba, pixels.size() * 4);
+        return true;
+    }, [](const auto &pixels, auto *output) {
+        memcpy(output, pixels.data(), pixels.size() * 4);
+    });
 }
 
 void AssetTextureCache_Reset()

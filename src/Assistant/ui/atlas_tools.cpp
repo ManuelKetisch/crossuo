@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <set>
 
 namespace xuoassist
@@ -31,6 +32,8 @@ constexpr size_t NewPlace = std::numeric_limits<size_t>::max();
 constexpr size_t MaxSearchResults = 500;
 
 bool s_PlacesOpen = false;
+AtlasTab s_OpenTab = AtlasTab::Places;
+bool s_RequestTab = false;
 bool s_EditPlace = false;
 size_t s_EditIndex = NewPlace;
 Atlas::Place s_Draft;
@@ -40,7 +43,25 @@ char s_Collection[129] = {};
 char s_Search[129] = {};
 char s_FilePath[1024] = {};
 char s_ExportCollection[129] = {};
+struct ImportedIcon
+{
+    Atlas::IconImage Image;
+    uint32_t TextureKey;
+};
+std::map<astr_t, ImportedIcon> s_ImportedIcons;
+uint32_t s_NextIconTexture = 0;
+char s_IconCategory[129] = {};
 char s_PartyChat[129] = {};
+char s_LegacyHost[254] = {};
+char s_LegacyName[64] = {};
+char s_LegacyPassword[20] = {};
+char s_LegacyChat[201] = {};
+int s_LegacyPort = 2000;
+int s_LegacyPublish = 2;
+int s_LegacyQuery = 2;
+bool s_LegacyDistress = false;
+uint32_t s_NextLegacyRefresh = 0;
+Uoam::LinkView s_LegacyView;
 char s_RallyLabel[64] = "Rally point";
 uint32_t s_PartyLeader = 0;
 uint32_t s_PartyPollAt = 0;
@@ -87,6 +108,62 @@ bool DrawGameArt(ImDrawList *draw, const ImVec2 &center, uint16_t graphic, int s
     return true;
 }
 
+bool DrawImportedIcon(ImDrawList *draw, const ImVec2 &origin, const astr_t &name, int size)
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    auto icon = s_ImportedIcons.find(name);
+    if (icon == s_ImportedIcons.end())
+    {
+        Atlas::IconImage image;
+        if (!Atlas::LoadIcon(name, image))
+        {
+            return false;
+        }
+        icon = s_ImportedIcons.emplace(name, ImportedIcon{ std::move(image), ++s_NextIconTexture }).first;
+    }
+    const auto &image = icon->second.Image;
+    const AssetTextureKey key{ AssetTextureKind::AtlasIcon, 0, 0,
+        static_cast<uint16_t>(image.Width), static_cast<uint16_t>(image.Height),
+        icon->second.TextureKey, false };
+    const auto texture = AssetTextureCache_AcquireRgba(key, image.Pixels.data());
+    if (!AssetTextureCache_IsReady(texture))
+    {
+        return false;
+    }
+    const float scale = float(size) / std::max(image.Width, image.Height);
+    const float x = origin.x - image.HotX * scale;
+    const float y = origin.y - image.HotY * scale;
+    draw->AddImage(texture, ImVec2(x, y),
+        ImVec2(x + image.Width * scale, y + image.Height * scale));
+    return true;
+}
+
+bool SelectImportedIcon(const char *label, astr_t &selected)
+{
+    bool changed = false;
+    if (ImGui::BeginCombo(label, selected.empty() ? "Game art" : selected.c_str()))
+    {
+        if (ImGui::Selectable("Game art", selected.empty()))
+        {
+            selected.clear();
+            changed = true;
+        }
+        for (const auto &name : Atlas::ImportedIcons())
+        {
+            if (ImGui::Selectable(name.c_str(), name == selected))
+            {
+                selected = name;
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
 void DrawText(ImDrawList *draw, ImVec2 pos, const astr_t &label, ImU32 color, float size = 0.0f)
 {
     if (size <= 0)
@@ -124,6 +201,7 @@ void DrawPlaceEditor()
         }
         ImGui::EndCombo();
     }
+    SelectImportedIcon("Imported icon", s_Draft.Icon);
     ImVec4 color = ImGui::ColorConvertU32ToFloat4(s_Draft.Color);
     if (ImGui::ColorEdit4("Label color", &color.x, ImGuiColorEditFlags_NoInputs))
     {
@@ -363,6 +441,122 @@ void DrawFiles()
     }
     ImGui::InputTextWithHint("Export collection", "Leave blank for all collections",
         s_ExportCollection, sizeof(s_ExportCollection));
+    ImGui::SeparatorText("Icons and cursors");
+    if (ImGui::Button("Import .ico or .cur from path") && s_FilePath[0] != 0)
+    {
+        s_Feedback = Atlas::ImportIcon(fs_path_from(s_FilePath))
+            ? "Icon imported." : "Could not import this icon or cursor.";
+    }
+    ImGui::InputText("Category name", s_IconCategory, sizeof(s_IconCategory));
+    auto icon = Atlas::CategoryIcon(s_IconCategory);
+    ImGui::BeginDisabled(s_IconCategory[0] == 0);
+    if (SelectImportedIcon("Category icon", icon) && !Atlas::SetCategoryIcon(s_IconCategory, icon))
+    {
+        s_Feedback = "Could not save the category icon.";
+    }
+    ImGui::EndDisabled();
+}
+
+void DrawLegacyLink()
+{
+    const auto &link = AtlasTools_LegacyLink();
+    if (s_LegacyName[0] == 0 && g_Player)
+    {
+        std::snprintf(s_LegacyName, sizeof(s_LegacyName), "%s", g_Player->GetName().c_str());
+    }
+    ImGui::BeginDisabled(link.Running);
+    ImGui::InputText("Server", s_LegacyHost, sizeof(s_LegacyHost));
+    ImGui::InputInt("Port", &s_LegacyPort);
+    ImGui::InputText("Map name", s_LegacyName, sizeof(s_LegacyName));
+    ImGui::InputText("Session password", s_LegacyPassword, sizeof(s_LegacyPassword), ImGuiInputTextFlags_Password);
+    ImGui::SliderInt("Send position every (seconds)", &s_LegacyPublish, 1, 20);
+    ImGui::SliderInt("Refresh players every (seconds)", &s_LegacyQuery, 1, 20);
+    if (ImGui::Button("Connect to UOAM server"))
+    {
+        if (s_LegacyPort > 0 && s_LegacyPort <= 65535 && Uoam::Connect({ s_LegacyHost,
+                static_cast<uint16_t>(s_LegacyPort), s_LegacyName, s_LegacyPassword,
+                s_LegacyPublish, s_LegacyQuery }))
+        {
+            s_Feedback.clear();
+            std::fill(std::begin(s_LegacyPassword), std::end(s_LegacyPassword), 0);
+        }
+        else
+        {
+            s_Feedback = "Check the server address, port, map name and session password.";
+        }
+    }
+    ImGui::EndDisabled();
+    if (link.Running)
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Disconnect"))
+        {
+            Uoam::RequestDisconnect();
+            s_LegacyDistress = false;
+        }
+    }
+    if (!link.Status.empty())
+    {
+        ImGui::TextUnformatted(link.Status.c_str());
+    }
+    if (!link.Connected)
+    {
+        return;
+    }
+
+    ImGui::SeparatorText("Linked players");
+    if (ImGui::Checkbox("Signal distress", &s_LegacyDistress))
+    {
+        Uoam::SetDistress(s_LegacyDistress);
+    }
+    for (const auto &player : link.Players)
+    {
+        if (player.Name == link.Name || player.Facet < 0 || player.Facet >= MAX_MAPS_COUNT)
+        {
+            continue;
+        }
+        ImGui::PushID(player.Name.c_str());
+        if (ImGui::Button("Center"))
+        {
+            MapWindow_Locate(player.Facet, player.X, player.Y);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Follow"))
+        {
+            MapWindow_FollowLegacy(player.Name);
+        }
+        ImGui::SameLine();
+        const auto location = Atlas::FormatCoordinates(player.Facet, player.X, player.Y, Atlas::Settings().Sextant);
+        ImGui::Text("%s  %s  %s", player.Name.c_str(), g_FacetName[player.Facet], location.c_str());
+        ImGui::PopID();
+    }
+    ImGui::SeparatorText("UOAM session chat");
+    if (ImGui::BeginChild("##uoamChat", ImVec2(0, 140), ImGuiChildFlags_Borders))
+    {
+        for (const auto &message : link.Chat)
+        {
+            ImGui::TextWrapped("%s", message.c_str());
+        }
+        if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+        {
+            ImGui::SetScrollHereY(1.0f);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::BeginDisabled(!link.ChatAvailable);
+    if (ImGui::InputTextWithHint("##uoamMessage", "Send to linked players", s_LegacyChat,
+        sizeof(s_LegacyChat), ImGuiInputTextFlags_EnterReturnsTrue) && s_LegacyChat[0])
+    {
+        if (Uoam::SendChat(s_LegacyChat))
+        {
+            s_LegacyChat[0] = 0;
+        }
+        else
+        {
+            s_Feedback = "Could not send this message.";
+        }
+    }
+    ImGui::EndDisabled();
 }
 
 void DrawPlayers(int facet, int x, int y)
@@ -472,9 +666,11 @@ bool AtlasViewport::Contains(const ImVec2 &screen) const
            screen.y >= TopLeft.y && screen.y < TopLeft.y + Size.y;
 }
 
-void AtlasTools_OpenPlaces()
+void AtlasTools_OpenPlaces(AtlasTab tab)
 {
     s_PlacesOpen = true;
+    s_OpenTab = tab;
+    s_RequestTab = true;
 }
 
 void AtlasTools_AddPlace(int facet, int x, int y)
@@ -586,26 +782,35 @@ void AtlasTools_DrawPlaces(int facet, int x, int y)
     {
         if (ImGui::BeginTabBar("##atlasTools"))
         {
-            if (ImGui::BeginTabItem("Places", nullptr, s_EditPlace ? ImGuiTabItemFlags_SetSelected : 0))
+            const auto selected = [](AtlasTab tab) -> ImGuiTabItemFlags {
+                return s_RequestTab && s_OpenTab == tab ? ImGuiTabItemFlags_SetSelected : 0;
+            };
+            if (ImGui::BeginTabItem("Places", nullptr, selected(AtlasTab::Places)))
             {
                 DrawPlaceSearch(facet, x, y);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Layers"))
+            if (ImGui::BeginTabItem("Layers", nullptr, selected(AtlasTab::Layers)))
             {
                 AtlasTools_DrawLayers();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Files"))
+            if (ImGui::BeginTabItem("Files", nullptr, selected(AtlasTab::Files)))
             {
                 DrawFiles();
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Players"))
+            if (ImGui::BeginTabItem("Players", nullptr, selected(AtlasTab::Players)))
             {
                 DrawPlayers(facet, x, y);
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("UOAM Link", nullptr, selected(AtlasTab::Link)))
+            {
+                DrawLegacyLink();
+                ImGui::EndTabItem();
+            }
+            s_RequestTab = false;
             ImGui::EndTabBar();
         }
         if (!s_Feedback.empty())
@@ -639,13 +844,14 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     astr_t tooltip;
     float nearest = float(IconSize * IconSize) / 4;
     const auto placeAt = [&](int x, int y, uint16_t graphic, const astr_t &label,
-                             ImU32 color, float labelSize) {
+                             ImU32 color, float labelSize, const astr_t &icon = {}) {
         const auto point = viewport.Project(x, y);
         if (!viewport.Contains(point))
         {
             return;
         }
-        const bool drawn = settings.Icons && DrawGameArt(draw, point, graphic, IconSize);
+        const bool drawn = settings.Icons && (DrawImportedIcon(draw, point, icon, IconSize) ||
+            DrawGameArt(draw, point, graphic, IconSize));
         if (settings.Labels)
         {
             if (!drawn)
@@ -688,14 +894,16 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
             viewport.Contains(viewport.Project(position.X, position.Y)))
         {
             placeAt(position.X, position.Y, Atlas::MarkerGraphic(position.Layer, it->second),
-                str_from(it->second), IM_COL32_WHITE, ImGui::GetFontSize());
+                str_from(it->second), IM_COL32_WHITE, ImGui::GetFontSize(),
+                Atlas::CategoryIcon(Atlas::Layers()[position.Layer].Name));
         }
     }
     for (const auto &place : Atlas::LocalPlaces())
     {
         if (place.Facet == view.Map && view.Scale <= place.MaxTilesPerPixel && PlaceVisible(place))
         {
-            placeAt(place.X, place.Y, place.Graphic, place.Name, place.Color, float(place.FontSize));
+            const auto &icon = place.Icon.empty() ? Atlas::CategoryIcon(place.Category) : place.Icon;
+            placeAt(place.X, place.Y, place.Graphic, place.Name, place.Color, float(place.FontSize), icon);
         }
     }
 
@@ -758,6 +966,26 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
         }
     }
 
+    for (const auto &player : s_LegacyView.Players)
+    {
+        if (player.Name == s_LegacyView.Name || player.Facet != view.Map)
+        {
+            continue;
+        }
+        const auto point = viewport.Project(player.X, player.Y);
+        const auto tint = player.Distress ? IM_COL32(255, 86, 86, 255) : IM_COL32(120, 229, 255, 255);
+        if (player.Distress)
+        {
+            draw->AddLine(center, point, tint, 1.0f);
+            draw->AddCircle(point, 8 + (g_Ticks / 90u) % 7u, tint, 24, 2.0f);
+        }
+        if (viewport.Contains(point))
+        {
+            draw->AddCircleFilled(point, 4, tint);
+            DrawText(draw, ImVec2(point.x + 7, point.y - 8), player.Name, tint);
+        }
+    }
+
     if (s_HasDestination && s_Destination.Facet == view.Map)
     {
         const auto player = g_Player && g_CurrentMap == view.Map
@@ -787,6 +1015,25 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     {
         ImGui::SetTooltip("%s", tooltip.c_str());
     }
+}
+
+void AtlasTools_UpdateLegacyLink()
+{
+    if (static_cast<int32_t>(g_Ticks - s_NextLegacyRefresh) < 0)
+    {
+        return;
+    }
+    s_NextLegacyRefresh = g_Ticks + 150;
+    if (g_Player)
+    {
+        Uoam::UpdatePosition(g_CurrentMap, g_Player->GetX(), g_Player->GetY());
+    }
+    s_LegacyView = Uoam::Snapshot();
+}
+
+const Uoam::LinkView &AtlasTools_LegacyLink()
+{
+    return s_LegacyView;
 }
 
 void AtlasTools_ObserveStructures()
@@ -819,9 +1066,18 @@ void AtlasTools_Reset()
     s_EditPlace = false;
     s_HasDestination = false;
     s_Feedback.clear();
+    s_ImportedIcons.clear();
+    s_IconCategory[0] = 0;
     s_Search[0] = 0;
     s_FilePath[0] = 0;
     s_PartyChat[0] = 0;
+    Uoam::Disconnect();
+    s_LegacyView = {};
+    s_LegacyName[0] = 0;
+    std::fill(std::begin(s_LegacyPassword), std::end(s_LegacyPassword), 0);
+    s_LegacyChat[0] = 0;
+    s_LegacyDistress = false;
+    s_NextLegacyRefresh = g_Ticks;
     s_PartyLeader = 0;
     s_NextStructureSurvey = g_Ticks;
     Atlas::ClearParty();

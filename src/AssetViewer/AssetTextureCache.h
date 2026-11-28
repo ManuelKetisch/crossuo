@@ -28,7 +28,8 @@ enum class AssetTextureKind : uint8_t
     Texmap,
     Light,
     Animation,
-    Multi
+    Multi,
+    AtlasIcon
 };
 
 struct AssetTextureKey
@@ -91,6 +92,9 @@ ImTextureRef AssetTextureCache_Acquire(
 
 // True when a live entry (texture or cached miss) already exists for `key`.
 bool AssetTextureCache_Contains(const AssetTextureKey &key);
+
+// Imports already-decoded RGBA pixels with an explicit alpha channel.
+ImTextureRef AssetTextureCache_AcquireRgba(const AssetTextureKey &key, const uint8_t *rgba);
 
 // Decode-on-miss variant of AssetTextureCache_Acquire: `decode` is invoked
 // only when `key` is not cached yet and must fill a 16-bit buffer of exactly
