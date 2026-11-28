@@ -1652,13 +1652,40 @@ int main()
         {
             std::thread deliverPrompt([]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                ScriptPromptTarget_Deliver(0x201);
+                ScriptPromptTarget_Deliver({ 0x201 });
             });
             CHECK(runJsCheck(
                 "var picked = Target.PromptTarget('Pick a mob', 0x35, 500);"
                 " picked === 0x201 && Target.GetLast() === 0x202;"));
             deliverPrompt.join();
         }
+        {
+            std::thread deliverTile([]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                g_Target.FromAssist = false;
+                g_Target.Targeting = false;
+                ScriptPromptTarget_Deliver({ 0, 0x0CCA, 105, 205, -7, true });
+            });
+            const bool selectedTile = runJsCheck(
+                "var tile = Target.PromptSelection('Pick a tree', 0x35, 500);"
+                " tile.IsTile && tile.Serial === 0 && tile.Graphic === 0x0CCA &&"
+                " tile.X === 105 && tile.Y === 205 && tile.Z === -7 && Target.GetLast() === 0x202;");
+            deliverTile.join();
+            CHECK(selectedTile);
+        }
+
+        g_Target.Type = 1;
+        g_Target.CursorType = 0;
+        g_Target.CursorID = 9;
+        g_Target.Targeting = true;
+        CHECK(runJsCheck(
+            "Target.PromptSelection() === null && Target.GetGroundCursor() === 9 &&"
+            " Target.TargetExecuteForCursor(8, 105, 205, -7, 0x0CCA) === false &&"
+            " Target.GetGroundCursor() === 9 &&"
+            " Target.TargetExecuteForCursor(9, 105, 205, -7, 0x0CCA) === true &&"
+            " Target.GetGroundCursor() === null;"));
+        CHECK(g_HarnessHooks.LastTargetTileX == 105 && g_HarnessHooks.LastTargetTileY == 205 &&
+              g_HarnessHooks.LastTargetTileZ == -7 && g_HarnessHooks.LastTargetTileGraphic == 0x0CCA);
         printf("re-api: Target namespace ok\n");
 
         // 10e. Journal namespace
@@ -1687,6 +1714,23 @@ int main()
             CHECK(runJsCheck("Journal.WaitJournal('finish healing', 500) === true;"));
             journalFeed.join();
             CHECK(runJsCheck("Journal.Clear(); Journal.Search('finish healing') === false;"));
+
+            CJournalMessage earlier(0xFFFFFFFF, 0x03B2, "There's not enough wood here.");
+            earlier.Flags = JMT_SYSTEM;
+            earlier.Cliloc = 500493;
+            ScriptJournal_Add(earlier);
+            ScriptJournal_Add(m1);
+            CJournalMessage outcome(0xFFFFFFFF, 0x03B2, "Localized wood harvest result");
+            outcome.Flags = JMT_SYSTEM;
+            outcome.Cliloc = 1072540;
+            ScriptJournal_Add(outcome);
+            CHECK(runJsCheck(
+                "var before = Client.JournalLine(0).Sequence();"
+                " var entries = Journal.GetEntriesAfter(before, 'sys|my');"
+                " entries.length === 1 && entries[0].Cliloc() === 1072540 &&"
+                " entries[0].Sequence() > before &&"
+                " Journal.GetEntriesAfter(entries[0].Sequence()).length === 0;"));
+            ScriptJournal_Clear();
         }
         printf("re-api: Journal namespace ok\n");
 

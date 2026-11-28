@@ -6411,6 +6411,7 @@ PACKET_HANDLER(DisplayClilocString)
     const astr_t textA = str_from(text);
     const uint16_t wireColor = color;
     xuoassist::CJournalMessage journal(serial, wireColor, textA);
+    journal.Cliloc = cliloc;
     if (serial == 0xFFFFFFFF || (serial == 0u) || (str_lower(name) == "system" && obj == nullptr))
     {
         journal.Flags = xuoassist::JMT_SYSTEM;

@@ -191,7 +191,7 @@ void ActionBarHud_RegisterProtocol();
 void ActionBarHud_UnregisterProtocol();
 
 // ImGui rendering entry point (must be called inside ThemeGuard with valid ImGui context).
-void ActionBarHud_Draw(bool *settingsDrawerOpen);
+void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen);
 void ActionBarHud_Reset();
 
 } // namespace hud

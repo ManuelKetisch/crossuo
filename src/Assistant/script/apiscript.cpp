@@ -1492,6 +1492,10 @@ JSValue journal_get(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst
                 CAssistant::SerialToText(message->Serial).size());
         case 5: // FindTextID()
             return JS_NewInt32(ctx, message->FindTextID);
+        case 6: // Cliloc()
+            return JS_NewUint32(ctx, message->Cliloc);
+        case 7: // Sequence()
+            return JS_NewUint32(ctx, message->Sequence);
         default:
             return JS_UNDEFINED;
     }
@@ -4629,9 +4633,35 @@ JSValue re_target_waitfortarget(JSContext *ctx, JSValueConst, int argc, JSValueC
     return JS_FALSE;
 }
 
-JSValue re_target_execute(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
+JSValue re_target_ground_cursor(JSContext *ctx, JSValueConst, int, JSValueConst *)
 {
     auto *cmd = sc_make(SC_RE_TARGET);
+    cmd->SubTag = 10;
+    if (!sc_exec_wait(cmd))
+    {
+        delete cmd;
+        return JS_EXCEPTION;
+    }
+    const bool active = cmd->ResultBool;
+    const uint32_t id = result_serial(cmd);
+    return active ? JS_NewUint32(ctx, id) : JS_NULL;
+}
+
+JSValue re_target_execute(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int guarded)
+{
+    auto *cmd = sc_make(SC_RE_TARGET);
+    if (guarded)
+    {
+        cmd->BoolA = true;
+        cmd->SerialA = arg_u32(ctx, argv, argc, 0, 0);
+        if (argc != 2 && argc != 5)
+        {
+            delete cmd;
+            return JS_ThrowTypeError(ctx, "Expected a cursor ID and an object or tile");
+        }
+        ++argv;
+        --argc;
+    }
     if (argc >= 3)
     {
         // Tile target: TargetExecute(x, y, z[, graphic])
@@ -4708,8 +4738,10 @@ JSValue re_target_getlast(JSContext *ctx, JSValueConst, int, JSValueConst *)
     return JS_NewUint32(ctx, result_serial(cmd));
 }
 
-JSValue re_target_prompttarget(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
+JSValue re_target_prompttarget(
+    JSContext *ctx, JSValueConst, int argc, JSValueConst *argv, int captureSelection)
 {
+    const JSValue noTarget = captureSelection ? JS_NULL : JS_NewUint32(ctx, 0);
     CScriptEngine *engine = (CScriptEngine *)JS_GetContextOpaque(ctx);
     const astr_t message = arg_text(ctx, argv, argc, 0, "Select a target");
     const uint16_t color = (uint16_t)arg_u32(ctx, argv, argc, 1, 0x03B2);
@@ -4717,6 +4749,7 @@ JSValue re_target_prompttarget(JSContext *ctx, JSValueConst, int argc, JSValueCo
 
     auto *arm = sc_make(SC_RE_TARGET);
     arm->SubTag = 7; // arm prompt cursor
+    arm->BoolA = captureSelection;
     arm->TextA = message;
     arm->UshortA = color;
     if (!sc_exec_wait(arm))
@@ -4730,36 +4763,42 @@ JSValue re_target_prompttarget(JSContext *ctx, JSValueConst, int argc, JSValueCo
 
     if (!armed)
     {
-        return JS_NewUint32(ctx, 0);
+        return noTarget;
     }
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 0);
 
-    uint32_t picked = 0;
+    auto cancel = [&] {
+        auto *command = sc_make(SC_RE_TARGET);
+        command->SubTag = 9;
+        command->BoolA = captureSelection;
+        command->SerialA = savedLast;
+        ScriptQueue_ExecCleanup(command, 200);
+        delete command;
+    };
     while (true)
     {
         if (engine != nullptr && engine->TerminateRequested())
         {
-            auto *cancelCmd = sc_make(SC_RE_TARGET);
-            cancelCmd->SubTag = 9;
-            cancelCmd->SerialA = savedLast;
-            ScriptQueue_ExecCleanup(cancelCmd, 200);
-            delete cancelCmd;
+            cancel();
             abort_point(ctx, engine);
             return JS_EXCEPTION;
         }
         auto *poll = sc_make(SC_RE_TARGET);
         poll->SubTag = 8;
         poll->SerialA = savedLast;
+        poll->BoolA = captureSelection;
         if (!sc_exec_wait(poll))
         {
             delete poll;
+            cancel();
             return JS_EXCEPTION;
         }
         const bool dropped = poll->ResultDropped;
         const bool finished = !dropped && poll->ResultBool;
-        picked = poll->ResultSerial;
+        const uint32_t picked = poll->ResultSerial;
+        const auto selection = std::static_pointer_cast<ScriptTargetSelection>(poll->SharedResult);
         delete poll;
 
         if (finished)
@@ -4768,24 +4807,31 @@ JSValue re_target_prompttarget(JSContext *ctx, JSValueConst, int argc, JSValueCo
             {
                 return JS_EXCEPTION;
             }
-            return JS_NewUint32(ctx, picked);
+            if (!captureSelection)
+            {
+                return JS_NewUint32(ctx, picked);
+            }
+            if (selection == nullptr || (!selection->IsTile && selection->Serial == 0))
+            {
+                return JS_NULL;
+            }
+            JSValue target = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, target, "IsTile", JS_NewBool(ctx, selection->IsTile));
+            JS_SetPropertyStr(ctx, target, "Serial", JS_NewUint32(ctx, selection->Serial));
+            JS_SetPropertyStr(ctx, target, "Graphic", JS_NewUint32(ctx, selection->Graphic));
+            JS_SetPropertyStr(ctx, target, "X", JS_NewInt32(ctx, selection->X));
+            JS_SetPropertyStr(ctx, target, "Y", JS_NewInt32(ctx, selection->Y));
+            JS_SetPropertyStr(ctx, target, "Z", JS_NewInt32(ctx, selection->Z));
+            return target;
         }
         if (dropped || std::chrono::steady_clock::now() >= deadline)
         {
-            auto *cancelCmd = sc_make(SC_RE_TARGET);
-            cancelCmd->SubTag = 9;
-            cancelCmd->SerialA = savedLast;
-            ScriptQueue_Exec(cancelCmd, 200);
-            delete cancelCmd;
+            cancel();
             break;
         }
         if (!re_sleep_ms(ctx, 10))
         {
-            auto *cancelCmd = sc_make(SC_RE_TARGET);
-            cancelCmd->SubTag = 9;
-            cancelCmd->SerialA = savedLast;
-            ScriptQueue_ExecCleanup(cancelCmd, 200);
-            delete cancelCmd;
+            cancel();
             return JS_EXCEPTION;
         }
     }
@@ -4793,10 +4839,34 @@ JSValue re_target_prompttarget(JSContext *ctx, JSValueConst, int argc, JSValueCo
     {
         return JS_EXCEPTION;
     }
-    return JS_NewUint32(ctx, 0);
+    return noTarget;
 }
 
 // --- Journal.* --------------------------------------------------------------
+
+JSValue re_journal_getentriesafter(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
+{
+    auto *cmd = sc_make(SC_RE_JOURNAL);
+    cmd->SubTag = 7;
+    cmd->SerialA = arg_u32(ctx, argv, argc, 0, 0);
+    cmd->TextA = arg_text(ctx, argv, argc, 1, "");
+    if (!sc_exec_wait(cmd))
+    {
+        delete cmd;
+        return JS_EXCEPTION;
+    }
+    const auto matches = std::static_pointer_cast<vector<CJournalMessage>>(cmd->SharedResult);
+    delete cmd;
+    JSValue entries = JS_NewArray(ctx);
+    if (matches != nullptr)
+    {
+        for (size_t i = 0; i < matches->size(); ++i)
+        {
+            JS_SetPropertyUint32(ctx, entries, i, new_journal_entry(ctx, (*matches)[i]));
+        }
+    }
+    return entries;
+}
 
 JSValue re_journal_search(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
 {
@@ -5897,6 +5967,8 @@ const JSCFunctionListEntry JOURNAL_PROTOTYPE[] = {
     JS_CFUNC_MAGIC_DEF("Flags", 0, journal_get, 3),
     JS_CFUNC_MAGIC_DEF("Serial", 0, journal_get, 4),
     JS_CFUNC_MAGIC_DEF("FindTextID", 0, journal_get, 5),
+    JS_CFUNC_MAGIC_DEF("Cliloc", 0, journal_get, 6),
+    JS_CFUNC_MAGIC_DEF("Sequence", 0, journal_get, 7),
     JS_CFUNC_DEF("SetText", 1, journal_settext),
 };
 
@@ -6445,13 +6517,16 @@ const JSCFunctionListEntry MOBILES_FUNCS[] = {
 const JSCFunctionListEntry TARGET_FUNCS[] = {
     JS_CFUNC_DEF("HasTarget", 0, re_target_hastarget),
     JS_CFUNC_DEF("WaitForTarget", 1, re_target_waitfortarget),
-    JS_CFUNC_DEF("TargetExecute", 1, re_target_execute),
+    JS_CFUNC_MAGIC_DEF("TargetExecute", 1, re_target_execute, 0),
+    JS_CFUNC_MAGIC_DEF("TargetExecuteForCursor", 2, re_target_execute, 1),
+    JS_CFUNC_DEF("GetGroundCursor", 0, re_target_ground_cursor),
     JS_CFUNC_MAGIC_DEF("Self", 0, re_target_simple, 2),
     JS_CFUNC_MAGIC_DEF("Last", 0, re_target_simple, 3),
     JS_CFUNC_MAGIC_DEF("Cancel", 0, re_target_simple, 4),
     JS_CFUNC_DEF("SetLast", 1, re_target_setlast),
     JS_CFUNC_DEF("GetLast", 0, re_target_getlast),
-    JS_CFUNC_DEF("PromptTarget", 0, re_target_prompttarget),
+    JS_CFUNC_MAGIC_DEF("PromptTarget", 0, re_target_prompttarget, 0),
+    JS_CFUNC_MAGIC_DEF("PromptSelection", 0, re_target_prompttarget, 1),
 };
 
 const JSCFunctionListEntry JOURNAL_FUNCS[] = {
@@ -6463,6 +6538,7 @@ const JSCFunctionListEntry JOURNAL_FUNCS[] = {
     JS_CFUNC_DEF("GetLineText", 1, re_journal_getlinetext),
     JS_CFUNC_DEF("GetTextByColor", 1, re_journal_gettextbycolor),
     JS_CFUNC_DEF("GetTextByType", 1, re_journal_gettextbytype),
+    JS_CFUNC_DEF("GetEntriesAfter", 1, re_journal_getentriesafter),
 };
 
 const JSCFunctionListEntry GUMPS_FUNCS[] = {
@@ -9458,6 +9534,14 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
         }
         case SC_RE_TARGET:
         {
+            const bool groundCursor = g_Target.IsTargeting() && !g_Target.FromAssist &&
+                g_TargetHandler == nullptr &&
+                g_Target.Type == 1 && g_Target.CursorType == 0 && g_Target.MultiGraphic == 0;
+            if (command->SubTag <= 1 && command->BoolA &&
+                (!groundCursor || g_Target.CursorID != command->SerialA))
+            {
+                break;
+            }
             auto sendObjectTarget = [&](uint32_t targetSerial) -> bool {
                 if (g_World == nullptr || targetSerial == 0)
                 {
@@ -9537,13 +9621,19 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                     break;
                 case 7: // PromptTargetArm
                 {
-                    if (g_World == nullptr)
+                    const bool captureSelection = command->BoolA;
+                    if (g_World == nullptr || ScriptPromptTarget_CapturesSelection() ||
+                        (captureSelection && (g_Target.IsTargeting() || g_Target.HookTargeting() ||
+                            g_TargetHandler != nullptr || ScriptPromptTarget_Pending())))
                     {
                         break;
                     }
-                    command->ResultSerial = g_LastTargetObject;
-                    g_LastTargetObject = 0;
-                    ScriptPromptTarget_Begin();
+                    if (!captureSelection)
+                    {
+                        command->ResultSerial = g_LastTargetObject;
+                        g_LastTargetObject = 0;
+                    }
+                    ScriptPromptTarget_Begin(captureSelection);
                     if (!command->TextA.empty())
                     {
                         g_Assistant.ClientPrint(command->TextA, command->UshortA);
@@ -9554,7 +9644,21 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                 }
                 case 8: // PromptTargetPoll
                 {
-                    uint32_t delivered = 0;
+                    ScriptTargetSelection delivered;
+                    if (command->BoolA)
+                    {
+                        if (ScriptPromptTarget_Consume(delivered))
+                        {
+                            command->SharedResult = std::make_shared<ScriptTargetSelection>(delivered);
+                            command->ResultBool = true;
+                        }
+                        else if (!g_Target.IsTargeting())
+                        {
+                            ScriptPromptTarget_Cancel();
+                            command->ResultBool = true;
+                        }
+                        break;
+                    }
                     if (ScriptPromptTarget_Consume(delivered))
                     {
                         g_Target.FromAssist = false;
@@ -9563,7 +9667,7 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                             ::g_Target.CancelCursor();
                         }
                         g_LastTargetObject = command->SerialA;
-                        command->ResultSerial = delivered;
+                        command->ResultSerial = delivered.Serial;
                         command->ResultBool = true;
                         break;
                     }
@@ -9580,6 +9684,17 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                 }
                 case 9: // PromptTargetCancel
                 {
+                    if (command->BoolA)
+                    {
+                        if (ScriptPromptTarget_Active() && ScriptPromptTarget_CapturesSelection() &&
+                            g_Target.FromAssist &&
+                            g_Target.IsTargeting())
+                        {
+                            g_Target.SendCancelTarget();
+                        }
+                        ScriptPromptTarget_Cancel();
+                        break;
+                    }
                     ScriptPromptTarget_Cancel();
                     g_Target.FromAssist = false;
                     if (g_Target.IsTargeting())
@@ -9589,6 +9704,10 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                     g_LastTargetObject = command->SerialA;
                     break;
                 }
+                case 10: // GetGroundCursor
+                    command->ResultBool = groundCursor;
+                    command->ResultSerial = g_Target.CursorID;
+                    break;
                 default:
                     break;
             }
@@ -9625,6 +9744,22 @@ void ScriptCommand_Execute(XA_SCRIPT_COMMAND *command)
                         CTextCommandManager::GetJournalFlags(command->TextA), command->BoolA,
                         re_resolve_name);
                     break;
+                case 7: // GetEntriesAfter
+                {
+                    const auto flags = CTextCommandManager::GetJournalFlags(command->TextA);
+                    auto entries = std::make_shared<vector<CJournalMessage>>();
+                    for (const auto &entry : ScriptJournal_Messages())
+                    {
+                        if ((command->SerialA == 0 ||
+                                static_cast<int32_t>(entry.Sequence - command->SerialA) > 0) &&
+                            (flags == 0 || (entry.Flags & flags) != 0))
+                        {
+                            entries->push_back(entry);
+                        }
+                    }
+                    command->SharedResult = entries;
+                    break;
+                }
                 default:
                     break;
             }

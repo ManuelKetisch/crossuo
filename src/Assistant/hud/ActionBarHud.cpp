@@ -1179,7 +1179,7 @@ void ActionBarHud_Reset()
     s_HasCachedSupplies = false;
 }
 
-void ActionBarHud_Draw(bool *settingsDrawerOpen)
+void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
 {
     if (ImGui::GetCurrentContext() == nullptr)
     {
@@ -1229,7 +1229,7 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
     const float slotSize = 48.0f;
     const float slotGap = 5.0f;
     const float orbRadius = 31.0f;
-    const float rightColW = 90.0f;
+    const float rightColW = 118.0f;
     const float barPadX = 14.0f;
     const float barPadY = 10.0f;
     const float barInnerW =
@@ -1618,14 +1618,15 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
             {
                 const bool drawerOpen = (settingsDrawerOpen != nullptr) && *settingsDrawerOpen;
                 const ImVec2 btnMin = ImGui::GetCursorScreenPos();
-                const ImVec2 btnMax(btnMin.x + rightColW, btnMin.y + 18.0f);
-                const bool clicked = ImGui::InvisibleButton("##settingsDrawerBtn", ImVec2(rightColW, 18.0f));
+                const float buttonWidth = (rightColW - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                const ImVec2 btnMax(btnMin.x + buttonWidth, btnMin.y + 18.0f);
+                const bool clicked = ImGui::InvisibleButton("##settingsDrawerBtn", ImVec2(buttonWidth, 18.0f));
                 const bool hovered = ImGui::IsItemHovered();
                 DrawOrnateTab(
                     dl,
                     btnMin,
                     btnMax,
-                    drawerOpen ? "Settings [-]" : "Settings",
+                    "Settings",
                     drawerOpen,
                     hovered,
                     ThemePalette::FiligreeGold);
@@ -1639,6 +1640,18 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen)
                     DrawOrnateTooltipPopupChrome(ImGui::GetWindowDrawList(), ThemePalette::FiligreeGold);
                     ImGui::TextUnformatted("Modern Settings (Ctrl+Shift+M)");
                     ImGui::EndTooltip();
+                }
+
+                ImGui::SameLine();
+                const ImVec2 craftingMin = ImGui::GetCursorScreenPos();
+                const ImVec2 craftingMax(craftingMin.x + buttonWidth, craftingMin.y + 18.0f);
+                const bool craftingClicked =
+                    ImGui::InvisibleButton("##craftingMenuBtn", ImVec2(buttonWidth, 18.0f));
+                DrawOrnateTab(dl, craftingMin, craftingMax, "Crafting", craftingMenuOpen,
+                    ImGui::IsItemHovered(), ThemePalette::FiligreeGold);
+                if (craftingClicked)
+                {
+                    craftingMenuOpen = !craftingMenuOpen;
                 }
             }
         }

@@ -3,6 +3,9 @@
 
 #include <common/str.h>
 #include <cstdio>
+#if defined(XUO_ASSISTANT)
+#include "../Assistant/ModernHudHost.h"
+#endif
 #include "GameConsole.h"
 #include "../CrossUO.h"
 #include "../Party.h"
@@ -293,6 +296,13 @@ void SendConsoleText(wstr_t text, uint16_t defaultColor)
                 {
                     g_GameWindow.Destroy();
                 }
+#if defined(XUO_ASSISTANT)
+                else if (command == "craftingmenu")
+                {
+                    ModernHud_OpenCraftingMenu();
+                    return;
+                }
+#endif
 #if defined(USE_GL3) || defined(USE_GLES)
                 else if (command == "dumpframe")
                 {

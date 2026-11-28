@@ -250,6 +250,11 @@ void CAssistant::ClientPrintDebugLevel2(const astr_t &text, const uint16_t &colo
 
 void CAssistant::RequestTarget(const astr_t &text) const
 {
+    if (g_TargetHandler != nullptr && ScriptPromptTarget_CapturesSelection())
+    {
+        ScriptPromptTarget_Deliver({});
+    }
+
     if (text.length() != 0)
     {
         ClientPrintDebugLevel2(text);
@@ -1369,13 +1374,18 @@ bool CAssistant::HandleScriptPromptTarget(uint8_t *buf) const
         return false;
     }
 
-    uint32_t serial = 0;
-    if (buf != nullptr && buf[1] == 0)
+    ScriptTargetSelection selection;
+    if (buf != nullptr && unpack32(buf + 11) != 0xFFFFFFFF)
     {
-        serial = unpack32(buf + 7);
+        selection.IsTile = buf[1] == 1;
+        selection.Serial = unpack32(buf + 7);
+        selection.X = unpack16(buf + 11);
+        selection.Y = unpack16(buf + 13);
+        selection.Z = static_cast<int8_t>(buf[16]);
+        selection.Graphic = unpack16(buf + 17);
     }
 
-    ScriptPromptTarget_Deliver(serial);
+    ScriptPromptTarget_Deliver(selection);
     return true;
 }
 
@@ -1386,7 +1396,7 @@ bool CAssistant::HandleScriptPromptTargetCancel() const
         return false;
     }
 
-    ScriptPromptTarget_Deliver(0);
+    ScriptPromptTarget_Deliver({});
     return true;
 }
 

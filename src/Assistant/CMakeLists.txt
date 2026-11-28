@@ -15,6 +15,7 @@ set(XUOASSIST_SRCS
   "hud/ActionBarHud.cpp"
   "hud/BossBarHud.cpp"
   "hud/CompanionHud.cpp"
+  "hud/CraftingMenuHud.cpp"
   "hud/GridInventoryHud.cpp"
   "hud/CorpseLootHud.cpp"
   "hud/ItemTooltipHud.cpp"
@@ -236,5 +237,8 @@ foreach(asset ${XUOASSIST_ASSETS})
   list(APPEND XUOASSIST_ASSET_HEADERS "${header}")
 endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${XUOASSIST_ASSETS})
+set(crafting_script "${CMAKE_SOURCE_DIR}/scripts/Assistant/GatherResource.js")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${crafting_script}")
+create_resource("${crafting_script}" "${CMAKE_CURRENT_BINARY_DIR}/generated/asset_GatherResource_js.h")
 target_sources(xuoassist PRIVATE ui/assets.cpp)
 target_include_directories(xuoassist PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")

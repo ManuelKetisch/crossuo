@@ -261,7 +261,8 @@ astr_t s_AgentLists[XA_AGENT_SLOT_COUNT];
 
 bool s_PromptActive = false;
 bool s_PromptDelivered = false;
-uint32_t s_PromptSerial = 0;
+bool s_PromptCapturesSelection = false;
+ScriptTargetSelection s_PromptSelection;
 
 astr_t timer_key(const astr_t &name)
 {
@@ -418,27 +419,28 @@ void ScriptAgentList_Clear()
 
 // --- PromptTarget handshake ------------------------------------------------
 
-void ScriptPromptTarget_Begin()
+void ScriptPromptTarget_Begin(bool captureSelection)
 {
     s_PromptActive = true;
     s_PromptDelivered = false;
-    s_PromptSerial = 0;
+    s_PromptCapturesSelection = captureSelection;
+    s_PromptSelection = {};
 }
 
-void ScriptPromptTarget_Deliver(uint32_t serial)
+void ScriptPromptTarget_Deliver(const ScriptTargetSelection &selection)
 {
-    s_PromptSerial = serial;
+    s_PromptSelection = selection;
     s_PromptDelivered = true;
     s_PromptActive = false;
 }
 
-bool ScriptPromptTarget_Consume(uint32_t &outSerial)
+bool ScriptPromptTarget_Consume(ScriptTargetSelection &selection)
 {
     if (!s_PromptDelivered)
     {
         return false;
     }
-    outSerial = s_PromptSerial;
+    selection = s_PromptSelection;
     s_PromptDelivered = false;
     s_PromptActive = false;
     return true;
@@ -448,12 +450,22 @@ void ScriptPromptTarget_Cancel()
 {
     s_PromptActive = false;
     s_PromptDelivered = false;
-    s_PromptSerial = 0;
+    s_PromptSelection = {};
 }
 
 bool ScriptPromptTarget_Active()
 {
     return s_PromptActive;
+}
+
+bool ScriptPromptTarget_Pending()
+{
+    return s_PromptActive || s_PromptDelivered;
+}
+
+bool ScriptPromptTarget_CapturesSelection()
+{
+    return ScriptPromptTarget_Pending() && s_PromptCapturesSelection;
 }
 
 } // namespace xuoassist

@@ -97,10 +97,22 @@ void ScriptAgentList_Clear();
 
 // --- PromptTarget handshake (main-thread owned) -----------------------------
 
-void ScriptPromptTarget_Begin();
-void ScriptPromptTarget_Deliver(uint32_t serial);
-bool ScriptPromptTarget_Consume(uint32_t &outSerial);
+struct ScriptTargetSelection
+{
+    uint32_t Serial = 0;
+    uint16_t Graphic = 0;
+    uint16_t X = 0;
+    uint16_t Y = 0;
+    int16_t Z = 0;
+    bool IsTile = false;
+};
+
+void ScriptPromptTarget_Begin(bool captureSelection = false);
+void ScriptPromptTarget_Deliver(const ScriptTargetSelection &selection);
+bool ScriptPromptTarget_Consume(ScriptTargetSelection &selection);
 void ScriptPromptTarget_Cancel();
 bool ScriptPromptTarget_Active();
+bool ScriptPromptTarget_Pending();
+bool ScriptPromptTarget_CapturesSelection();
 
 } // namespace xuoassist

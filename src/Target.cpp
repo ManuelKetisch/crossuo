@@ -22,6 +22,7 @@
 #include <core/world.h> // ::g_World / ::g_Player (the client world singletons)
 #include <core/targetassist.h>
 #include <core/gameplayfilters.h>
+#include <script/scriptstate.h>
 #include <macros/macroexecutor.h> // xuoassist::g_MacroExecutor (the PlayWaiting tap)
 #include <ctype.h> // tolower (the hook tile-name lowercase)
 #include <xuocore/text_parser.h> // ::TextFileParser (the client token parser)
@@ -119,6 +120,10 @@ void CTarget::RememberTargetObject(const CGameObject &object)
 bool CTarget::SetData(CDataReader &reader)
 {
 #if defined(XUO_ASSISTANT)
+    if (FromAssist && xuoassist::ScriptPromptTarget_CapturesSelection())
+    {
+        SendCancelTarget();
+    }
     // The WaitTarget-hook prefix: parses the cursor fields from a private
     // reader over the same buffer (the client body below re-parses them from
     // the untouched shared reader) and lets the hook queue / a pending
@@ -191,6 +196,10 @@ bool CTarget::SetData(CDataReader &reader)
 bool CTarget::SetMultiData(CDataReader &reader)
 {
 #if defined(XUO_ASSISTANT)
+    if (FromAssist && xuoassist::ScriptPromptTarget_CapturesSelection())
+    {
+        SendCancelTarget();
+    }
     // The SetData WaitTarget-hook prefix: parses the wire cursor fields
     // first (the client body below synthesizes Type=1/CursorType=0 over
     // them on the pass-through path).

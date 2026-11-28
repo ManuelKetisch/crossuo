@@ -14,6 +14,8 @@ class CJournalMessage
 public:
     uint32_t Serial = 0;
     uint32_t Timer = 0;
+    uint32_t Cliloc = 0;
+    uint32_t Sequence = 0;
     uint16_t Color = 0;
     astr_t Text = "";
     uint8_t Flags = 0;

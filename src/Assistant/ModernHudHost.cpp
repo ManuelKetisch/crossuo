@@ -17,6 +17,7 @@
 #include "hud/ActionBarHud.h"
 #include "hud/BossBarHud.h"
 #include "hud/CompanionHud.h"
+#include "hud/CraftingMenuHud.h"
 #include "hud/CorpseLootHud.h"
 #include "hud/GridInventoryHud.h"
 #include "hud/HudTheme.h"
@@ -25,6 +26,7 @@
 #include "hud/ModernSettingsHud.h"
 #include "hud/StashTabsHud.h"
 #include "script/scriptstate.h"
+#include "CrossUO.h"
 #include "Globals.h"
 #include "GameObjects/GameCharacter.h"
 #include "GameObjects/GamePlayer.h"
@@ -44,6 +46,7 @@ struct RegisteredPanel
 
 std::vector<RegisteredPanel> s_Panels;
 bool s_SettingsDrawerOpen = false;
+bool s_CraftingMenuOpen = false;
 
 void DrawModernQuickToolbar()
 {
@@ -284,6 +287,18 @@ void ModernHud_UnregisterPanel(const char *id)
     }
 }
 
+void ModernHud_OpenCraftingMenu()
+{
+    if (ModernHud_IsActive())
+    {
+        s_CraftingMenuOpen = true;
+    }
+    else
+    {
+        g_Game.CreateTextMessage(TT_SYSTEM, 0, 3, 0, "Enable the Modern HUD to open Crafting.");
+    }
+}
+
 void ModernHud_Draw()
 {
     if (!ModernHud_IsActive() || ImGui::GetCurrentContext() == nullptr)
@@ -314,11 +329,12 @@ void ModernHud_Draw()
     xuoassist::hud::ThemeGuard themeGuard;
 
     xuoassist::hud::BossBarHud_Draw();
-    xuoassist::hud::ActionBarHud_Draw(&s_SettingsDrawerOpen);
+    xuoassist::hud::ActionBarHud_Draw(&s_SettingsDrawerOpen, s_CraftingMenuOpen);
     xuoassist::hud::ModernSettingsHud_Draw(&s_SettingsDrawerOpen);
 
     if (g_Player != nullptr)
     {
+        xuoassist::hud::CraftingMenuHud_Draw(&s_CraftingMenuOpen);
         DrawModernQuickToolbar();
         xuoassist::hud::CompanionHud_Draw();
         xuoassist::hud::GridInventoryHud_Draw();
@@ -346,6 +362,7 @@ void ModernHud_Draw()
 void ModernHud_Shutdown()
 {
     s_SettingsDrawerOpen = false;
+    s_CraftingMenuOpen = false;
     g_CombatTextManager.Clear(false);
     xuoassist::hud::ActionBarHud_Reset();
     xuoassist::hud::BossBarHud_Reset();

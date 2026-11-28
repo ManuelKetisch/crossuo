@@ -22,6 +22,7 @@ constexpr size_t JOURNAL_CAP = 200;
 
 vector<CJournalMessage> s_Messages;
 bool s_IgnoreCase = false;
+uint32_t s_Sequence = 0;
 
 bool contains(const astr_t &text, const astr_t &pattern)
 {
@@ -33,6 +34,7 @@ bool contains(const astr_t &text, const astr_t &pattern)
 void ScriptJournal_Add(const CJournalMessage &message)
 {
     s_Messages.push_back(message);
+    s_Messages.back().Sequence = ++s_Sequence;
     if (s_Messages.size() > JOURNAL_CAP)
     {
         s_Messages.erase(s_Messages.begin());
