@@ -108,6 +108,11 @@ void CGumpPopupMenu::Parse(CPacketManager &reader)
     for (const CPopupMenuItemInfo &info : items)
     {
         wstr_t str = g_IntlocManager.Intloc(g_Language, info.Cliloc, isNewClilocs);
+        // Some client language files leave the legacy pet rename entry blank.
+        if (info.Cliloc == 3006098 && (str.empty() || str == L"Unknown Cliloc #3006098"))
+        {
+            str = L"Rename pet";
+        }
         CGUITextEntry *item = new CGUITextEntry(
             info.Index,
             info.Color,

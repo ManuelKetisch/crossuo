@@ -1338,6 +1338,11 @@ void CGumpStatusbar::AddSupplies(int x, int y, int width)
 
 void CGumpStatusbar::UpdateContent()
 {
+    // Health and status packets rebuild this bar while its name can be in the middle of an edit.
+    const bool editingName = m_Entry != nullptr && !m_Entry->ReadOnly && g_EntryPointer == &m_Entry->m_Entry;
+    const auto draftName = editingName ? m_Entry->m_Entry.GetTextA() : astr_t();
+    const int caret = editingName ? m_Entry->m_Entry.Pos() : 0;
+
     Clear();
     m_StatusbarUnlocker = nullptr;
     m_Body = nullptr;
@@ -2428,7 +2433,8 @@ void CGumpStatusbar::UpdateContent()
 
     for (CBaseGUI *item = (CBaseGUI *)m_Items; item != nullptr; item = (CBaseGUI *)item->m_Next)
     {
-        if (item->Serial != ID_GSB_MINIMIZE
+        if (item->Serial != ID_GSB_MINIMIZE &&
+            !(m_Entry != nullptr && !m_Entry->ReadOnly && item->Serial == ID_GSB_TEXT_FIELD)
 #if defined(XUO_ASSISTANT)
             && !IsSuppliesInteractiveControl(item->Serial)
 #endif
@@ -2436,6 +2442,13 @@ void CGumpStatusbar::UpdateContent()
         {
             item->MoveOnDrag = true;
         }
+    }
+
+    if (editingName && m_Entry != nullptr && !m_Entry->ReadOnly)
+    {
+        m_Entry->m_Entry.SetTextA(draftName);
+        m_Entry->m_Entry.SetPos(caret, this);
+        g_EntryPointer = &m_Entry->m_Entry;
     }
 }
 
@@ -2678,30 +2691,26 @@ bool CGumpStatusbar::OnLeftMouseButtonDoubleClick()
 
 void CGumpStatusbar::OnTextInput(const TextEvent &ev)
 {
-    if (Serial != g_PlayerSerial)
+    if (m_Entry == nullptr || m_Entry->ReadOnly || g_EntryPointer != &m_Entry->m_Entry)
     {
-        astr_t str = g_EntryPointer->GetTextA();
-        if (g_EntryPointer->Pos() > 0)
-        {
-            str.resize(g_EntryPointer->Pos());
-        }
-        else
-        {
-            str = "";
-        }
+        return;
+    }
 
-        const auto ch = EvChar(ev);
-        if ((g_EntryPointer->Length() <= 15) && g_FontManager.GetWidthA(1, str) <= 100 &&
-            ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')))
-        {
-            g_EntryPointer->Insert(ch);
-            WantRedraw = true;
-        }
+    const auto ch = EvChar(ev);
+    if (g_EntryPointer->Length() < 16 && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')))
+    {
+        g_EntryPointer->Insert(ch);
+        WantRedraw = true;
     }
 }
 
 void CGumpStatusbar::OnKeyDown(const KeyEvent &ev)
 {
+    if (m_Entry == nullptr || m_Entry->ReadOnly || g_EntryPointer != &m_Entry->m_Entry)
+    {
+        return;
+    }
+
     const auto key = EvKey(ev);
     switch (key)
     {
@@ -2771,17 +2780,8 @@ void CGumpStatusbar::OnKeyDown(const KeyEvent &ev)
 
 void CGumpStatusbar::SendRenameRequest()
 {
-    for (CBaseGUI *item = (CBaseGUI *)m_Items; item != nullptr; item = (CBaseGUI *)item->m_Next)
+    if (m_Entry != nullptr && !m_Entry->ReadOnly && m_Entry->m_Entry.Length() != 0u)
     {
-        if (item->Type != GOT_TEXTENTRY)
-        {
-            continue;
-        }
-
-        CEntryText *entry = &((CGUITextEntry *)item)->m_Entry;
-        if (entry->Length() != 0u)
-        {
-            CPacketRenameRequest(Serial, entry->GetTextA()).Send();
-        }
+        CPacketRenameRequest(Serial, m_Entry->m_Entry.GetTextA()).Send();
     }
 }
