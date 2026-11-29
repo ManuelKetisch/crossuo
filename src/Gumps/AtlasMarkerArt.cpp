@@ -31,25 +31,61 @@ constexpr std::pair<const wchar_t *, uint16_t> OreColors[] = {
     { L"Platinum", 0x482 },
 };
 
-size_t OreTier(const std::wstring &label)
+struct WoodColor
+{
+    const wchar_t *Name;
+    uint16_t Hue;
+    int Tier, IlshenarTier;
+};
+
+constexpr WoodColor WoodColors[] = {
+    { L"Pine", 0x715, 1, 1 }, { L"Ash", 0x4A7, 4, 2 }, { L"Mahogany", 0x650, 2, 3 },
+    { L"Yew", 0x4A8, 8, 4 }, { L"Oak", 0x7DA, 3, 5 }, { L"Zircote", 0x53C, 5, 6 },
+    { L"Ebony", 0x455, 6, 7 }, { L"Bamboo", 0x598, 7, 8 }, { L"Purple Heart", 0x56B, 12, 9 },
+    { L"Redwood", 0x66A, 13, 10 }, { L"Petrified", 0x835, 14, 11 },
+    { L"Heartwood", 0x4A9, 9, 9 }, { L"Bloodwood", 0x4AA, 10, 10 }, { L"Frostwood", 0x47F, 11, 11 },
+};
+
+struct ResourceStyle
+{
+    uint16_t Hue;
+    int Tier;
+};
+
+ResourceStyle GetResourceStyle(BankResource resource, const std::wstring &label, bool ilshenar)
 {
     constexpr wchar_t prefix[] = L"Excelsior ";
     constexpr size_t prefixLength = sizeof(prefix) / sizeof(wchar_t) - 1;
     const size_t start = label.compare(0, prefixLength, prefix) == 0 ? prefixLength : 0;
-    const auto ore = label.find(L" ore", start);
-    if (ore != std::wstring::npos)
+    const auto end = label.find(resource == BankResource::Ore ? L" ore" : L" logs", start);
+    if (end == std::wstring::npos)
     {
-        size_t tier = 0;
-        for (const auto &entry : OreColors)
+        return {};
+    }
+
+    if (resource == BankResource::Wood)
+    {
+        for (const auto &entry : WoodColors)
         {
-            ++tier;
-            if (label.compare(start, ore - start, entry.first) == 0)
+            if (label.compare(start, end - start, entry.Name) == 0)
             {
-                return tier;
+                return { entry.Hue, ilshenar ? entry.IlshenarTier : entry.Tier };
             }
         }
     }
-    return 0;
+    else
+    {
+        int tier = 0;
+        for (const auto &entry : OreColors)
+        {
+            ++tier;
+            if (label.compare(start, end - start, entry.first) == 0)
+            {
+                return { entry.second, tier };
+            }
+        }
+    }
+    return {};
 }
 
 int DiscoveryQuality(const std::wstring &label)
@@ -58,36 +94,38 @@ int DiscoveryQuality(const std::wstring &label)
     {
         return 0;
     }
-    return label.find(L" (unidentified metal)") != std::wstring::npos ? 1 : 2;
+    return label.find(L" (unidentified ") != std::wstring::npos ? 1 : 2;
 }
 }
 
-uint16_t OreMarkerHue(const std::wstring &label)
+uint16_t ResourceMarkerHue(BankResource resource, const std::wstring &label)
 {
-    const auto tier = OreTier(label);
-    return tier > 0 ? OreColors[tier - 1].second : 0;
+    return GetResourceStyle(resource, label, false).Hue;
 }
 
-std::vector<OreCluster> GroupOreBanks(const std::vector<ProjectedOreBank> &banks, float iconSize)
+std::vector<ResourceCluster> GroupResourceBanks(
+    const std::vector<ProjectedResourceBank> &banks, BankResource resource, float iconSize, bool ilshenar)
 {
+    const auto grid = ResourceBankGrid(resource);
+    const auto tierOf = [&](const std::wstring &label) { return GetResourceStyle(resource, label, ilshenar).Tier; };
     using Cell = std::pair<int, int>;
     std::map<Cell, size_t> uniqueBanks;
     for (size_t i = 0; i < banks.size(); ++i)
     {
         const auto &bank = banks[i];
-        const auto entry = uniqueBanks.emplace(Cell{ bank.X / OreBankSize, bank.Y / OreBankSize }, i);
+        const auto entry = uniqueBanks.emplace(Cell{ bank.X / grid.Width, bank.Y / grid.Height }, i);
         if (!entry.second)
         {
             const auto &previous = banks[entry.first->second].Label;
-            if (std::make_pair(DiscoveryQuality(bank.Label), OreTier(bank.Label)) >
-                std::make_pair(DiscoveryQuality(previous), OreTier(previous)))
+            if (std::make_pair(DiscoveryQuality(bank.Label), tierOf(bank.Label)) >
+                std::make_pair(DiscoveryQuality(previous), tierOf(previous)))
             {
                 entry.first->second = i;
             }
         }
     }
 
-    std::vector<OreCluster> clusters;
+    std::vector<ResourceCluster> clusters;
     clusters.reserve(uniqueBanks.size());
     std::map<Cell, size_t> anchors;
     for (const auto &entry : uniqueBanks)
@@ -128,7 +166,7 @@ std::vector<OreCluster> GroupOreBanks(const std::vector<ProjectedOreBank> &banks
 
         auto &cluster = clusters[nearest];
         cluster.Banks.push_back(index);
-        if (OreTier(bank.Label) > OreTier(banks[cluster.Featured].Label))
+        if (tierOf(bank.Label) > tierOf(banks[cluster.Featured].Label))
         {
             cluster.Featured = index;
         }
@@ -136,7 +174,9 @@ std::vector<OreCluster> GroupOreBanks(const std::vector<ProjectedOreBank> &banks
     return clusters;
 }
 
-std::wstring DescribeOreCluster(const OreCluster &cluster, const std::vector<ProjectedOreBank> &banks)
+std::wstring DescribeResourceCluster(
+    const ResourceCluster &cluster, const std::vector<ProjectedResourceBank> &banks,
+    BankResource resource, bool ilshenar)
 {
     std::map<std::wstring, size_t> counts;
     for (const size_t index : cluster.Banks)
@@ -145,10 +185,11 @@ std::wstring DescribeOreCluster(const OreCluster &cluster, const std::vector<Pro
     }
 
     std::vector<std::pair<std::wstring, size_t>> byTier(counts.begin(), counts.end());
-    std::stable_sort(byTier.begin(), byTier.end(), [](const auto &a, const auto &b) {
-        return OreTier(a.first) > OreTier(b.first);
+    std::stable_sort(byTier.begin(), byTier.end(), [&](const auto &a, const auto &b) {
+        return GetResourceStyle(resource, a.first, ilshenar).Tier > GetResourceStyle(resource, b.first, ilshenar).Tier;
     });
-    std::wstring text = std::to_wstring(cluster.Banks.size()) + L" ore banks";
+    std::wstring text = std::to_wstring(cluster.Banks.size()) +
+        (resource == BankResource::Ore ? L" ore banks" : L" wood banks");
     for (const auto &entry : byTier)
     {
         text += L"\n" + std::to_wstring(entry.second) + L" x ";

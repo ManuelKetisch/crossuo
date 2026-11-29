@@ -8,7 +8,7 @@
 #include "HudTheme.h"
 #include "TextEngine/GameConsole.h"
 #include "asset_GatherResource_js.h"
-#include "asset_MiningRoute_js.h"
+#include "asset_HarvestRoute_js.h"
 #include "asset_SmeltBackpack_js.h"
 #include "Walker/PathFinder.h"
 #include "../AssistantWindow.h"
@@ -20,7 +20,8 @@ namespace hud {
 namespace {
 
 constexpr const char *GatherScriptPath = "builtin/GatherResource.js";
-constexpr const char *MiningRouteScriptPath = "builtin/MiningRoute.js";
+constexpr const char *MineRouteScriptPath = "builtin/HarvestRoute/Mine.js";
+constexpr const char *LumberRouteScriptPath = "builtin/HarvestRoute/Lumber.js";
 constexpr const char *SmeltScriptPath = "builtin/SmeltBackpack.js";
 
 void StartGathering(const char *entryPoint)
@@ -28,6 +29,13 @@ void StartGathering(const char *entryPoint)
     astr_t script(reinterpret_cast<const char *>(GatherResource_js), GatherResource_js_size);
     script += entryPoint;
     ScriptManager_Get()->RunFile(GatherScriptPath, script);
+}
+
+void StartRoute(bool lumber)
+{
+    astr_t script(reinterpret_cast<const char *>(HarvestRoute_js), HarvestRoute_js_size);
+    script += lumber ? "\nstartHarvestRoute(true);\n" : "\nstartHarvestRoute(false);\n";
+    ScriptManager_Get()->RunFile(lumber ? LumberRouteScriptPath : MineRouteScriptPath, script);
 }
 
 } // namespace
@@ -55,8 +63,9 @@ void CraftingMenuHud_Draw(bool *open)
             ThemePalette::BurnishedBrass, true, true, true);
 
         const bool smelting = ScriptManager_RunningFile(SmeltScriptPath);
-        const bool miningRoute = ScriptManager_RunningFile(MiningRouteScriptPath);
-        const bool running = ScriptManager_RunningFile(GatherScriptPath) || miningRoute || smelting;
+        const bool miningRoute = ScriptManager_RunningFile(MineRouteScriptPath);
+        const bool lumberRoute = ScriptManager_RunningFile(LumberRouteScriptPath);
+        const bool running = ScriptManager_RunningFile(GatherScriptPath) || miningRoute || lumberRoute || smelting;
         ImGui::BeginDisabled(running || !AssistantWindow_IsAssistantInitialized());
         if (ImGui::Button("Mining", ImVec2(108.0f, 28.0f)))
         {
@@ -67,10 +76,14 @@ void CraftingMenuHud_Draw(bool *open)
         {
             StartGathering("\ngatherResource(\"lumberjacking\");\n");
         }
-        if (ImGui::Button("Mine Route", ImVec2(-FLT_MIN, 28.0f)))
+        if (ImGui::Button("Mine Route", ImVec2(108.0f, 28.0f)))
         {
-            ScriptManager_Get()->RunFile(MiningRouteScriptPath,
-                astr_t(reinterpret_cast<const char *>(MiningRoute_js), MiningRoute_js_size));
+            StartRoute(false);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Lumber Route", ImVec2(108.0f, 28.0f)))
+        {
+            StartRoute(true);
         }
         if (ImGui::Button("Smelt Ore", ImVec2(-FLT_MIN, 28.0f)))
         {
@@ -83,11 +96,11 @@ void CraftingMenuHud_Draw(bool *open)
         if (ImGui::Button("Stop", ImVec2(-FLT_MIN, 0.0f)))
         {
             ScriptManager_TerminateFile(GatherScriptPath);
-            if (miningRoute)
+            if (miningRoute || lumberRoute)
             {
-                ScriptManager_TerminateFile(MiningRouteScriptPath);
+                ScriptManager_TerminateFile(lumberRoute ? LumberRouteScriptPath : MineRouteScriptPath);
                 g_PathFinder.StopAutoWalk();
-                SendConsoleText(L"[StopMineRoute");
+                SendConsoleText(lumberRoute ? L"[StopLumberRoute" : L"[StopMineRoute");
             }
             if (smelting)
             {

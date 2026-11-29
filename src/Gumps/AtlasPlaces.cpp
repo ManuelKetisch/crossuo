@@ -110,7 +110,12 @@ uint16_t MarkerGraphic(size_t layer, const wstr_t &label)
 
 uint16_t MarkerHue(size_t layer, const wstr_t &label)
 {
-    return LayerTable[layer].Graphic == 0x19B9 ? OreMarkerHue(label) : 0;
+    const auto graphic = LayerTable[layer].Graphic;
+    if (graphic == 0x19B9)
+    {
+        return ResourceMarkerHue(BankResource::Ore, label);
+    }
+    return graphic == 0x1BDD ? ResourceMarkerHue(BankResource::Wood, label) : 0;
 }
 
 bool MarkerPosition::operator<(const MarkerPosition &other) const

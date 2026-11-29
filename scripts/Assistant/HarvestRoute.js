@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-(() => {
+function startHarvestRoute(lumber) {
+    const command = lumber ? "LumberRoute" : "MineRoute";
+    const label = lumber ? "Lumber route" : "Mining route";
+    const waypoint = /^(\d+) (\d+) (\d+) (-?\d+) (\d+)\.$/;
     if (!Client.Connected() || Player.Dead() || Target.HasTarget()) {
-        Client.Print("Finish the current target before starting a mining route.");
+        Client.Print("Finish the current target before starting a gathering route.");
         return;
     }
 
@@ -12,7 +15,7 @@
     let lastPulse = started;
     let acknowledged = false;
     let walking = false;
-    Client.Say("[MineRoute");
+    Client.Say("[" + command);
 
     function stopWalking() {
         if (walking) {
@@ -27,32 +30,33 @@
                 marker = entry.Sequence();
                 // Unicode system packets can leave their terminator in the Assist journal.
                 const text = entry.Text().replace(/[\0\s]+$/, "");
-                if (text.startsWith("Mining route stopped.")) {
+                if (text.startsWith(label + " stopped.")) {
                     return;
                 }
-                acknowledged ||= text.startsWith("Mining route: select");
-                if (text === "Mining route: halt.") {
+                acknowledged ||= text.startsWith(label + ": select");
+                if (text === label + ": halt.") {
                     stopWalking();
                     continue;
                 }
-                const walk = /^Mining route: walk (\d+) (\d+) (\d+) (-?\d+) (\d+)\.$/.exec(text);
+                const prefix = label + ": walk ";
+                const walk = text.startsWith(prefix) ? waypoint.exec(text.slice(prefix.length)) : null;
                 if (walk) {
                     stopWalking();
                     const [, id, x, y, z, range] = walk.map(Number);
                     walking = PathFinding.PathFindTo(x, y, z, range);
                     if (!walking) {
-                        Client.Say("[MineRouteBlocked " + id);
+                        Client.Say("[" + command + "Blocked " + id);
                     }
                 }
             }
 
             const now = Client.Now();
             if (!acknowledged && ((now - started) >>> 0) >= 3500) {
-                Client.Print("The shard did not start a mining route.");
+                Client.Print("The shard did not start the " + label.toLowerCase() + ".");
                 return;
             }
             if (acknowledged && ((now - lastPulse) >>> 0) >= 4000) {
-                Client.Say("[MineRoutePulse");
+                Client.Say("[" + command + "Pulse");
                 lastPulse = now;
             }
             Client.Wait(100);
@@ -60,4 +64,4 @@
     } finally {
         stopWalking();
     }
-})();
+}

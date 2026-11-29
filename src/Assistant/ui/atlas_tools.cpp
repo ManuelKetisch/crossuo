@@ -30,6 +30,7 @@ namespace
 
 constexpr int IconSize = 24;
 constexpr uint8_t OreLayer = 7;
+constexpr uint8_t WoodLayer = 8;
 constexpr size_t NewPlace = std::numeric_limits<size_t>::max();
 constexpr size_t MaxSearchResults = 500;
 
@@ -857,7 +858,7 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
 
     astr_t tooltip;
     float nearest = float(IconSize * IconSize) / 4;
-    const auto hitTest = [&](const ImVec2 &point, const auto &describe) {
+    const auto hitTest = [&](const ImVec2 &point, const auto &describe, int size = IconSize) {
         if (!hovered)
         {
             return;
@@ -865,6 +866,10 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
         const float dx = point.x - mouse.x;
         const float dy = point.y - mouse.y;
         const float squared = dx * dx + dy * dy;
+        if (squared > float(size * size) / 4)
+        {
+            return;
+        }
         if (squared < nearest)
         {
             nearest = squared;
@@ -882,16 +887,17 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     };
 
     const auto drawMarker = [&](const ImVec2 &point, uint16_t graphic, const astr_t &label,
-                                ImU32 color, float labelSize, const astr_t &icon, uint16_t hue) {
-        const bool drawn = settings.Icons && (DrawImportedIcon(draw, point, icon, IconSize) ||
-            DrawGameArt(draw, point, graphic, IconSize, hue));
+                                ImU32 color, float labelSize, const astr_t &icon, uint16_t hue,
+                                int size = IconSize) {
+        const bool drawn = settings.Icons && (DrawImportedIcon(draw, point, icon, size) ||
+            DrawGameArt(draw, point, graphic, size, hue));
         if (settings.Labels)
         {
             if (!drawn)
             {
                 draw->AddCircleFilled(point, 2, color);
             }
-            DrawText(draw, ImVec2(point.x + IconSize * .5f + 2, point.y - labelSize * .5f),
+            DrawText(draw, ImVec2(point.x + size * .5f + 2, point.y - labelSize * .5f),
                 label, color, labelSize);
         }
     };
@@ -913,22 +919,26 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     const auto minX = std::max(0, std::min({ p1.X, p2.X, p3.X, p4.X }));
     const auto maxX = std::max({ p1.X, p2.X, p3.X, p4.X });
     const auto &markers = Atlas::ServerMarkers(view.Map);
-    std::vector<Atlas::ProjectedOreBank> oreBanks;
-    const auto firstX = static_cast<uint16_t>(std::max(0, minX - Atlas::OreBankSize));
+    std::vector<Atlas::ProjectedResourceBank> oreBanks, woodBanks;
+    constexpr int scanPadding = Atlas::ResourceBankGrid(Atlas::BankResource::Ore).Width;
+    const auto firstX = static_cast<uint16_t>(std::max(0, minX - scanPadding));
     for (auto it = markers.lower_bound({ firstX, 0, 0 });
-         it != markers.end() && it->first.X <= maxX + Atlas::OreBankSize; ++it)
+         it != markers.end() && it->first.X <= maxX + scanPadding; ++it)
     {
         const auto &position = it->first;
         if (!LayerVisible(position.Layer))
         {
             continue;
         }
-        if (position.Layer == OreLayer)
+        if (position.Layer == OreLayer || position.Layer == WoodLayer)
         {
-            const auto center = viewport.Project(Atlas::OreBankCenter(position.X), Atlas::OreBankCenter(position.Y));
+            const bool ore = position.Layer == OreLayer;
+            const auto grid = Atlas::ResourceBankGrid(ore ? Atlas::BankResource::Ore : Atlas::BankResource::Wood);
+            const auto center = viewport.Project(Atlas::ResourceBankCenter(position.X, grid.Width),
+                Atlas::ResourceBankCenter(position.Y, grid.Height));
             if (viewport.Contains(center))
             {
-                oreBanks.push_back({ position.X, position.Y, center.x, center.y, it->second });
+                (ore ? oreBanks : woodBanks).push_back({ position.X, position.Y, center.x, center.y, it->second });
             }
         }
         else
@@ -940,37 +950,49 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
         }
     }
 
-    const auto &oreLayer = Atlas::Layers()[OreLayer];
-    for (const auto &cluster : Atlas::GroupOreBanks(oreBanks, float(IconSize)))
-    {
-        const auto &anchor = oreBanks[cluster.Anchor];
-        const auto &featured = oreBanks[cluster.Featured];
-        const ImVec2 point(anchor.ScreenX, anchor.ScreenY);
-        const bool grouped = cluster.Banks.size() > 1;
-        const auto count = grouped ? std::to_string(cluster.Banks.size()) : astr_t{};
-        const auto label = grouped ? count + " ore banks" : str_from(featured.Label);
-        drawMarker(point, oreLayer.Graphic, label, IM_COL32_WHITE, ImGui::GetFontSize(),
-            grouped ? astr_t{} : Atlas::CategoryIcon(oreLayer.Name), Atlas::OreMarkerHue(featured.Label));
-
-        if (grouped && settings.Icons)
+    const auto drawBanks = [&](const std::vector<Atlas::ProjectedResourceBank> &banks,
+                               Atlas::BankResource resource, uint8_t layerIndex) {
+        const auto &layer = Atlas::Layers()[layerIndex];
+        const bool ore = resource == Atlas::BankResource::Ore;
+        const bool ilshenar = view.Map == 2;
+        // Adjacent wood banks are only 12 pixels apart at the closest zoom.
+        const int size = !ore && view.Scale <= 0.25f ? 12 : IconSize;
+        for (const auto &cluster : Atlas::GroupResourceBanks(banks, resource, float(size), ilshenar))
         {
-            constexpr float badgeScale = 0.75f;
-            const auto textSize = ImGui::CalcTextSize(count.c_str());
-            const ImVec2 corner(point.x + IconSize * .5f, point.y + IconSize * .5f);
-            const ImVec2 start(corner.x - textSize.x * badgeScale - 6, corner.y - textSize.y * badgeScale - 4);
-            draw->AddRectFilled(start, corner, IM_COL32(28, 23, 16, 245), 3.0f);
-            draw->AddRect(start, corner, IM_COL32(222, 185, 103, 230), 3.0f);
-            DrawText(draw, ImVec2(start.x + 3, start.y + 2), count, IM_COL32_WHITE, ImGui::GetFontSize() * badgeScale);
-        }
+            const auto &anchor = banks[cluster.Anchor];
+            const auto &featured = banks[cluster.Featured];
+            const ImVec2 point(anchor.ScreenX, anchor.ScreenY);
+            const bool grouped = cluster.Banks.size() > 1;
+            const auto count = grouped ? std::to_string(cluster.Banks.size()) : astr_t{};
+            const auto label = grouped ? count + (ore ? " ore banks" : " wood banks") : str_from(featured.Label);
+            drawMarker(point, layer.Graphic, label, IM_COL32_WHITE, ImGui::GetFontSize(),
+                grouped ? astr_t{} : Atlas::CategoryIcon(layer.Name), Atlas::ResourceMarkerHue(resource, featured.Label),
+                size);
 
-        hitTest(point, [&]() {
-            if (grouped)
+            if (grouped && settings.Icons)
             {
-                return str_from(Atlas::DescribeOreCluster(cluster, oreBanks));
+                constexpr float badgeScale = 0.75f;
+                const auto textSize = ImGui::CalcTextSize(count.c_str());
+                const ImVec2 corner(point.x + size * .5f, point.y + size * .5f);
+                const ImVec2 start(corner.x - textSize.x * badgeScale - 6, corner.y - textSize.y * badgeScale - 4);
+                draw->AddRectFilled(start, corner, IM_COL32(28, 23, 16, 245), 3.0f);
+                draw->AddRect(start, corner, IM_COL32(222, 185, 103, 230), 3.0f);
+                DrawText(draw, ImVec2(start.x + 3, start.y + 2), count,
+                    IM_COL32_WHITE, ImGui::GetFontSize() * badgeScale);
             }
-            return label + "\nMined at " + Atlas::FormatCoordinates(view.Map, anchor.X, anchor.Y, settings.Sextant);
-        });
-    }
+
+            hitTest(point, [&]() {
+                if (grouped)
+                {
+                    return str_from(Atlas::DescribeResourceCluster(cluster, banks, resource, ilshenar));
+                }
+                return label + (ore ? "\nMined at " : "\nCut at ") +
+                    Atlas::FormatCoordinates(view.Map, anchor.X, anchor.Y, settings.Sextant);
+            }, size);
+        }
+    };
+    drawBanks(oreBanks, Atlas::BankResource::Ore, OreLayer);
+    drawBanks(woodBanks, Atlas::BankResource::Wood, WoodLayer);
 
     for (const auto &place : Atlas::LocalPlaces())
     {
