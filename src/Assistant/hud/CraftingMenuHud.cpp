@@ -8,7 +8,9 @@
 #include "HudTheme.h"
 #include "TextEngine/GameConsole.h"
 #include "asset_GatherResource_js.h"
+#include "asset_MiningRoute_js.h"
 #include "asset_SmeltBackpack_js.h"
+#include "Walker/PathFinder.h"
 #include "../AssistantWindow.h"
 #include "../script/scripthandle.h"
 
@@ -18,6 +20,7 @@ namespace hud {
 namespace {
 
 constexpr const char *GatherScriptPath = "builtin/GatherResource.js";
+constexpr const char *MiningRouteScriptPath = "builtin/MiningRoute.js";
 constexpr const char *SmeltScriptPath = "builtin/SmeltBackpack.js";
 
 void StartGathering(const char *entryPoint)
@@ -52,7 +55,8 @@ void CraftingMenuHud_Draw(bool *open)
             ThemePalette::BurnishedBrass, true, true, true);
 
         const bool smelting = ScriptManager_RunningFile(SmeltScriptPath);
-        const bool running = ScriptManager_RunningFile(GatherScriptPath) || smelting;
+        const bool miningRoute = ScriptManager_RunningFile(MiningRouteScriptPath);
+        const bool running = ScriptManager_RunningFile(GatherScriptPath) || miningRoute || smelting;
         ImGui::BeginDisabled(running || !AssistantWindow_IsAssistantInitialized());
         if (ImGui::Button("Mining", ImVec2(108.0f, 28.0f)))
         {
@@ -62,6 +66,11 @@ void CraftingMenuHud_Draw(bool *open)
         if (ImGui::Button("Lumberjacking", ImVec2(108.0f, 28.0f)))
         {
             StartGathering("\ngatherResource(\"lumberjacking\");\n");
+        }
+        if (ImGui::Button("Mine Route", ImVec2(-FLT_MIN, 28.0f)))
+        {
+            ScriptManager_Get()->RunFile(MiningRouteScriptPath,
+                astr_t(reinterpret_cast<const char *>(MiningRoute_js), MiningRoute_js_size));
         }
         if (ImGui::Button("Smelt Ore", ImVec2(-FLT_MIN, 28.0f)))
         {
@@ -74,6 +83,12 @@ void CraftingMenuHud_Draw(bool *open)
         if (ImGui::Button("Stop", ImVec2(-FLT_MIN, 0.0f)))
         {
             ScriptManager_TerminateFile(GatherScriptPath);
+            if (miningRoute)
+            {
+                ScriptManager_TerminateFile(MiningRouteScriptPath);
+                g_PathFinder.StopAutoWalk();
+                SendConsoleText(L"[StopMineRoute");
+            }
             if (smelting)
             {
                 ScriptManager_TerminateFile(SmeltScriptPath);
