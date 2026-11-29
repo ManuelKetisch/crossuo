@@ -112,6 +112,7 @@ struct AssistantOverlayInputState
     bool WantCaptureMouse = false;
     bool WantCaptureKeyboard = false;
     bool WantTextInput = false;
+    bool ClassicGumpEditing = false;
 };
 
 inline bool AssistantOverlay_AnySurfaceVisible(const AssistantOverlayInputState &state)
@@ -130,9 +131,14 @@ inline bool AssistantOverlay_ShouldCaptureMouse(const AssistantOverlayInputState
     return AssistantOverlay_AnySurfaceVisible(state) && state.WantCaptureMouse;
 }
 
+inline bool AssistantOverlay_ClassicGumpOwnsKeyboard(const AssistantOverlayInputState &state)
+{
+    return state.ClassicGumpEditing && !state.WantTextInput;
+}
+
 inline bool AssistantOverlay_ShouldCaptureKeyboard(const AssistantOverlayInputState &state)
 {
-    if (!AssistantOverlay_AnySurfaceVisible(state))
+    if (!AssistantOverlay_AnySurfaceVisible(state) || AssistantOverlay_ClassicGumpOwnsKeyboard(state))
     {
         return false;
     }

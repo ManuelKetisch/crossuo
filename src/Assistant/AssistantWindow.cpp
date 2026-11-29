@@ -35,7 +35,10 @@
 #include "core/world.h"          // g_World/g_Player (stop self-test gate)
 #include "Globals.h"        // g_GameState, g_Ticks
 #include "../GameWindow.h" // g_GameWindow
+#include "../Managers/GumpManager.h"
 #include "../Managers/MouseManager.h"
+#include "../TextEngine/EntryText.h"
+#include "../TextEngine/GameConsole.h"
 #include "../Config.h"      // g_Config.AssistantEnabled (the Assistant= crossuo.cfg key)
 #if !defined(XUO_EMSC) && (defined(USE_GL3) || defined(USE_GLES2) || defined(XUO_SDL_GPU))
 #define XUO_ASSISTANT_SDL_GPU 1
@@ -55,7 +58,6 @@ static bool s_imguiInitialized = false;
 static bool s_assistantInitialized = false;
 static bool s_visible = false;
 static uint32_t s_sessionStartTicks = 0;
-static bool s_textInputActive = false;
 #if defined(XUO_ASSISTANT_SDL_GPU)
 static bool s_gpuDrawDataReady = false;
 static uint32_t s_gpuPreparedFrames = 0;
@@ -133,6 +135,8 @@ static xuoassist::AssistantOverlayInputState current_overlay_input_state()
     state.WantCaptureMouse = io.WantCaptureMouse;
     state.WantCaptureKeyboard = io.WantCaptureKeyboard;
     state.WantTextInput = io.WantTextInput;
+    state.ClassicGumpEditing = at_game_stage() && g_EntryPointer != nullptr &&
+                               g_EntryPointer != &g_GameConsole && g_GumpManager.GetTextEntryOwner() != nullptr;
     return state;
 }
 
@@ -182,34 +186,14 @@ static bool event_belongs_to_game(const SDL_Event &ev)
     }
 }
 
-// Sole owner of the SDL text-input state while the assistant is initialized,
-// called once per frame from AssistantWindow_DrawOverlay right after ui_newframe
-// (the assistant ImGui backend runs first; its SDL2 backend only touches
-// SDL_Start/StopTextInput on Android, so this has the final say everywhere).
-// Precedence: assistant text field > game console > stop.
-// - io.WantTextInput (an assistant InputText is active): keep text input
-//   started. The game console receives nothing meanwhile: the event pump in
-//   Main.cpp hands SDL_EVENT_TEXT_INPUT to ImGui (AssistantWindow_ProcessEvent
-//   consumes it) whenever the assistant wants text, so nothing is typed twice.
-// - game stage (GS_GAME/GS_GAME_BLOCKED): the game console (CGameScreen::
-//   OnTextInput -> g_EntryPointer->Insert) and text-entry gumps (including
-//   CGumpTextEntryDialog on the blocked screen, via CGumpManager::OnTextInput)
-//   are fed EXCLUSIVELY from SDL_EVENT_TEXT_INPUT events (WispWindow OnWindowProc),
-//   so keep text input started even when the assistant does not want text.
-//   The client never toggles the state itself: SDL leaves it enabled from
-//   video init, and stopping it here whenever an assistant field lost focus is
-//   exactly what muted the game console (no SDL_EVENT_TEXT_INPUT -> cannot talk).
-// - otherwise: stopped.
+// ImGui's SDL3 backend can stop input on the game window when an ImGui field
+// loses focus. Reconcile the actual window state after ImGui finishes its frame
+// so classic gumps and the game console still receive SDL text events.
 static void sync_text_input(bool assistantWantsText, bool gameStage)
 {
-    const bool wantText = assistantWantsText || gameStage;
-    if (wantText == s_textInputActive)
-        return;
-    s_textInputActive = wantText;
-    // SDL3: text input is per-window; the game window owns the console and
-    // the assistant fields draw into its overlay
     SDL_Window *window = g_GameWindow.m_window;
-    if (window == nullptr)
+    const bool wantText = assistantWantsText || gameStage;
+    if (window == nullptr || wantText == SDL_TextInputActive(window))
     {
         return;
     }
@@ -561,6 +545,12 @@ bool AssistantWindow_ProcessEvent(const SDL_Event &ev)
     }
 
     const xuoassist::AssistantOverlayInputState overlayState = current_overlay_input_state();
+    const bool keyboardEvent = ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP ||
+                               ev.type == SDL_EVENT_TEXT_INPUT || ev.type == SDL_EVENT_TEXT_EDITING;
+    if (keyboardEvent && xuoassist::AssistantOverlay_ClassicGumpOwnsKeyboard(overlayState))
+    {
+        return false;
+    }
 
     // The capture field of the hotkeys form ("listening"): it must see the
     // next raw key/wheel/mouse event even when the game would. Gated on
@@ -700,12 +690,6 @@ void AssistantWindow_Shutdown()
     if (!s_imguiInitialized && !s_assistantInitialized)
         return;
 
-    // leaving the game stage: restore the state the client shipped with (text
-    // input enabled from SDL video init) instead of stopping it - the main-menu
-    // stage still types through SDL_EVENT_TEXT_INPUT (login/account fields and, on
-    // embedded-launcher builds, the launcher's ImGui text fields)
-    sync_text_input(true, false);
-
     if (s_assistantInitialized)
     {
         // flush pending edits + uninstall the UI events consumer while the ImGui
@@ -780,6 +764,8 @@ void AssistantWindow_Shutdown()
     }
     s_assistantInitialized = false;
     s_visible = false;
+    // Login and character creation also use SDL text events.
+    sync_text_input(true, false);
     // the game draws its own software cursor and the ImGui SDL2 backend toggles
     // the process cursor on mouse focus changes: make sure it stays hidden
     SDL_HideCursor();

@@ -245,6 +245,15 @@ void TestOverlayInputAndCursorPolicy()
     EXPECT_TRUE(AssistantOverlay_ShouldCaptureMouse(shellOpen));
     EXPECT_TRUE(AssistantOverlay_ShouldCaptureKeyboard(shellOpen));
 
+    auto classicField = shellOpen;
+    classicField.ClassicGumpEditing = true;
+    EXPECT_TRUE(AssistantOverlay_ClassicGumpOwnsKeyboard(classicField));
+    EXPECT_TRUE(!AssistantOverlay_ShouldCaptureKeyboard(classicField));
+
+    classicField.WantTextInput = true;
+    EXPECT_TRUE(!AssistantOverlay_ClassicGumpOwnsKeyboard(classicField));
+    EXPECT_TRUE(AssistantOverlay_ShouldCaptureKeyboard(classicField));
+
     // Modern HUD active with Assistant disabled/closed: hovering shows OS cursor & captures mouse,
     // without stealing keyboard focus from game chat unless WantTextInput is active.
     AssistantOverlayInputState modernHudHovered{};
