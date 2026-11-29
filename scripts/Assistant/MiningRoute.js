@@ -25,7 +25,8 @@
         while (Client.Connected() && !Player.Dead() && Player.Map() === map) {
             for (const entry of Journal.GetEntriesAfter(marker, "sys|my")) {
                 marker = entry.Sequence();
-                const text = entry.Text();
+                // Unicode system packets can leave their terminator in the Assist journal.
+                const text = entry.Text().replace(/[\0\s]+$/, "");
                 if (text.startsWith("Mining route stopped.")) {
                     return;
                 }
