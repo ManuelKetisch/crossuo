@@ -132,6 +132,41 @@ bool CompanionHud_ApplyPacket(
     return true;
 }
 
+bool CompanionHud_EncodeOrder(
+    const CompanionHudState &state,
+    CompanionOrder order,
+    std::vector<uint8_t> &outPayload)
+{
+    outPayload.clear();
+    if (state.Companions.size() > kMaxTrackedCompanions ||
+        static_cast<uint8_t>(order) > static_cast<uint8_t>(CompanionOrder::Release))
+    {
+        return false;
+    }
+    outPayload.push_back(static_cast<uint8_t>(order));
+    outPayload.push_back(0);
+    for (const auto &entry : state.Companions)
+    {
+        if (entry.Selected)
+        {
+            const size_t offset = outPayload.size();
+            outPayload.resize(offset + sizeof(uint32_t));
+            ModernProtocol::WriteU32BE(outPayload.data() + offset, entry.PetSerial);
+            ++outPayload[1];
+        }
+    }
+
+    const auto count = outPayload[1];
+    if (count == 0 ||
+        ((order == CompanionOrder::Transfer || order == CompanionOrder::Rename ||
+          order == CompanionOrder::Release) && count != 1))
+    {
+        outPayload.clear();
+        return false;
+    }
+    return true;
+}
+
 void CompanionHud_ClearState(CompanionHudState &state)
 {
     state.Companions.clear();
@@ -219,6 +254,8 @@ bool CompanionHud_IsRoleUnlocked(uint8_t roleState)
 namespace {
 
 constexpr uint32_t kDirectiveCommandCooldownMs = 180u;
+constexpr float kCardContentWidth = 264.0f;
+constexpr float kCardPaddingX = 8.0f;
 
 CompanionHudState s_CompanionState;
 bool s_WasNegotiated = false;
@@ -259,6 +296,13 @@ void HandleProtocolCapsChanged(const ModernProtocol::CapsChangeInfo &info)
         (info.EnabledCapFlags & ModernProtocol::Cap_PetDirective) == 0ULL)
     {
         CompanionHud_ClearState(s_CompanionState);
+    }
+    else if ((info.EnabledCapFlags & ModernProtocol::Cap_CompanionOrders) == 0ULL)
+    {
+        for (auto &entry : s_CompanionState.Companions)
+        {
+            entry.Selected = false;
+        }
     }
 }
 
@@ -304,7 +348,82 @@ bool TrySendDirectiveCommand(
     return false;
 }
 
-void DrawCompanionCard(const CompanionEntry &entry)
+void SendCompanionOrder(CompanionOrder order)
+{
+    std::vector<uint8_t> payload;
+    if (CompanionHud_EncodeOrder(s_CompanionState, order, payload))
+    {
+        ModernProtocol::SendFrame(ModernProtocol::Op_CompanionOrders, payload.data(), payload.size());
+    }
+}
+
+void DrawCompanionOrders()
+{
+    const auto selected = std::count_if(
+        s_CompanionState.Companions.begin(),
+        s_CompanionState.Companions.end(),
+        [](const CompanionEntry &entry) { return entry.Selected; });
+    constexpr const char *labels[] = {"Kill", "Follow", "Guard", "Stay", "Stop", "More"};
+    constexpr CompanionOrder orders[] = {
+        CompanionOrder::Kill, CompanionOrder::Follow, CompanionOrder::Guard,
+        CompanionOrder::Stay, CompanionOrder::Stop
+    };
+    constexpr float gap = 4.0f;
+    constexpr float width = (kCardContentWidth + 2.0f * kCardPaddingX - 5.0f * gap) / 6.0f;
+    for (size_t i = 0; i < 6; ++i)
+    {
+        if (i != 0)
+        {
+            ImGui::SameLine(0.0f, gap);
+        }
+        ImGui::BeginDisabled(selected == 0);
+        const ImVec2 min = ImGui::GetCursorScreenPos();
+        const bool clicked = ImGui::InvisibleButton(labels[i], ImVec2(width, 23.0f));
+        const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+        DrawOrnateTab(
+            ImGui::GetWindowDrawList(), min, ImVec2(min.x + width, min.y + 23.0f), labels[i],
+            false, hovered && selected != 0,
+            selected != 0 ? ThemePalette::FiligreeGold : ThemePalette::AgedBronzeDim);
+        ImGui::EndDisabled();
+
+        if (hovered && selected == 0)
+        {
+            ImGui::SetTooltip("Click a companion to select it.");
+        }
+        else if (clicked && i < 5)
+        {
+            SendCompanionOrder(orders[i]);
+        }
+        else if (clicked)
+        {
+            ImGui::OpenPopup("Companion orders");
+        }
+    }
+
+    if (ImGui::BeginPopup("Companion orders"))
+    {
+        ImGui::TextDisabled("%d selected", static_cast<int>(selected));
+        const auto menuItem = [selected](const char *label, CompanionOrder order, bool single = false) {
+            if (ImGui::MenuItem(label, nullptr, false, single ? selected == 1 : selected > 0))
+            {
+                SendCompanionOrder(order);
+            }
+        };
+        menuItem("Follow Me", CompanionOrder::FollowMe);
+        menuItem("Come", CompanionOrder::Come);
+        menuItem("Drop", CompanionOrder::Drop);
+        menuItem("Add Friend", CompanionOrder::Friend);
+        menuItem("Remove Friend", CompanionOrder::Unfriend);
+        ImGui::Separator();
+        ImGui::TextDisabled("One companion");
+        menuItem("Transfer", CompanionOrder::Transfer, true);
+        menuItem("Rename", CompanionOrder::Rename, true);
+        menuItem("Release", CompanionOrder::Release, true);
+        ImGui::EndPopup();
+    }
+}
+
+void DrawCompanionCard(CompanionEntry &entry, bool ordersEnabled)
 {
     ImGui::PushID(static_cast<int>(entry.PetSerial));
 
@@ -332,8 +451,8 @@ void DrawCompanionCard(const CompanionEntry &entry)
         dl->ChannelsSetCurrent(1);
     }
 
-    const float cardWidth = 264.0f;
-    const float cardPadX = 8.0f;
+    const float cardWidth = kCardContentWidth;
+    const float cardPadX = kCardPaddingX;
     const float cardPadY = 6.0f;
     const ImVec2 outerOrigin = ImGui::GetCursorScreenPos();
 
@@ -415,6 +534,22 @@ void DrawCompanionCard(const CompanionEntry &entry)
     const float maxNameWidth = std::max(44.0f, cardWidth - medOffset - roleBadgeSz.x - headerGap);
     const ImVec2 headerMin = ImGui::GetCursorScreenPos();
     const float headerMidY = headerMin.y + lineH * 0.5f;
+    const auto selectionArea = [&](const char *id, float height) {
+        if (!ordersEnabled)
+        {
+            ImGui::Dummy(ImVec2(cardWidth, height));
+            return;
+        }
+        if (ImGui::InvisibleButton(id, ImVec2(cardWidth, height)))
+        {
+            entry.Selected = !entry.Selected;
+        }
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(entry.Selected ? "Click to deselect" : "Click to select");
+        }
+    };
+    selectionArea("##select-name", lineH + 3.0f);
 
     if (dl != nullptr)
     {
@@ -423,8 +558,8 @@ void DrawCompanionCard(const CompanionEntry &entry)
             ImVec2(headerMin.x + 6.5f, headerMidY),
             6.0f,
             crestCol,
-            ThemePalette::FiligreeGold,
-            false);
+            entry.Selected ? ThemePalette::HighlightGild : ThemePalette::FiligreeGold,
+            entry.Selected);
 
         const float nameY = std::floor(headerMidY - ImGui::GetTextLineHeight() * 0.5f);
         dl->PushClipRect(
@@ -432,7 +567,10 @@ void DrawCompanionCard(const CompanionEntry &entry)
             ImVec2(headerMin.x + medOffset + maxNameWidth, headerMin.y + lineH + 2.0f),
             true);
         dl->AddText(ImVec2(headerMin.x + medOffset + 1.0f, nameY + 1.0f), ThemePalette::TextShadow, nameBuf);
-        dl->AddText(ImVec2(headerMin.x + medOffset, nameY), ThemePalette::IvoryTitle, nameBuf);
+        dl->AddText(
+            ImVec2(headerMin.x + medOffset, nameY),
+            entry.Selected ? ThemePalette::HighlightGild : ThemePalette::IvoryTitle,
+            nameBuf);
         dl->PopClipRect();
 
         const float roleX = headerMin.x + cardWidth - roleBadgeSz.x;
@@ -446,7 +584,6 @@ void DrawCompanionCard(const CompanionEntry &entry)
             6.0f,
             1.5f);
     }
-    ImGui::Dummy(ImVec2(cardWidth, lineH + 3.0f));
     const float bannerBotY = ImGui::GetCursorScreenPos().y;
 
     // Sculpted companion health bar
@@ -456,7 +593,7 @@ void DrawCompanionCard(const CompanionEntry &entry)
     {
         DrawOrnateBar(dl, barMin, barMax, hpFrac, fillBottom, fillTop, ThemePalette::BurnishedBrass, hpLabel, true, true);
     }
-    ImGui::Dummy(ImVec2(cardWidth, 18.0f));
+    selectionArea("##select-vitals", 18.0f);
 
     // Compact beveled directive selector tabs: Agg | Def | Pas | Dodge | Taunt
     const float buttonGap = 4.0f;
@@ -513,14 +650,18 @@ void DrawCompanionCard(const CompanionEntry &entry)
     if (dl != nullptr)
     {
         dl->ChannelsSetCurrent(0);
-        const ImU32 cardAccent = roleUnlocked ? ThemePalette::FiligreeGold : ThemePalette::BurnishedBrass;
+        const ImU32 cardAccent = entry.Selected ? ThemePalette::HighlightGild :
+            (roleUnlocked ? ThemePalette::FiligreeGold : ThemePalette::BurnishedBrass);
         DrawOrnatePanel(dl, outerOrigin, cardMax, cardAccent, 4.0f, false, false, false);
         DrawOrnateHeaderBanner(
             dl,
             ImVec2(outerOrigin.x + 2.0f, outerOrigin.y + 2.0f),
             ImVec2(cardMax.x - 2.0f, std::min(cardMax.y - 2.0f, bannerBotY)),
-            roleUnlocked ? ThemePalette::BurnishedBrass : ThemePalette::AgedBronzeDim);
-        dl->AddRect(outerOrigin, cardMax, BlendColor(ThemePalette::BurnishedBrass, cardAccent, 0.45f), 4.0f, 1.3f);
+            entry.Selected ? ThemePalette::FiligreeGold :
+                (roleUnlocked ? ThemePalette::BurnishedBrass : ThemePalette::AgedBronzeDim));
+        dl->AddRect(
+            outerOrigin, cardMax, BlendColor(ThemePalette::BurnishedBrass, cardAccent, 0.65f),
+            4.0f, entry.Selected ? 2.0f : 1.3f);
         DrawCornerFiligree(dl, outerOrigin, cardMax, ThemePalette::FiligreeGold, ThemePalette::WroughtIron, 8.0f, false);
         dl->ChannelsMerge();
     }
@@ -627,9 +768,14 @@ void CompanionHud_Draw()
             true,
             true,
             true);
-        for (size_t i = 0; i < s_CompanionState.Companions.size(); ++i)
+        const bool ordersEnabled = ModernProtocol::HasCap(ModernProtocol::Cap_CompanionOrders);
+        if (ordersEnabled)
         {
-            DrawCompanionCard(s_CompanionState.Companions[i]);
+            DrawCompanionOrders();
+        }
+        for (auto &entry : s_CompanionState.Companions)
+        {
+            DrawCompanionCard(entry, ordersEnabled);
         }
     }
     ImGui::End();

@@ -30,6 +30,23 @@ static constexpr uint8_t kPetRoleLocked = 0xFFu;
 
 static constexpr size_t kMaxTrackedCompanions = 16u;
 
+enum class CompanionOrder : uint8_t
+{
+    Kill = 0,
+    Follow = 1,
+    FollowMe = 2,
+    Guard = 3,
+    Stay = 4,
+    Stop = 5,
+    Come = 6,
+    Drop = 7,
+    Friend = 8,
+    Unfriend = 9,
+    Transfer = 10,
+    Rename = 11,
+    Release = 12
+};
+
 struct PetDirectivePacket
 {
     uint32_t PetSerial = 0u;
@@ -45,6 +62,7 @@ struct CompanionEntry
     uint32_t TargetSerial = 0u;
     uint8_t RoleState = kPetRoleLocked;
     uint32_t LastSyncTicks = 0u;
+    bool Selected = false;
 };
 
 struct CompanionHudState
@@ -70,6 +88,11 @@ bool CompanionHud_ApplyPacket(
     CompanionHudState &state,
     const PetDirectivePacket &packet,
     uint32_t nowTicks);
+
+bool CompanionHud_EncodeOrder(
+    const CompanionHudState &state,
+    CompanionOrder order,
+    std::vector<uint8_t> &outPayload);
 
 void CompanionHud_ClearState(CompanionHudState &state);
 

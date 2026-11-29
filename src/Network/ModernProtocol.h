@@ -41,6 +41,7 @@ static constexpr uint8_t Op_InstanceStatus = 0x0Au;
 static constexpr uint8_t Op_InventorySync = 0x0Bu;
 static constexpr uint8_t Op_Atlas = 0x0Cu;
 static constexpr uint8_t Op_AtlasParty = 0x0Du;
+static constexpr uint8_t Op_CompanionOrders = 0x0Eu;
 
 // Negotiated capability bitmask (ADR-002 §3.2)
 static constexpr uint64_t Cap_CastBar = 1ULL << 0;
@@ -56,8 +57,9 @@ static constexpr uint64_t Cap_SilentInventorySync = 1ULL << 9;
 
 static constexpr uint64_t Cap_Atlas = 1ULL << 10;
 static constexpr uint64_t Cap_AtlasFeatures = 1ULL << 11;
+static constexpr uint64_t Cap_CompanionOrders = 1ULL << 12;
 
-static constexpr uint64_t Cap_KnownMask = (Cap_AtlasFeatures << 1) - 1;
+static constexpr uint64_t Cap_KnownMask = (Cap_CompanionOrders << 1) - 1;
 static constexpr uint64_t Cap_ClientDefaultMask = Cap_KnownMask & ~Cap_DynamicViewRange;
 static constexpr uint64_t Cap_ClientDynamicMask = Cap_KnownMask;
 
