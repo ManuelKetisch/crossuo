@@ -6,6 +6,10 @@
 
 #if defined(XUO_ASSISTANT)
 
+#include <common/fs.h>
+
+struct TextFileWriter;
+
 typedef void (*ModernHudDrawFn)();
 
 // True when opt-in Modern HUD is enabled via modernconfig (independent of
@@ -26,6 +30,10 @@ void ModernHud_UnregisterPanel(const char *id);
 // Called once per ImGui frame from AssistantWindow_DrawOverlay when active.
 void ModernHud_Draw();
 void ModernHud_OpenCraftingMenu();
+
+void ModernHud_LoadDesktopWindows(const fs_path &path);
+void ModernHud_SaveDesktopWindows(TextFileWriter &writer);
+void ModernHud_TrackDesktopWindows();
 
 // Called during AssistantWindow_Shutdown to reset transient UI state.
 void ModernHud_Shutdown();

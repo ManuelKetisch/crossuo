@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <external/gfx/imgui/imgui.h>
+#include <xuocore/text_parser.h>
 
 #include "core/modernconfig.h"
 #include "core/world.h"
@@ -25,7 +26,9 @@
 #include "hud/ItemTooltipHud.h"
 #include "hud/ModernSettingsHud.h"
 #include "hud/StashTabsHud.h"
+#include "managers/assmap.h"
 #include "script/scriptstate.h"
+#include "ui/mapwindow.h"
 #include "CrossUO.h"
 #include "Globals.h"
 #include "GameObjects/GameCharacter.h"
@@ -35,6 +38,7 @@
 #include "TextEngine/CombatTextManager.h"
 #include "TextEngine/EntryText.h"
 #include "TextEngine/GameConsole.h"
+#include "Utility/TextFileWriter.h"
 
 namespace {
 
@@ -47,6 +51,24 @@ struct RegisteredPanel
 std::vector<RegisteredPanel> s_Panels;
 bool s_SettingsDrawerOpen = false;
 bool s_CraftingMenuOpen = false;
+
+enum DesktopWindow
+{
+    DesktopAtlas = 1 << 0,
+    DesktopInventory = 1 << 1,
+    DesktopCrafting = 1 << 2,
+    DesktopModernSettings = 1 << 3
+};
+
+int OpenDesktopWindows()
+{
+    return (xuoassist::g_AssistantMapOpen ? DesktopAtlas : 0) |
+           (xuoassist::hud::GridInventoryHud_IsOpen() ? DesktopInventory : 0) |
+           (s_CraftingMenuOpen ? DesktopCrafting : 0) |
+           (s_SettingsDrawerOpen ? DesktopModernSettings : 0);
+}
+
+int s_ObservedDesktopWindows = 0;
 
 void DrawModernQuickToolbar()
 {
@@ -296,6 +318,46 @@ void ModernHud_OpenCraftingMenu()
     else
     {
         g_Game.CreateTextMessage(TT_SYSTEM, 0, 3, 0, "Enable the Modern HUD to open Crafting.");
+    }
+}
+
+void ModernHud_LoadDesktopWindows(const fs_path &path)
+{
+    int windows = 0;
+    if (fs_path_exists(path))
+    {
+        TextFileParser file(path, "=", "#;", "");
+        while (!file.IsEOF())
+        {
+            const auto tokens = file.ReadTokens();
+            if (tokens.size() == 2 && tokens[0] == "OpenAssistantWindows")
+            {
+                windows = str_to_int(tokens[1]);
+                break;
+            }
+        }
+    }
+
+    xuoassist::g_AssistantMapOpen = (windows & DesktopAtlas) != 0 || xuoassist::g_MapSettings.ShowOnLogin;
+    xuoassist::hud::GridInventoryHud_SetOpen((windows & DesktopInventory) != 0);
+    s_CraftingMenuOpen = (windows & DesktopCrafting) != 0;
+    s_SettingsDrawerOpen = (windows & DesktopModernSettings) != 0;
+    s_ObservedDesktopWindows = OpenDesktopWindows();
+}
+
+void ModernHud_SaveDesktopWindows(TextFileWriter &writer)
+{
+    writer.WriteRaw("[assistant_windows]");
+    writer.WriteInt("OpenAssistantWindows", OpenDesktopWindows());
+}
+
+void ModernHud_TrackDesktopWindows()
+{
+    const int windows = OpenDesktopWindows();
+    if (windows != s_ObservedDesktopWindows)
+    {
+        s_ObservedDesktopWindows = windows;
+        g_Game.RequestDesktopSave();
     }
 }
 

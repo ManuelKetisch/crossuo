@@ -649,6 +649,7 @@ void AssistantWindow_DrawOverlay()
     // the asset viewer submits its window into this same ImGui frame, after
     // the assistant shell (its own top-level window; a no-op while hidden)
     AssetViewer_Draw();
+    ModernHud_TrackDesktopWindows();
     // Cursor policy, taken once every ImGui surface of this frame is submitted.
     // The client hides the OS cursor and draws its own UO software cursor
     // inside the game window, so over the game world that cursor is the

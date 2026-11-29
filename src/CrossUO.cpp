@@ -14,6 +14,7 @@
 #include "SDL_wrapper.h"
 #if defined(XUO_ASSISTANT)
 #include "AssistantWindow.h"
+#include "Assistant/ModernHudHost.h"
 #include "AssetViewer.h" // AssetViewer_Shutdown (viewer texture pixels)
 #include <core/inventoryagent.h> // item cursor coordination
 #include <core/potionhands.h>
@@ -1466,6 +1467,9 @@ void CGame::LoadLocalConfig(int serial, const astr_t& characterName)
     g_Ticks = static_cast<uint32_t>(SDL_GetTicks());
     g_GumpManager.Load(desktopFile);
     g_CustomHousesManager.Load(desktopFile);
+#if defined(XUO_ASSISTANT)
+    ModernHud_LoadDesktopWindows(desktopFile);
+#endif
     g_Ticks = static_cast<uint32_t>(SDL_GetTicks());
     g_CheckContainerStackTimer = g_Ticks + 30000;
 
@@ -1547,6 +1551,9 @@ void CGame::SaveLocalConfig(int serial)
             g_MacroManager.Save(writer);
             g_GumpManager.Save(writer);
             g_CustomHousesManager.Save(writer);
+#if defined(XUO_ASSISTANT)
+            ModernHud_SaveDesktopWindows(writer);
+#endif
             writer.Close();
             wrote = true;
         }
@@ -1581,6 +1588,9 @@ void CGame::SaveLocalConfig(int serial)
             g_MacroManager.Save(writer);
             g_GumpManager.Save(writer);
             g_CustomHousesManager.Save(writer);
+#if defined(XUO_ASSISTANT)
+            ModernHud_SaveDesktopWindows(writer);
+#endif
             wrote = true;
         }
     }
