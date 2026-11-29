@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <utility>
 
 namespace Atlas
@@ -20,35 +21,140 @@ int ShopSignShear(uint16_t graphic)
     }
     return 0;
 }
+
+// In mining progression order. Mixed clusters show the highest known tier.
+constexpr std::pair<const wchar_t *, uint16_t> OreColors[] = {
+    { L"Dull Copper", 0x973 }, { L"Shadow Iron", 0x966 }, { L"Copper", 0x96D },
+    { L"Bronze", 0x972 }, { L"Gold", 0x8A5 }, { L"Agapite", 0x979 },
+    { L"Verite", 0x89F }, { L"Valorite", 0x8AB }, { L"Blaze", 0x489 },
+    { L"Ice", 0x480 }, { L"Toxic", 0x5F1 }, { L"Electrum", 0x4A4 },
+    { L"Platinum", 0x482 },
+};
+
+size_t OreTier(const std::wstring &label)
+{
+    constexpr wchar_t prefix[] = L"Excelsior ";
+    constexpr size_t prefixLength = sizeof(prefix) / sizeof(wchar_t) - 1;
+    const size_t start = label.compare(0, prefixLength, prefix) == 0 ? prefixLength : 0;
+    const auto ore = label.find(L" ore", start);
+    if (ore != std::wstring::npos)
+    {
+        size_t tier = 0;
+        for (const auto &entry : OreColors)
+        {
+            ++tier;
+            if (label.compare(start, ore - start, entry.first) == 0)
+            {
+                return tier;
+            }
+        }
+    }
+    return 0;
+}
+
+int DiscoveryQuality(const std::wstring &label)
+{
+    if (label.find(L" (harvested)") != std::wstring::npos)
+    {
+        return 0;
+    }
+    return label.find(L" (unidentified metal)") != std::wstring::npos ? 1 : 2;
+}
 }
 
 uint16_t OreMarkerHue(const std::wstring &label)
 {
-    constexpr wchar_t excelsiorPrefix[] = L"Excelsior ";
-    constexpr size_t prefixLength = sizeof(excelsiorPrefix) / sizeof(wchar_t) - 1;
-    const size_t start = label.compare(0, prefixLength, excelsiorPrefix) == 0 ? prefixLength : 0;
-    const auto ore = label.find(L" ore", start);
-    if (ore == std::wstring::npos)
-    {
-        return 0;
-    }
+    const auto tier = OreTier(label);
+    return tier > 0 ? OreColors[tier - 1].second : 0;
+}
 
-    // Match the hues used by the inventory ore sprites, including exotic veins.
-    static constexpr std::pair<const wchar_t *, uint16_t> hues[] = {
-        { L"Dull Copper", 0x973 }, { L"Shadow Iron", 0x966 }, { L"Copper", 0x96D },
-        { L"Bronze", 0x972 }, { L"Gold", 0x8A5 }, { L"Agapite", 0x979 },
-        { L"Verite", 0x89F }, { L"Valorite", 0x8AB }, { L"Blaze", 0x489 },
-        { L"Ice", 0x480 }, { L"Toxic", 0x5F1 }, { L"Electrum", 0x4A4 },
-        { L"Platinum", 0x482 },
-    };
-    for (const auto &entry : hues)
+std::vector<OreCluster> GroupOreBanks(const std::vector<ProjectedOreBank> &banks, float iconSize)
+{
+    using Cell = std::pair<int, int>;
+    std::map<Cell, size_t> uniqueBanks;
+    for (size_t i = 0; i < banks.size(); ++i)
     {
-        if (label.compare(start, ore - start, entry.first) == 0)
+        const auto &bank = banks[i];
+        const auto entry = uniqueBanks.emplace(Cell{ bank.X / OreBankSize, bank.Y / OreBankSize }, i);
+        if (!entry.second)
         {
-            return entry.second;
+            const auto &previous = banks[entry.first->second].Label;
+            if (std::make_pair(DiscoveryQuality(bank.Label), OreTier(bank.Label)) >
+                std::make_pair(DiscoveryQuality(previous), OreTier(previous)))
+            {
+                entry.first->second = i;
+            }
         }
     }
-    return 0;
+
+    std::vector<OreCluster> clusters;
+    clusters.reserve(uniqueBanks.size());
+    std::map<Cell, size_t> anchors;
+    for (const auto &entry : uniqueBanks)
+    {
+        const size_t index = entry.second;
+        const auto &bank = banks[index];
+        const Cell cell{ int(std::floor(bank.ScreenX / iconSize)), int(std::floor(bank.ScreenY / iconSize)) };
+        size_t nearest = clusters.size();
+        float nearestDistance = 2 * iconSize * iconSize;
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                const auto found = anchors.find({ cell.first + dx, cell.second + dy });
+                if (found == anchors.end())
+                {
+                    continue;
+                }
+                const auto &anchor = banks[clusters[found->second].Anchor];
+                const float x = std::abs(bank.ScreenX - anchor.ScreenX);
+                const float y = std::abs(bank.ScreenY - anchor.ScreenY);
+                const float distance = x * x + y * y;
+                if (x < iconSize && y < iconSize &&
+                    (distance < nearestDistance || (distance == nearestDistance && found->second < nearest)))
+                {
+                    nearest = found->second;
+                    nearestDistance = distance;
+                }
+            }
+        }
+
+        if (nearest == clusters.size())
+        {
+            anchors.emplace(cell, nearest);
+            clusters.push_back({ index, index, { index } });
+            continue;
+        }
+
+        auto &cluster = clusters[nearest];
+        cluster.Banks.push_back(index);
+        if (OreTier(bank.Label) > OreTier(banks[cluster.Featured].Label))
+        {
+            cluster.Featured = index;
+        }
+    }
+    return clusters;
+}
+
+std::wstring DescribeOreCluster(const OreCluster &cluster, const std::vector<ProjectedOreBank> &banks)
+{
+    std::map<std::wstring, size_t> counts;
+    for (const size_t index : cluster.Banks)
+    {
+        ++counts[banks[index].Label];
+    }
+
+    std::vector<std::pair<std::wstring, size_t>> byTier(counts.begin(), counts.end());
+    std::stable_sort(byTier.begin(), byTier.end(), [](const auto &a, const auto &b) {
+        return OreTier(a.first) > OreTier(b.first);
+    });
+    std::wstring text = std::to_wstring(cluster.Banks.size()) + L" ore banks";
+    for (const auto &entry : byTier)
+    {
+        text += L"\n" + std::to_wstring(entry.second) + L" x ";
+        text += entry.first;
+    }
+    return text;
 }
 
 bool FitMarkerArt(

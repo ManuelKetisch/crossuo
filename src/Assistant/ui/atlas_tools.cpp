@@ -29,6 +29,7 @@ namespace
 {
 
 constexpr int IconSize = 24;
+constexpr uint8_t OreLayer = 7;
 constexpr size_t NewPlace = std::numeric_limits<size_t>::max();
 constexpr size_t MaxSearchResults = 500;
 
@@ -856,13 +857,32 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
 
     astr_t tooltip;
     float nearest = float(IconSize * IconSize) / 4;
-    const auto placeAt = [&](int x, int y, uint16_t graphic, const astr_t &label,
-                             ImU32 color, float labelSize, const astr_t &icon = {}, uint16_t hue = 0) {
-        const auto point = viewport.Project(x, y);
-        if (!viewport.Contains(point))
+    const auto hitTest = [&](const ImVec2 &point, const auto &describe) {
+        if (!hovered)
         {
             return;
         }
+        const float dx = point.x - mouse.x;
+        const float dy = point.y - mouse.y;
+        const float squared = dx * dx + dy * dy;
+        if (squared < nearest)
+        {
+            nearest = squared;
+            tooltip = describe();
+        }
+        else if (squared == nearest && tooltip.size() < 120)
+        {
+            const auto label = describe();
+            if (tooltip.find(label) == astr_t::npos)
+            {
+                if (!tooltip.empty()) tooltip += " / ";
+                tooltip += label;
+            }
+        }
+    };
+
+    const auto drawMarker = [&](const ImVec2 &point, uint16_t graphic, const astr_t &label,
+                                ImU32 color, float labelSize, const astr_t &icon, uint16_t hue) {
         const bool drawn = settings.Icons && (DrawImportedIcon(draw, point, icon, IconSize) ||
             DrawGameArt(draw, point, graphic, IconSize, hue));
         if (settings.Labels)
@@ -874,21 +894,15 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
             DrawText(draw, ImVec2(point.x + IconSize * .5f + 2, point.y - labelSize * .5f),
                 label, color, labelSize);
         }
-        if (hovered)
+    };
+
+    const auto placeAt = [&](int x, int y, uint16_t graphic, const astr_t &label,
+                             ImU32 color, float labelSize, const astr_t &icon = {}, uint16_t hue = 0) {
+        const auto point = viewport.Project(x, y);
+        if (viewport.Contains(point))
         {
-            const float dx = point.x - mouse.x;
-            const float dy = point.y - mouse.y;
-            const float squared = dx * dx + dy * dy;
-            if (squared < nearest)
-            {
-                nearest = squared;
-                tooltip = label;
-            }
-            else if (squared == nearest && tooltip.find(label) == astr_t::npos && tooltip.size() < 120)
-            {
-                if (!tooltip.empty()) tooltip += " / ";
-                tooltip += label;
-            }
+            drawMarker(point, graphic, label, color, labelSize, icon, hue);
+            hitTest(point, [&]() -> const astr_t & { return label; });
         }
     };
 
@@ -899,12 +913,25 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     const auto minX = std::max(0, std::min({ p1.X, p2.X, p3.X, p4.X }));
     const auto maxX = std::max({ p1.X, p2.X, p3.X, p4.X });
     const auto &markers = Atlas::ServerMarkers(view.Map);
-    for (auto it = markers.lower_bound({ static_cast<uint16_t>(minX), 0, 0 });
-         it != markers.end() && it->first.X <= maxX; ++it)
+    std::vector<Atlas::ProjectedOreBank> oreBanks;
+    const auto firstX = static_cast<uint16_t>(std::max(0, minX - Atlas::OreBankSize));
+    for (auto it = markers.lower_bound({ firstX, 0, 0 });
+         it != markers.end() && it->first.X <= maxX + Atlas::OreBankSize; ++it)
     {
         const auto &position = it->first;
-        if (LayerVisible(position.Layer) &&
-            viewport.Contains(viewport.Project(position.X, position.Y)))
+        if (!LayerVisible(position.Layer))
+        {
+            continue;
+        }
+        if (position.Layer == OreLayer)
+        {
+            const auto center = viewport.Project(Atlas::OreBankCenter(position.X), Atlas::OreBankCenter(position.Y));
+            if (viewport.Contains(center))
+            {
+                oreBanks.push_back({ position.X, position.Y, center.x, center.y, it->second });
+            }
+        }
+        else
         {
             placeAt(position.X, position.Y, Atlas::MarkerGraphic(position.Layer, it->second),
                 str_from(it->second), IM_COL32_WHITE, ImGui::GetFontSize(),
@@ -912,6 +939,39 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
                 Atlas::MarkerHue(position.Layer, it->second));
         }
     }
+
+    const auto &oreLayer = Atlas::Layers()[OreLayer];
+    for (const auto &cluster : Atlas::GroupOreBanks(oreBanks, float(IconSize)))
+    {
+        const auto &anchor = oreBanks[cluster.Anchor];
+        const auto &featured = oreBanks[cluster.Featured];
+        const ImVec2 point(anchor.ScreenX, anchor.ScreenY);
+        const bool grouped = cluster.Banks.size() > 1;
+        const auto count = grouped ? std::to_string(cluster.Banks.size()) : astr_t{};
+        const auto label = grouped ? count + " ore banks" : str_from(featured.Label);
+        drawMarker(point, oreLayer.Graphic, label, IM_COL32_WHITE, ImGui::GetFontSize(),
+            grouped ? astr_t{} : Atlas::CategoryIcon(oreLayer.Name), Atlas::OreMarkerHue(featured.Label));
+
+        if (grouped && settings.Icons)
+        {
+            constexpr float badgeScale = 0.75f;
+            const auto textSize = ImGui::CalcTextSize(count.c_str());
+            const ImVec2 corner(point.x + IconSize * .5f, point.y + IconSize * .5f);
+            const ImVec2 start(corner.x - textSize.x * badgeScale - 6, corner.y - textSize.y * badgeScale - 4);
+            draw->AddRectFilled(start, corner, IM_COL32(28, 23, 16, 245), 3.0f);
+            draw->AddRect(start, corner, IM_COL32(222, 185, 103, 230), 3.0f);
+            DrawText(draw, ImVec2(start.x + 3, start.y + 2), count, IM_COL32_WHITE, ImGui::GetFontSize() * badgeScale);
+        }
+
+        hitTest(point, [&]() {
+            if (grouped)
+            {
+                return str_from(Atlas::DescribeOreCluster(cluster, oreBanks));
+            }
+            return label + "\nMined at " + Atlas::FormatCoordinates(view.Map, anchor.X, anchor.Y, settings.Sextant);
+        });
+    }
+
     for (const auto &place : Atlas::LocalPlaces())
     {
         if (place.Facet == view.Map && view.Scale <= place.MaxTilesPerPixel && PlaceVisible(place))

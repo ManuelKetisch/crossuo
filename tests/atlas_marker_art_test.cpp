@@ -29,6 +29,56 @@ std::vector<uint16_t> Sign(int shear)
     }
     return art;
 }
+
+void CheckOreClusters()
+{
+    using namespace Atlas;
+    Check(OreBankCenter(800) == 804 && OreBankCenter(807) == 804 && OreBankCenter(808) == 812);
+
+    const std::wstring iron = L"Iron ore", copper = L"Copper ore (harvested)", gold = L"Gold ore",
+                      unknown = L"Iron ore (unidentified metal)", platinum = L"Platinum ore";
+    std::vector<ProjectedOreBank> banks = {
+        { 803, 900, 0, 0, iron },
+        { 807, 903, 0, 0, copper }, // A duplicate bank from an older marker feed.
+        { 808, 903, 0, 0, gold },
+        { 800, 909, 0, 0, unknown },
+        { 817, 905, 0, 0, platinum },
+        { 832, 900, 0, 0, iron },
+    };
+    const auto project = [&](float scale, float shift, bool rotated) {
+        for (auto &bank : banks)
+        {
+            const float x = float(OreBankCenter(bank.X) - 804) / scale;
+            const float y = float(OreBankCenter(bank.Y) - 900) / scale;
+            bank.ScreenX = shift + (rotated ? x - y : x);
+            bank.ScreenY = shift + (rotated ? x + y : y);
+        }
+    };
+
+    // This group crosses the grid used for neighbor lookup. Pan without changing its contents.
+    for (const float shift : { -2.0f, 23.0f })
+    {
+        project(1.0f, shift, false);
+        const auto groups = GroupOreBanks(banks, 24);
+        Check(groups.size() == 2 && groups[0].Banks.size() == 4 && groups[1].Banks.size() == 1);
+        Check(OreMarkerHue(banks[groups[0].Featured].Label) == 0x482);
+        Check(DescribeOreCluster(groups[0], banks) ==
+            L"4 ore banks\n1 x Platinum ore\n1 x Gold ore\n1 x Iron ore\n1 x Iron ore (unidentified metal)");
+    }
+
+    // Adjacent bank centers are 32 pixels apart at maximum zoom, even when harvested tiles touch.
+    for (const bool rotated : { false, true })
+    {
+        project(0.25f, 0.0f, rotated);
+        const auto groups = GroupOreBanks(banks, 24);
+        Check(groups.size() == 5);
+        Check(std::all_of(groups.begin(), groups.end(), [](const auto &group) { return group.Banks.size() == 1; }));
+        Check(std::any_of(groups.begin(), groups.end(), [&](const auto &group) {
+            const auto &marker = banks[group.Featured];
+            return marker.X == 808 && marker.Y == 903 && OreMarkerHue(marker.Label) == 0x8A5;
+        }));
+    }
+}
 }
 
 int main()
@@ -42,6 +92,7 @@ int main()
     Check(Atlas::OreMarkerHue(L"Excelsior Agapite ore") == 0x979);
     Check(Atlas::OreMarkerHue(L"Electrum ore") == 0x4A4);
     Check(Atlas::OreMarkerHue(L"Stables") == 0);
+    CheckOreClusters();
 
     std::vector<uint16_t> east, west, padded, tight;
     Check(Atlas::FitMarkerArt(0x0C0B, Sign(1), 24, 48, 24, east));
