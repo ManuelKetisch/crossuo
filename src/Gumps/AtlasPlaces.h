@@ -22,6 +22,7 @@ struct Layer
 
 const std::vector<Layer> &Layers();
 uint16_t MarkerGraphic(size_t layer, const wstr_t &label);
+uint16_t MarkerHue(size_t layer, const wstr_t &label);
 
 struct MarkerPosition
 {

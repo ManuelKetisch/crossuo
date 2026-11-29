@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 
 class CGumpWorldMap : public CGump
 {
@@ -67,8 +68,8 @@ private:
     int ScaleCoordinate(int coordinate) const;
     bool MarkerInsideMap(int x, int y) const;
     void DrawOverlay() const;
-    void DrawMarker(int x, int y, uint16_t graphic) const;
-    mutable std::map<uint16_t, CRenderTexture> m_MarkerArt;
+    void DrawMarker(int x, int y, uint16_t graphic, uint16_t hue) const;
+    mutable std::map<std::pair<uint16_t, uint16_t>, CRenderTexture> m_MarkerArt;
     void SetLayersMenuVisible(bool visible);
 
     class AtlasTexture;

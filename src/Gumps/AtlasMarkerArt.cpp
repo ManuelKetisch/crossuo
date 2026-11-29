@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace Atlas
 {
@@ -19,6 +20,35 @@ int ShopSignShear(uint16_t graphic)
     }
     return 0;
 }
+}
+
+uint16_t OreMarkerHue(const std::wstring &label)
+{
+    constexpr wchar_t excelsiorPrefix[] = L"Excelsior ";
+    constexpr size_t prefixLength = sizeof(excelsiorPrefix) / sizeof(wchar_t) - 1;
+    const size_t start = label.compare(0, prefixLength, excelsiorPrefix) == 0 ? prefixLength : 0;
+    const auto ore = label.find(L" ore", start);
+    if (ore == std::wstring::npos)
+    {
+        return 0;
+    }
+
+    // Match the hues used by the inventory ore sprites, including exotic veins.
+    static constexpr std::pair<const wchar_t *, uint16_t> hues[] = {
+        { L"Dull Copper", 0x973 }, { L"Shadow Iron", 0x966 }, { L"Copper", 0x96D },
+        { L"Bronze", 0x972 }, { L"Gold", 0x8A5 }, { L"Agapite", 0x979 },
+        { L"Verite", 0x89F }, { L"Valorite", 0x8AB }, { L"Blaze", 0x489 },
+        { L"Ice", 0x480 }, { L"Toxic", 0x5F1 }, { L"Electrum", 0x4A4 },
+        { L"Platinum", 0x482 },
+    };
+    for (const auto &entry : hues)
+    {
+        if (label.compare(start, ore - start, entry.first) == 0)
+        {
+            return entry.second;
+        }
+    }
+    return 0;
 }
 
 bool FitMarkerArt(

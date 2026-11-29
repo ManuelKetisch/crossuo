@@ -92,10 +92,10 @@ void BeginEdit(size_t index, const Atlas::Place &place)
     s_Feedback.clear();
 }
 
-ImTextureRef AcquireMarkerArt(uint16_t graphic, int size)
+ImTextureRef AcquireMarkerArt(uint16_t graphic, int size, uint16_t hue = 0)
 {
     const auto dimension = static_cast<uint16_t>(size);
-    const AssetTextureKey key{ AssetTextureKind::AtlasMarker, graphic, 0, dimension, dimension };
+    const AssetTextureKey key{ AssetTextureKind::AtlasMarker, graphic, hue, dimension, dimension, 0, false };
     return AssetTextureCache_AcquireLazy(key, [graphic, size](std::vector<uint16_t> &pixels) {
         std::vector<uint16_t> source;
         int width = 0, height = 0;
@@ -104,13 +104,13 @@ ImTextureRef AcquireMarkerArt(uint16_t graphic, int size)
     });
 }
 
-bool DrawGameArt(ImDrawList *draw, const ImVec2 &center, uint16_t graphic, int size)
+bool DrawGameArt(ImDrawList *draw, const ImVec2 &center, uint16_t graphic, int size, uint16_t hue = 0)
 {
     if (graphic == 0)
     {
         return false;
     }
-    const auto texture = AcquireMarkerArt(graphic, size);
+    const auto texture = AcquireMarkerArt(graphic, size, hue);
     if (texture.GetTexID() == ImTextureID_Invalid)
     {
         return false;
@@ -857,14 +857,14 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
     astr_t tooltip;
     float nearest = float(IconSize * IconSize) / 4;
     const auto placeAt = [&](int x, int y, uint16_t graphic, const astr_t &label,
-                             ImU32 color, float labelSize, const astr_t &icon = {}) {
+                             ImU32 color, float labelSize, const astr_t &icon = {}, uint16_t hue = 0) {
         const auto point = viewport.Project(x, y);
         if (!viewport.Contains(point))
         {
             return;
         }
         const bool drawn = settings.Icons && (DrawImportedIcon(draw, point, icon, IconSize) ||
-            DrawGameArt(draw, point, graphic, IconSize));
+            DrawGameArt(draw, point, graphic, IconSize, hue));
         if (settings.Labels)
         {
             if (!drawn)
@@ -908,7 +908,8 @@ void AtlasTools_DrawOverlay(const AtlasViewport &viewport, bool hovered)
         {
             placeAt(position.X, position.Y, Atlas::MarkerGraphic(position.Layer, it->second),
                 str_from(it->second), IM_COL32_WHITE, ImGui::GetFontSize(),
-                Atlas::CategoryIcon(Atlas::Layers()[position.Layer].Name));
+                Atlas::CategoryIcon(Atlas::Layers()[position.Layer].Name),
+                Atlas::MarkerHue(position.Layer, it->second));
         }
     }
     for (const auto &place : Atlas::LocalPlaces())

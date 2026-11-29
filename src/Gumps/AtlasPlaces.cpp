@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "AtlasPlaces.h"
+#include "AtlasMarkerArt.h"
 #include "Gump.h"
 #include "../Managers/GumpManager.h"
 #include "../Network/ModernProtocol.h"
@@ -105,6 +106,11 @@ uint16_t MarkerGraphic(size_t layer, const wstr_t &label)
         }
     }
     return LayerTable[layer].Graphic;
+}
+
+uint16_t MarkerHue(size_t layer, const wstr_t &label)
+{
+    return LayerTable[layer].Graphic == 0x19B9 ? OreMarkerHue(label) : 0;
 }
 
 bool MarkerPosition::operator<(const MarkerPosition &other) const

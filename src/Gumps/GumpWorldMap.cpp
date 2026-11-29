@@ -625,19 +625,29 @@ bool CGumpWorldMap::MarkerInsideMap(int x, int y) const
            y < MapTop + Height - MapInset - MarkerRadius;
 }
 
-void CGumpWorldMap::DrawMarker(int x, int y, uint16_t graphic) const
+void CGumpWorldMap::DrawMarker(int x, int y, uint16_t graphic, uint16_t hue) const
 {
     constexpr int extent = 2 * MarkerRadius;
     if (graphic >= MAX_STATIC_DATA_INDEX_COUNT)
     {
         return;
     }
-    auto &icon = m_MarkerArt[graphic];
+    auto &icon = m_MarkerArt[{ graphic, hue }];
     if (icon.Texture == RENDER_TEXTUREHANDLE_INVALID)
     {
         short width = 0, height = 0;
-        const auto source = g_UOFileReader.GetArtPixels(
+        auto source = g_UOFileReader.GetArtPixels(
             graphic, g_Index.m_Static[graphic], true, width, height, false);
+        if (hue != 0)
+        {
+            for (auto &pixel : source)
+            {
+                if (pixel != 0)
+                {
+                    pixel = uo_hue_get_color16(pixel, hue) | 0x8000u;
+                }
+            }
+        }
         std::vector<uint16_t> pixels;
         if (!Atlas::FitMarkerArt(graphic, source, width, height, extent, pixels) ||
             !icon.Init(extent, extent, TextureGPUFormat::TextureGPUFormat_RGB5_A1, pixels.data(),
@@ -663,7 +673,8 @@ void CGumpWorldMap::DrawOverlay() const
         const int y = top + ScaleCoordinate(position.Y);
         if (LayerVisible(position.Layer) && MarkerInsideMap(x, y))
         {
-            DrawMarker(x, y, Atlas::MarkerGraphic(position.Layer, marker.second));
+            DrawMarker(x, y, Atlas::MarkerGraphic(position.Layer, marker.second),
+                Atlas::MarkerHue(position.Layer, marker.second));
         }
     }
 

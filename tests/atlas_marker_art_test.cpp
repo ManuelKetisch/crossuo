@@ -33,6 +33,16 @@ std::vector<uint16_t> Sign(int shear)
 
 int main()
 {
+    Check(Atlas::OreMarkerHue(L"Iron ore") == 0);
+    Check(Atlas::OreMarkerHue(L"Dull Copper ore") == 0x973);
+    Check(Atlas::OreMarkerHue(L"Shadow Iron ore") == 0x966);
+    Check(Atlas::OreMarkerHue(L"Copper ore") == 0x96D);
+    Check(Atlas::OreMarkerHue(L"Gold ore (harvested)") == 0x8A5);
+    Check(Atlas::OreMarkerHue(L"Valorite ore") == 0x8AB);
+    Check(Atlas::OreMarkerHue(L"Excelsior Agapite ore") == 0x979);
+    Check(Atlas::OreMarkerHue(L"Electrum ore") == 0x4A4);
+    Check(Atlas::OreMarkerHue(L"Stables") == 0);
+
     std::vector<uint16_t> east, west, padded, tight;
     Check(Atlas::FitMarkerArt(0x0C0B, Sign(1), 24, 48, 24, east));
     Check(Atlas::FitMarkerArt(0x0C0C, Sign(-1), 24, 48, 24, west));
