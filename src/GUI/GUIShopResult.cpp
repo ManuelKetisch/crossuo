@@ -23,15 +23,8 @@ CGUIShopResult::CGUIShopResult(CGUIShopItem *shopItem, int x, int y)
     auto name = Name + "\n" + "at " + str_from(Price) + " g.p.";
     g_FontManager.GenerateA(9, m_NameText, name, 0x021F, 100);
 
-    int maxCount = shopItem->Count;
-
-    if (maxCount > 999)
-    {
-        maxCount = 999;
-    }
-
     m_MinMaxButtons =
-        new CGUIMinMaxButtons(Serial, 0x0037, 156, m_NameText.Height / 2, 0, maxCount, 1);
+        new CGUIMinMaxButtons(Serial, 0x0037, 156, m_NameText.Height / 2, 0, shopItem->Count, 1);
     m_MinMaxButtons->DefaultTextOffset = -122;
     m_MinMaxButtons->SetTextParameters(true, STP_LEFT_CENTER, 9, 0x021F, false);
 }
