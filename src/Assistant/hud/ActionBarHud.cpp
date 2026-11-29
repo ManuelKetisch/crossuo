@@ -4,6 +4,7 @@
 
 #if defined(XUO_ASSISTANT)
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,7 @@
 
 #include <external/gfx/imgui/imgui.h>
 
+#include "GridInventoryHud.h"
 #include "HudTheme.h"
 #include "../AssistantWindow.h"
 #include "../core/global.h"
@@ -1229,7 +1231,15 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
     const float slotSize = 48.0f;
     const float slotGap = 5.0f;
     const float orbRadius = 31.0f;
-    const float rightColW = 118.0f;
+    const ImVec2 controlSpacing(6.0f, 4.0f);
+    const float controlH = 18.0f;
+    const float buttonWidth = std::max({
+        56.0f,
+        ImGui::CalcTextSize("Inventory").x + 8.0f,
+        ImGui::CalcTextSize("Settings").x + 8.0f,
+        ImGui::CalcTextSize("Crafting").x + 8.0f,
+    });
+    const float rightColW = buttonWidth * 2.0f + controlSpacing.x;
     const float barPadX = 14.0f;
     const float barPadY = 10.0f;
     const float barInnerW =
@@ -1578,13 +1588,12 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
 
         ImGui::SameLine(0.0f, 10.0f);
 
-        // 4) Far Right: Sculpted Stamina Bar + War/Peace + Settings Ornate Controls
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 4.0f));
+        // 4) Far right: stamina and HUD controls
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, controlSpacing);
         ImGui::BeginGroup();
         {
-            const float stamH = 18.0f;
             const ImVec2 stMin = ImGui::GetCursorScreenPos();
-            const ImVec2 stMax(stMin.x + rightColW, stMin.y + stamH);
+            const ImVec2 stMax(stMin.x + rightColW, stMin.y + controlH);
             char stText[24] = {};
             snprintf(stText, sizeof(stText), "ST %u/%u", static_cast<unsigned>(stam), static_cast<unsigned>(maxStam));
             DrawOrnateBar(
@@ -1598,13 +1607,15 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
                 stText,
                 true,
                 false);
-            ImGui::Dummy(ImVec2(rightColW, stamH));
+            ImGui::Dummy(ImVec2(rightColW, controlH));
 
             // Sculpted War / Peace toggle button
             {
                 const ImVec2 btnMin = ImGui::GetCursorScreenPos();
-                const ImVec2 btnMax(btnMin.x + rightColW, btnMin.y + 18.0f);
-                const bool clicked = ImGui::InvisibleButton("##warPeaceBtn", ImVec2(rightColW, 18.0f));
+                const float modeWidth = g_Player != nullptr ? buttonWidth : rightColW;
+                const ImVec2 btnMax(btnMin.x + modeWidth, btnMin.y + controlH);
+                const bool clicked =
+                    ImGui::InvisibleButton("##warPeaceBtn", ImVec2(modeWidth, controlH));
                 const bool hovered = ImGui::IsItemHovered();
                 const ImU32 modeAccent = warmode ? ThemePalette::CrimsonAccent : ThemePalette::ArcaneAzure;
                 DrawOrnateTab(dl, btnMin, btnMax, warmode ? "WAR" : "PEACE", warmode, hovered, modeAccent);
@@ -1614,13 +1625,37 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
                 }
             }
 
+            if (g_Player != nullptr)
+            {
+                ImGui::SameLine();
+                const ImVec2 btnMin = ImGui::GetCursorScreenPos();
+                const ImVec2 btnMax(btnMin.x + buttonWidth, btnMin.y + controlH);
+                if (ImGui::InvisibleButton("##inventoryBtn", ImVec2(buttonWidth, controlH)))
+                {
+                    GridInventoryHud_Toggle();
+                }
+                const bool hovered = ImGui::IsItemHovered();
+                DrawOrnateTab(
+                    dl,
+                    btnMin,
+                    btnMax,
+                    "Inventory",
+                    GridInventoryHud_IsOpen(),
+                    hovered,
+                    ThemePalette::FiligreeGold);
+                if (hovered)
+                {
+                    ImGui::SetTooltip("Toggle Grid Inventory (Alt+B)");
+                }
+            }
+
             // Sculpted Modern Settings Drawer toggle button
             {
                 const bool drawerOpen = (settingsDrawerOpen != nullptr) && *settingsDrawerOpen;
                 const ImVec2 btnMin = ImGui::GetCursorScreenPos();
-                const float buttonWidth = (rightColW - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                const ImVec2 btnMax(btnMin.x + buttonWidth, btnMin.y + 18.0f);
-                const bool clicked = ImGui::InvisibleButton("##settingsDrawerBtn", ImVec2(buttonWidth, 18.0f));
+                const ImVec2 btnMax(btnMin.x + buttonWidth, btnMin.y + controlH);
+                const bool clicked =
+                    ImGui::InvisibleButton("##settingsDrawerBtn", ImVec2(buttonWidth, controlH));
                 const bool hovered = ImGui::IsItemHovered();
                 DrawOrnateTab(
                     dl,
@@ -1644,9 +1679,9 @@ void ActionBarHud_Draw(bool *settingsDrawerOpen, bool &craftingMenuOpen)
 
                 ImGui::SameLine();
                 const ImVec2 craftingMin = ImGui::GetCursorScreenPos();
-                const ImVec2 craftingMax(craftingMin.x + buttonWidth, craftingMin.y + 18.0f);
+                const ImVec2 craftingMax(craftingMin.x + buttonWidth, craftingMin.y + controlH);
                 const bool craftingClicked =
-                    ImGui::InvisibleButton("##craftingMenuBtn", ImVec2(buttonWidth, 18.0f));
+                    ImGui::InvisibleButton("##craftingMenuBtn", ImVec2(buttonWidth, controlH));
                 DrawOrnateTab(dl, craftingMin, craftingMax, "Crafting", craftingMenuOpen,
                     ImGui::IsItemHovered(), ThemePalette::FiligreeGold);
                 if (craftingClicked)

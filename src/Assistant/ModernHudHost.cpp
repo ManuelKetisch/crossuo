@@ -70,49 +70,6 @@ int OpenDesktopWindows()
 
 int s_ObservedDesktopWindows = 0;
 
-void DrawModernQuickToolbar()
-{
-    if (g_Player == nullptr)
-    {
-        return;
-    }
-    const ImGuiViewport *viewport = ImGui::GetMainViewport();
-    if (viewport == nullptr)
-    {
-        return;
-    }
-
-    ImGui::SetNextWindowViewport(viewport->ID);
-    ImGui::SetNextWindowPos(
-        ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 16.0f, viewport->WorkPos.y + 12.0f),
-        ImGuiCond_Always,
-        ImVec2(1.0f, 0.0f));
-
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar |
-                                   ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoMove |
-                                   ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoFocusOnAppearing |
-                                   ImGuiWindowFlags_NoDocking |
-                                   ImGuiWindowFlags_NoNav;
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 4.0f));
-    if (ImGui::Begin("##ModernHudQuickToolbar", nullptr, flags))
-    {
-        const bool invOpen = xuoassist::hud::GridInventoryHud_IsOpen();
-        if (ImGui::SmallButton(invOpen ? "Inventory [-]" : "Inventory"))
-        {
-            xuoassist::hud::GridInventoryHud_Toggle();
-        }
-        if (ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip("Toggle Grid Inventory (Alt+B)");
-        }
-    }
-    ImGui::End();
-    ImGui::PopStyleVar();
-}
-
 void DrawModernCombatText()
 {
     if (!xuoassist::g_ModernConfig.ModernFct || g_GameState != GS_GAME || g_World == nullptr)
@@ -397,7 +354,6 @@ void ModernHud_Draw()
     if (g_Player != nullptr)
     {
         xuoassist::hud::CraftingMenuHud_Draw(&s_CraftingMenuOpen);
-        DrawModernQuickToolbar();
         xuoassist::hud::CompanionHud_Draw();
         xuoassist::hud::GridInventoryHud_Draw();
         xuoassist::hud::CorpseLootHud_Draw();
